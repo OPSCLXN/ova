@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ova-core",
+    "crates/ova-term",
+    "crates/ova-ui",
+    "crates/ova-media",
+    "crates/ova-proto",
+    "crates/ova-net",
+    "crates/ova-auth",
+    "crates/ova-store",
+    "crates/ova-server",
+    "crates/ova-client",
+]
+
+# Shared package metadata. Crates inherit with `foo.workspace = true`.
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.100"
+authors = ["Ova contributors"]
+# License intentionally omitted: these crates are `publish = false` (a private
+# application, not crates.io libraries). The project-wide license choice is left
+# to the repository owner. See docs/DECISIONS.md (ADR-0006).
+publish = false
+
+# Centralised dependency versions. Crates opt in with `foo.workspace = true`,
+# so the whole tree moves in lockstep and `cargo-deny` sees one version each.
+[workspace.dependencies]
+# --- internal crates (strictly descending layering) ---
+# Declared here as each becomes a dependency of another crate. The stub crates
+# (ova-media, ova-proto, ova-net, ova-auth, ova-store, ova-server) join this
+# list in the milestone that first wires them up — see docs/PLAN.md §13.
+ova-core = { path = "crates/ova-core" }
+ova-term = { path = "crates/ova-term" }
+ova-ui = { path = "crates/ova-ui" }
+
+# --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
+thiserror = "2"
+# Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
+libc = "0.2"
+# Windows console API (FFI). Only used by ova-term/ova-media.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+] }
+
+# --- dev / tooling ---
+# Lean criterion: no HTML/plotters/rayon, just the bench harness. Keeps the
+# dev-dependency graph small (dependency budget — docs/PLAN.md §0).
+criterion = { version = "0.5", default-features = false, features = [
+    "cargo_bench_support",
+] }
+
+# Lints applied to every workspace crate via `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+# Lint groups sit below individual lints so a specific lint can override them.
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Two pedantic lints that catch real paper-cuts without being noisy.
+# (`doc_markdown` is intentionally omitted — it false-positives on the many
+# product/protocol names in our prose: iTerm2, WezTerm, DoS, … See ADR-0007.)
+semicolon_if_nothing_returned = "warn"
+needless_pass_by_value = "warn"
+
+# Fast, debuggable dev builds; fully optimised, slim release binaries.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Benchmarks and the perf gates care about realistic codegen.
+[profile.bench]
+lto = "thin"
+codegen-units = 1

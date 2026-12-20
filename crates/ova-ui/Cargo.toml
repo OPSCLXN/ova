@@ -1,0 +1,15 @@
+[package]
+name = "ova-ui"
+description = "Layout and widgets over ova-term: compatibility banner, status line, and (later) the full TUI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ova-core.workspace = true
+ova-term.workspace = true

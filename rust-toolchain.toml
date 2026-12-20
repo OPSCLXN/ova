@@ -1,0 +1,8 @@
+# Pin the toolchain so every machine and CI runner builds Ova identically.
+# Bump deliberately (and note it in docs/DECISIONS.md) rather than drifting.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+# Cross targets are added explicitly in CI (musl / msvc) rather than here, so a
+# plain `cargo build` on a dev box never triggers a cross-std download.
+profile = "minimal"

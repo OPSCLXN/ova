@@ -1,0 +1,79 @@
+# Journal de décisions (ADR)
+
+> Décisions structurantes d'Ova : archi, libs, protocole, compromis de perf, et
+> **toute dérogation** au brief / `PLAN.md`. Format léger (ADR). Une entrée par
+> décision, datée. Les dérogations sont marquées **DÉROGATION** et justifiées
+> (cf. règle « droit de dérogation encadré » du brief).
+
+---
+
+## ADR-0001 — Toolchain Rust épinglée, edition 2021
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** besoin de builds reproductibles (dev + CI Windows/Linux).
+- **Décision :** `rust-toolchain.toml` épingle `1.100.1` (profil minimal + `rustfmt`/`clippy`). Edition **2021** pour tout le workspace.
+- **Justification :** reproductibilité ; edition 2021 est la plus éprouvée. Les cibles croisées (`musl`/`msvc`) sont ajoutées explicitement en CI, pas dans le fichier, pour qu'un `cargo build` local ne télécharge pas de std croisée. Bump délibéré (noté ici) plutôt que dérive.
+
+## ADR-0002 — Workspace 10 crates, couches descendantes, stubs en M0
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** le brief fixe 10 crates aux dépendances strictement descendantes.
+- **Décision :** workspace Cargo avec `ova-core ova-term ova-ui ova-media ova-proto ova-net ova-auth ova-store ova-server ova-client`. En M0, seuls `ova-core`, `ova-term`, `ova-ui`, `ova-client` ont du contenu ; les 6 autres sont des **stubs** compilables (doc du rôle + `#![forbid(unsafe_code)]`).
+- **Justification :** la structure complète existe dès M0 (DoD « scaffolder le workspace ») sans code mort. Les arêtes de dépendances sont ajoutées au moment où une crate est réellement implémentée ; idem pour les entrées internes de `[workspace.dependencies]` (évite les warnings `unused_workspace_dependencies`).
+
+## ADR-0003 — `unsafe` confiné à `ova-term` (module `platform`)
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** raw mode = FFI OS (termios / API console Windows).
+- **Décision :** `#![forbid(unsafe_code)]` partout, **sauf** `ova-term` (et plus tard `ova-media`). Dans `ova-term`, tout `unsafe` vit dans `platform::{unix,windows,fallback}`, encapsulé derrière des fns sûres, chaque bloc commenté `// SAFETY:`. Lint workspace `unsafe_op_in_unsafe_fn = deny`.
+- **Justification :** politique du brief (« écrire le cœur, louer la correction banalisée »). Surface `unsafe` minimale et testable ; un backend `fallback` sans `unsafe` permet de compiler hors Unix/Windows.
+
+## ADR-0004 — Truecolor supposé sur tout TTY non-`dumb` (heuristique) — **DÉROGATION mineure**
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** le palier demi-blocs s'appuie sur des couleurs 24 bits fg/bg.
+- **Décision :** `Capabilities::from_env` considère truecolor = vrai dès qu'on a un TTY dont `TERM != dumb` (renforcé par `COLORTERM`, terminaux connus…). Le renderer émet toujours du SGR 24 bits.
+- **Justification :** les terminaux cibles (cf. `PLAN.md` §15) sont tous truecolor ; sur un émulateur 256 couleurs, le SGR 24 bits est **approximé** par le terminal (dégradation visuelle acceptable). **Dérogation** à une détection stricte : n'affecte ni la sécurité, ni la crypto, ni le cross-platform ; raffinement possible via un fallback 256 couleurs plus tard.
+
+## ADR-0005 — Probe de capacités M0 limité (DECRQM 2026 + DA1 sixel)
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** `PLAN.md` §5 liste DA1/DA2, requête kitty, sixel, XTGETTCAP avec timeout.
+- **Décision :** en M0, le probe interactif envoie `CSI ? 2026 $ p` (DECRQM) puis `CSI c` (DA1, sentinelle) et parse les réponses (`parse_probe`, pur + testé) → raffine **sixel** et **sync_output**. kitty/iTerm2 restent détectés par l'environnement. La requête graphique kitty et XTGETTCAP sont **reportées en M1**.
+- **Justification :** éviter d'émettre une requête graphique qui s'imprimerait en clair sur un terminal non-kitty avant l'écran alternatif ; M1 (encodeurs) la fera derrière l'alt-screen. Le parsing est entièrement testé ; l'I/O est strictement bornée (250 ms, jamais bloquante).
+
+## ADR-0006 — Crates `publish = false`, licence du projet laissée au propriétaire
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** Cargo/cargo-deny veulent une licence ; ce ne sont pas des libs crates.io.
+- **Décision :** toutes les crates sont `publish = false` sans champ `license`. `cargo-deny` ignore les crates privées (`licenses.private.ignore = true`).
+- **Justification :** ne pas imposer un choix de licence open-source au propriétaire du dépôt. La politique de licences `cargo-deny` s'applique aux **dépendances** (liste blanche permissive).
+
+## ADR-0007 — `clippy::doc_markdown` désactivé — **DÉROGATION**
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** j'avais activé quelques lints « pedantic » utiles ; `doc_markdown` s'est révélé bruyant.
+- **Décision :** retirer `doc_markdown` des lints workspace ; garder `semicolon_if_nothing_returned` et `needless_pass_by_value`.
+- **Justification :** la prose d'Ova regorge de noms de produits/protocoles en casse mixte (iTerm2, WezTerm, DoS, FastCDC, PipeWire…) que `doc_markdown` prend pour des identifiants à mettre en `code`. **Dérogation** à « activer les lints pedantic utiles » : purement stylistique, sans impact DoD/perf/sécurité/crypto/cross-platform.
+
+## ADR-0008 — Renderer : damage + SGR complet au changement de style, DEC 2026 inconditionnel, auto-wrap off
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** boucle de rendu « zéro alloc » et budget input→repaint < 8 ms.
+- **Décision :** double-buffer + damage par runs ; le **pen** n'émet un SGR que si le style change, et dans ce cas émet un SGR **complet** (`reset` puis attributs+couleurs). Chaque frame est encadrée par Synchronized Output (DEC 2026) **émise inconditionnellement**. L'auto-wrap (DECAWM) est **désactivé** pendant le dessin ; le curseur est repositionné (CUP) à chaque run.
+- **Justification :** SGR complet = correct quel que soit l'état précédent, peu d'octets en plus (optim incrémentale possible plus tard). DEC 2026 inconnue est ignorée sans danger par les terminaux qui ne la gèrent pas. Auto-wrap off supprime le bug classique de scroll quand on écrit la cellule en bas à droite. Zéro alloc : buffers `out`/`front` réutilisés, formatage entier/char sur pile.
+
+## ADR-0009 — Demi-blocs = truecolor ; image de démo générée procéduralement (pas de codec en M0)
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** `ImageSink` demi-blocs a besoin de pixels RGB ; le décodage d'images est du ressort d'`ova-media`.
+- **Décision :** `HalfBlockSink` mappe 2 pixels verticaux par cellule (`▀`, fg=haut, bg=bas) ; la démo construit son image **procéduralement** (anneau arc-en-ciel sur dégradé) via `RgbImage::from_fn`.
+- **Justification :** M0 reste auto-suffisant sans dépendre d'un décodeur ; le décodage réel (PNG/JPEG via `zune-image`) arrive en M1. La démo exerce le pipeline complet (scaling nearest + blit + diff).
+
+## ADR-0010 — Budget de dépendances M0
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Décision :** dépendances d'exécution : `thiserror` (erreurs), `libc` (Unix, FFI), `windows-sys` (Windows, FFI). Dev : `criterion` (features réduites : ni plotters ni rayon). Pas de `tokio`/`quinn`/crypto/codecs en M0.
+- **Justification :** seules des libs « correction banalisée » strictement nécessaires au cœur terminal. `criterion` allégé pour limiter le graphe dev. Revu à chaque milestone (`cargo-deny` : CVE/licences/doublons).
+
+## ADR-0011 — Binaire `ova` : interactif sur TTY, aperçu texte sinon
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** la démo doit tourner en CI / dans un pipe sans bloquer.
+- **Décision :** `ova-client` fournit le binaire `ova`. S'il détecte un TTY (stdin+stdout) → mode plein écran ; sinon → rapport de capacités + **aperçu ASCII** de l'image, puis sortie `0`.
+- **Justification :** DoD « restaure proprement à la sortie » + testabilité ; `read_timeout` ne bloque jamais au-delà de l'échéance, et le chemin non-TTY n'entre jamais en raw mode.
+
+## ADR-0012 — CI : `clippy -- -D warnings` plutôt que `RUSTFLAGS` global
+- **Date :** 2026-12-20 · **Milestone :** M0
+- **Contexte :** `RUSTFLAGS=-D warnings` s'applique aussi aux **dépendances** et peut casser le build sur un warning tiers.
+- **Décision :** le gate « warnings = erreurs » passe par `cargo clippy --workspace --all-targets --all-features -- -D warnings` (n'affecte que nos crates). `setup-rust-toolchain` est invoqué avec `rustflags: ""` pour neutraliser son défaut `-D warnings`.
+- **Justification :** gate strict sur notre code sans fragilité vis-à-vis des warnings des dépendances.

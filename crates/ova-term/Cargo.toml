@@ -1,0 +1,37 @@
+[package]
+name = "ova-term"
+description = "Terminal core: raw mode, VT input parsing, double-buffered damage renderer, capability detection, image sinks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The real benchmarks are the `harness = false` targets below; keep the default
+# libtest harness out of `cargo bench` so criterion CLI flags reach the benches.
+[lib]
+bench = false
+
+[dependencies]
+ova-core.workspace = true
+
+# Raw mode and terminal ioctls are OS FFI; isolated in `platform::`.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "render"
+harness = false
+
+[[bench]]
+name = "input"
+harness = false

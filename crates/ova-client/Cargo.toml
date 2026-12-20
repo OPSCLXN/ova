@@ -1,0 +1,20 @@
+[package]
+name = "ova-client"
+description = "Ova TUI client. M0: the terminal-foundation demo (half-block image + capability status + clean restore)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ova-core.workspace = true
+ova-term.workspace = true
+ova-ui.workspace = true
+
+[[bin]]
+name = "ova"
+path = "src/main.rs"
