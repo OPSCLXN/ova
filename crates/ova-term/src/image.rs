@@ -1,12 +1,13 @@
 //! Images and the pluggable encoder interface.
 //!
 //! [`RgbImage`] is a plain 8-bit RGB buffer. An [`ImageSink`] turns one into
-//! terminal output for a particular tier. M0 ships the universal
-//! [`HalfBlockSink`] (two vertical pixels per cell via `▀`); the sixel, iTerm2
-//! and kitty sinks arrive in M1 behind the same trait.
+//! cell-grid output: M0's universal [`HalfBlockSink`] (two vertical pixels per
+//! cell via `▀`). The richer sixel, iTerm2 and kitty encoders are out-of-band
+//! (escape sequences over the grid), so they live in [`crate::graphics`] behind
+//! the [`crate::graphics::GraphicsEncoder`] trait rather than this one.
 //!
 //! Decoding real files (PNG/JPEG/…) is `ova-media`'s job (via `zune-image`);
-//! this crate only consumes already-decoded pixels, so M0 has no image codec.
+//! this crate only consumes already-decoded pixels and encodes them for display.
 
 use ova_core::{Rect, Rgb};
 
@@ -95,6 +96,48 @@ impl RgbImage {
         let y = y.min(self.height - 1);
         let i = ((y as usize) * (self.width as usize) + (x as usize)) * 3;
         Rgb::new(self.data[i], self.data[i + 1], self.data[i + 2])
+    }
+
+    /// Resample to `tw × th` pixels. Shrinking averages each target pixel's
+    /// source footprint (box filter, no aliasing); enlarging falls back to
+    /// nearest-neighbor. Deterministic, so encoder goldens stay stable.
+    #[must_use]
+    pub fn resized(&self, tw: u32, th: u32) -> RgbImage {
+        if tw == 0 || th == 0 || self.is_empty() {
+            return RgbImage::new(tw, th);
+        }
+        if tw == self.width && th == self.height {
+            return self.clone();
+        }
+        let (sw, sh) = (self.width, self.height);
+        let mut data = Vec::with_capacity((tw as usize) * (th as usize) * 3);
+        for ty in 0..th {
+            let sy0 = (ty * sh) / th;
+            let sy1 = (((ty + 1) * sh) / th).max(sy0 + 1).min(sh);
+            for tx in 0..tw {
+                let sx0 = (tx * sw) / tw;
+                let sx1 = (((tx + 1) * sw) / tw).max(sx0 + 1).min(sw);
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let p = self.pixel(sx, sy);
+                        r += u32::from(p.r);
+                        g += u32::from(p.g);
+                        b += u32::from(p.b);
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                data.push((r / n) as u8);
+                data.push((g / n) as u8);
+                data.push((b / n) as u8);
+            }
+        }
+        RgbImage {
+            width: tw,
+            height: th,
+            data,
+        }
     }
 }
 
@@ -244,5 +287,39 @@ mod tests {
     fn fit_empty_inputs() {
         assert!(fit_within(0, 10, Rect::new(0, 0, 10, 10)).is_empty());
         assert!(fit_within(10, 10, Rect::ZERO).is_empty());
+    }
+
+    #[test]
+    fn resize_identity_is_a_copy() {
+        let img = RgbImage::from_fn(3, 2, |x, _| Rgb::new(x as u8, 0, 0));
+        assert_eq!(img.resized(3, 2), img);
+    }
+
+    #[test]
+    fn resize_downscale_averages_footprint() {
+        // 2x1: black and white → one pixel averaging to mid-gray.
+        let img = RgbImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgb::new(0, 0, 0)
+            } else {
+                Rgb::new(254, 254, 254)
+            }
+        });
+        let small = img.resized(1, 1);
+        assert_eq!(small.pixel(0, 0), Rgb::new(127, 127, 127));
+    }
+
+    #[test]
+    fn resize_upscale_is_nearest() {
+        let img = RgbImage::from_fn(2, 1, |x, _| Rgb::new(x as u8 * 100, 0, 0));
+        let big = img.resized(4, 1);
+        assert_eq!(big.pixel(0, 0), Rgb::new(0, 0, 0));
+        assert_eq!(big.pixel(3, 0), Rgb::new(100, 0, 0));
+    }
+
+    #[test]
+    fn resize_to_zero_is_empty() {
+        let img = RgbImage::from_fn(2, 2, |_, _| Rgb::new(1, 2, 3));
+        assert!(img.resized(0, 5).is_empty());
     }
 }

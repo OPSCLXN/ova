@@ -35,3 +35,7 @@ harness = false
 [[bench]]
 name = "input"
 harness = false
+
+[[bench]]
+name = "encode"
+harness = false

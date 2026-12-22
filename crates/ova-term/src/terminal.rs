@@ -10,10 +10,11 @@ use std::io::{self, BufWriter, Stdout, Write};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-use ova_core::{Error, Result, Size};
+use ova_core::{Error, Point, Result, Size};
 
 use crate::buffer::Surface;
 use crate::caps::{parse_probe, Capabilities, TermEnv};
+use crate::graphics::CellMetrics;
 use crate::input::{Event, Parser};
 use crate::platform::{self, RawState, Stream};
 use crate::render::Renderer;
@@ -65,6 +66,7 @@ pub struct Terminal {
     events: VecDeque<Event>,
     read_buf: [u8; 4096],
     size: Size,
+    cell_px: Option<(u16, u16)>,
     entered: bool,
 }
 
@@ -85,6 +87,7 @@ impl Terminal {
             events: VecDeque::new(),
             read_buf: [0; 4096],
             size,
+            cell_px: None,
             entered: false,
         })
     }
@@ -99,6 +102,13 @@ impl Terminal {
     #[must_use]
     pub fn capabilities(&self) -> &Capabilities {
         &self.caps
+    }
+
+    /// Pixel size of one cell, from the capability probe or a safe fallback.
+    /// Used by the graphics encoders to rasterize at the right resolution.
+    #[must_use]
+    pub fn cell_metrics(&self) -> CellMetrics {
+        CellMetrics::or_fallback(self.cell_px)
     }
 
     /// The last known size. Call [`Terminal::refresh_size`] to update it.
@@ -241,14 +251,46 @@ impl Terminal {
         Ok(self.events.pop_front())
     }
 
+    /// Position the cursor at `at` and write raw bytes out-of-band — the path
+    /// for graphics-protocol sequences (kitty/sixel/iTerm2), which live over the
+    /// top of the cell grid rather than in it. The renderer's model of the
+    /// screen is unaffected; call [`Terminal::invalidate`] if the write disturbs
+    /// cells the renderer owns.
+    ///
+    /// # Errors
+    /// If the terminal cannot be written to.
+    pub fn write_graphics(&mut self, at: Point, bytes: &[u8]) -> Result<()> {
+        let mut seq = Vec::with_capacity(bytes.len() + 16);
+        seq.extend_from_slice(b"\x1b[");
+        crate::codec::push_u32(&mut seq, u32::from(at.y) + 1);
+        seq.push(b';');
+        crate::codec::push_u32(&mut seq, u32::from(at.x) + 1);
+        seq.push(b'H');
+        seq.extend_from_slice(bytes);
+        self.out.write_all(&seq).map_err(Error::Io)?;
+        self.out.flush().map_err(Error::Io)?;
+        Ok(())
+    }
+
+    /// Force the next [`Terminal::present`] to repaint every cell.
+    pub fn invalidate(&mut self) {
+        self.renderer.invalidate();
+    }
+
     /// Send the capability queries and fold the replies into `self.caps`.
     /// Bounded in time; failures degrade to the environment-based detection.
+    ///
+    /// Queries, in order, so DA1 stays the last-answered sentinel: DECRQM for
+    /// DEC 2026, the two XTWINOPS size reports (for the per-cell pixel size),
+    /// the kitty graphics query, then DA1. All replies land on the alternate
+    /// screen, so a terminal that echoes an unknown query shows nothing.
     fn probe_capabilities(&mut self) {
         if !self.is_interactive() {
             return;
         }
-        // DECRQM for DEC 2026, then DA1 as the sentinel every terminal answers.
-        if self.out.write_all(b"\x1b[?2026$p\x1b[c").is_err() || self.out.flush().is_err() {
+        const QUERIES: &[u8] =
+            b"\x1b[?2026$p\x1b[14t\x1b[18t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+        if self.out.write_all(QUERIES).is_err() || self.out.flush().is_err() {
             return;
         }
 
@@ -272,7 +314,9 @@ impl Terminal {
             }
         }
 
-        self.caps.apply_probe(&parse_probe(&acc));
+        let res = parse_probe(&acc);
+        self.caps.apply_probe(&res);
+        self.cell_px = res.cell_px;
 
         // Anything the user typed during the probe is recovered here; the device
         // reports themselves are ignored by the input parser.

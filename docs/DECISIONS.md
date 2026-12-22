@@ -77,3 +77,27 @@
 - **Contexte :** `RUSTFLAGS=-D warnings` s'applique aussi aux **dépendances** et peut casser le build sur un warning tiers.
 - **Décision :** le gate « warnings = erreurs » passe par `cargo clippy --workspace --all-targets --all-features -- -D warnings` (n'affecte que nos crates). `setup-rust-toolchain` est invoqué avec `rustflags: ""` pour neutraliser son défaut `-D warnings`.
 - **Justification :** gate strict sur notre code sans fragilité vis-à-vis des warnings des dépendances.
+
+## ADR-0013 — base64/CRC-32/Adler-32 + écrivain PNG « stored » écrits main (payload iTerm2)
+- **Date :** 2026-12-22 · **Milestone :** M1
+- **Contexte :** le protocole iTerm2 (OSC 1337) veut un **fichier image** en payload ; kitty/iTerm2 veulent du base64. La politique interdit de réécrire crypto/codecs.
+- **Décision :** `ova-term::codec` fournit base64 (RFC 4648), CRC-32 (IEEE) et Adler-32 ; `ova-term::png` écrit un PNG 8-bit RGB en blocs **DEFLATE « stored » (non compressés)**. Aucun codec perceptuel ni compresseur généraliste, aucun secret.
+- **Justification :** ce ne sont **pas** les codecs visés par l'interdit (audio/vidéo/crypto) : un conteneur PNG sans compression + deux checksums est trivial et spécifié. Gain : zéro dépendance pour ce chemin **et** sortie **déterministe au octet près** (indispensable aux golden tests ; beaucoup d'encodeurs PNG ne garantissent pas des octets stables). Si une vraie compression devient utile, on louera une crate PNG. Respecte DoD/perf/sécurité/cross-platform.
+
+## ADR-0014 — Deux modèles de rendu d'image : cellules (demi-blocs) vs hors-bande (graphiques)
+- **Date :** 2026-12-22 · **Milestone :** M1
+- **Contexte :** le renderer est une grille de cellules ; kitty/sixel/iTerm2 sont des séquences d'échappement positionnées au curseur, par-dessus la grille.
+- **Décision :** deux traits distincts. `ImageSink` (demi-blocs) écrit **dans** la `Surface`. `graphics::GraphicsEncoder` (kitty/iTerm2/sixel) **produit des octets** que l'appelant écrit via `Terminal::write_graphics(point, bytes)` **après** `present`. `ui::place_image` encapsule le choix (pur, testable) et renvoie `ImagePlacement::{Cells, Graphics}`.
+- **Justification :** ne pas polluer la boucle de rendu zéro-alloc avec des payloads d'image ; garder un seul point de décision par palier. Le compositing fin image/texte (messages du chat) viendra en M3 ; en M1 l'image occupe une zone statique.
+
+## ADR-0015 — Probe M1 étendu derrière l'écran alternatif (lève le report ADR-0005)
+- **Date :** 2026-12-22 · **Milestone :** M1
+- **Contexte :** ADR-0005 reportait la requête graphique kitty et la taille de cellule à M1, une fois l'alt-screen disponible.
+- **Décision :** le probe envoie désormais, **après** le passage à l'écran alternatif (`CSI ? 1049 h`), dans l'ordre : DECRQM 2026, `CSI 14 t` + `CSI 18 t` (taille zone texte px + cellules → **px par cellule**), la **requête graphique kitty** (`APC Gi=31,…,a=q;…`), puis `CSI c` (DA1, sentinelle). Parsing pur dans `parse_probe` (XTWINOPS `4;H;W` / `8;r;c`, APC `G…OK`). Nouvelle `Terminal::cell_metrics()`.
+- **Justification :** toute réponse parasite tombe sur l'écran alternatif (invisible). La taille de cellule alimente la rasterisation sixel/kitty/iTerm2 ; fallback 10×20 px si non sondée. I/O bornée (250 ms), jamais bloquante.
+
+## ADR-0016 — Quantizer sixel « median cut » maison, déterministe ; perf notée
+- **Date :** 2026-12-22 · **Milestone :** M1
+- **Contexte :** le plan demande une quantification de palette **maison** pour le sixel.
+- **Décision :** median cut jusqu'à 256 couleurs ; le tri de coupe casse les égalités par la couleur packée complète (indépendant de l'ordre instable du tri) → quantizer et golden tests **déterministes** multi-plateformes. Émission par bandes de 6 pixels, RLE `!n<char>`.
+- **Justification :** déterminisme = golden fiables. Perf mesurée (bench `encode`) : kitty ~5 ms, iTerm2 ~8 ms, sixel ~29 ms sur une image 800×480 **pire cas** (couleurs max/bande). Acceptable : placement d'image **occasionnel**, pas un chemin par-frame. Optimisation sixel (colonnes transposées, cache) notée pour plus tard (nécessaire seulement si sixel sert de transport **vidéo** en M4).

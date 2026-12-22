@@ -10,7 +10,8 @@
 //! - a double-buffered, damage-tracking [`render`]er with Synchronized Output
 //!   (DEC 2026) whose steady-state frame loop performs **zero heap allocation**;
 //! - terminal [`caps`]ability detection (environment + bounded query/response);
-//! - [`image`] sinks, starting with the universal half-block encoder.
+//! - [`image`] sinks (the universal half-block encoder) and out-of-band
+//!   [`graphics`] encoders (kitty, iTerm2, sixel) selected by tier.
 //!
 //! # `unsafe`
 //!
@@ -21,14 +22,22 @@
 
 pub mod buffer;
 pub mod caps;
+mod codec;
+pub mod graphics;
 pub mod image;
 pub mod input;
 mod platform;
+mod png;
 pub mod render;
+pub mod sixel;
 pub mod terminal;
 
 pub use buffer::{Attrs, Cell, Surface};
 pub use caps::{Capabilities, ImageTier, TermEnv};
+pub use graphics::{
+    encoder_for, encoder_for_caps, fit_cells, CellMetrics, GraphicsEncoder, Iterm2Encoder,
+    KittyEncoder, SixelEncoder,
+};
 pub use image::{fit_within, HalfBlockSink, ImageSink, RgbImage};
 pub use input::{Event, Key, KeyCode, Modifiers, MouseButton, MouseEvent, MouseKind, Parser};
 pub use render::Renderer;

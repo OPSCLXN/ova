@@ -14,11 +14,14 @@ Client TUI + serveur maison, écrits en **Rust**.
 ## Statut
 
 **M0 — Fondation terminal : livré.** ([compte-rendu](docs/M0.md))
+**M1 — Images HD : livré.** ([compte-rendu](docs/M1.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
-(Synchronized Output, zéro alloc par frame), détection de capacités et encodeur demi-blocs.
-Prochaine étape : **M1 — Images HD** (encodeurs kitty/sixel/iTerm2).
+(Synchronized Output, zéro alloc par frame), détection de capacités. Côté image : encodeurs
+**kitty / sixel / iTerm2** (sélection automatique selon le palier) en plus des demi-blocs,
+avec probe de la taille de cellule derrière l'écran alternatif.
+Prochaine étape : **M2 — Comptes & chat privé** (`ova-auth`, `ova-proto`, `ova-net`, `ova-server`).
 
 ## Lancer la démo
 
@@ -26,9 +29,10 @@ Prochaine étape : **M1 — Images HD** (encodeurs kitty/sixel/iTerm2).
 cargo run -p ova-client        # binaire « ova »
 ```
 
-- Dans un **vrai terminal** : plein écran, image de démo en demi-blocs truecolor,
-  bandeau de compatibilité si besoin, **ligne d'état** permanente. Quitter : `q` / `Échap` / `Ctrl-C`
-  (le terminal est restauré proprement, même en cas de panique).
+- Dans un **vrai terminal** : plein écran, image de démo à la **meilleure qualité possible**
+  (kitty/sixel/iTerm2, sinon demi-blocs truecolor), bandeau de compatibilité si besoin,
+  **ligne d'état** permanente. Quitter : `q` / `Échap` / `Ctrl-C` (le terminal est restauré
+  proprement, même en cas de panique).
 - Dans un **pipe / la CI** (pas de TTY) : rapport de capacités + aperçu ASCII, puis sortie.
   Pour voir la HD, utilisez kitty ou WezTerm (cf. `PLAN.md` §15).
 
@@ -39,7 +43,7 @@ cargo test  --workspace --all-features                       # tests (unitaires 
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt   --all --check
 cargo deny  check                                            # CVE / licences / doublons
-cargo bench -p ova-term                                      # benches renderer + input
+cargo bench -p ova-term                                      # benches renderer + input + encode
 ```
 
 Toolchain épinglée dans `rust-toolchain.toml`. La CI (`.github/workflows/ci.yml`) rejoue
@@ -51,7 +55,7 @@ fmt + clippy + build + test sur **Linux et Windows**, un build **musl**, et `car
 crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
-  ova-ui      layout & widgets (M0 : thème, bandeau, ligne d'état)
-  ova-client  client TUI (M0 : démo de fondation ; binaire « ova »)
+  ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
+  ova-client  client TUI (M1 : démo images HD ; binaire « ova »)
   ova-media ova-proto ova-net ova-auth ova-store ova-server   (stubs, cf. PLAN.md §13)
 ```

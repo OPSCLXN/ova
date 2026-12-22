@@ -1,11 +1,12 @@
-//! Ova client — M0 foundation demo.
+//! Ova client — M1 image demo.
 //!
-//! On a real terminal it enters full-screen mode, shows a procedurally
-//! generated image rendered as truecolor half-blocks, the discreet
-//! compatibility banner (only if images are unavailable), and a permanent
-//! status line; it quits on `q`/`Esc`/`Ctrl-C` and restores the terminal
-//! cleanly (also on panic). When stdin/stdout are not a TTY (CI, a pipe) it
-//! prints a capability report and an ASCII preview instead of hanging.
+//! On a real terminal it enters full-screen mode and shows a procedurally
+//! generated image at the best quality the terminal supports — kitty, sixel or
+//! iTerm2 graphics when available, truecolor half-blocks otherwise — with the
+//! discreet compatibility banner (only if images are unavailable) and a
+//! permanent status line. It quits on `q`/`Esc`/`Ctrl-C` and restores the
+//! terminal cleanly (also on panic). When stdin/stdout are not a TTY (CI, a
+//! pipe) it prints a capability report and an ASCII preview instead of hanging.
 //!
 //! This is deliberately a thin harness over `ova-term` and `ova-ui`; it grows
 //! into the real client from M2.
@@ -15,13 +16,15 @@ use std::f32::consts::PI;
 use std::time::Duration;
 
 use ova_term::{
-    fit_within, Attrs, Capabilities, Cell, Color, Event, HalfBlockSink, ImageSink, Key, KeyCode,
-    Modifiers, Rect, Rgb, RgbImage, Surface, Terminal,
+    Attrs, Capabilities, Cell, CellMetrics, Color, Event, Key, KeyCode, Modifiers, Rect, Rgb,
+    RgbImage, Surface, Terminal,
 };
-use ova_ui::{compat_note, draw_banner, draw_centered, draw_status_bar, Theme};
+use ova_ui::{
+    compat_note, draw_banner, draw_centered, draw_status_bar, place_image, ImagePlacement, Theme,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let img = demo_image(320, 320);
+    let img = demo_image(512, 512);
     let mut term = Terminal::new()?;
     if term.is_interactive() {
         run_interactive(&mut term, &img)?;
@@ -36,6 +39,7 @@ fn run_interactive(term: &mut Terminal, img: &RgbImage) -> ova_core::Result<()> 
     term.enter()?;
     let theme = Theme::dark();
     let caps = *term.capabilities();
+    let metrics = term.cell_metrics();
 
     let mut dirty = true;
     loop {
@@ -43,7 +47,7 @@ fn run_interactive(term: &mut Terminal, img: &RgbImage) -> ova_core::Result<()> 
             dirty = true;
         }
         if dirty {
-            draw_frame(term, &theme, &caps, img)?;
+            draw_frame(term, &theme, &caps, metrics, img)?;
             dirty = false;
         }
         if let Some(Event::Key(k)) = term.read_event(Some(Duration::from_millis(100)))? {
@@ -56,18 +60,21 @@ fn run_interactive(term: &mut Terminal, img: &RgbImage) -> ova_core::Result<()> 
     term.leave()?;
     // Printed on the restored (normal) screen — proof the terminal came back.
     println!(
-        "Ova — terminal restauré proprement. Palier image : {} · vidéo : {}.",
+        "Ova — terminal restauré proprement. Palier image : {} · vidéo : {} · cellule : {}×{}px.",
         caps.image.label(),
-        if caps.video { "oui" } else { "non" }
+        if caps.video { "oui" } else { "non" },
+        metrics.w,
+        metrics.h,
     );
     Ok(())
 }
 
-/// Compose and present one frame.
+/// Compose and present one frame, then overlay any out-of-band graphics.
 fn draw_frame(
     term: &mut Terminal,
     theme: &Theme,
     caps: &Capabilities,
+    metrics: CellMetrics,
     img: &RgbImage,
 ) -> ova_core::Result<()> {
     let size = term.size();
@@ -78,7 +85,7 @@ fn draw_frame(
     surf.fill(surf.area(), &bg);
 
     // Title.
-    draw_banner(&mut surf, theme, "Ova — démo M0 · fondation terminal", 0);
+    draw_banner(&mut surf, theme, "Ova — démo M1 · images HD", 0);
 
     // Discreet compatibility banner (only when images are unavailable).
     if let Some(note) = compat_note(caps) {
@@ -95,12 +102,13 @@ fn draw_frame(
     // Image area between the title and the two reserved bottom rows.
     let top = 2u16;
     let reserved = 2u16; // hint row + status bar
+    let mut placement = ImagePlacement::Cells {
+        area: Rect::new(0, top, 0, 0),
+    };
     if size.h > top + reserved && size.w > 0 {
         let area = Rect::new(0, top, size.w, size.h - top - reserved);
-        if caps.image.can_image() {
-            let fit = fit_within(img.width(), img.height(), area);
-            HalfBlockSink.render(img, &mut surf, fit);
-        } else {
+        placement = place_image(&mut surf, caps, metrics, img, area);
+        if !placement.is_shown() {
             draw_centered(
                 &mut surf,
                 "[ image non disponible dans ce terminal ]",
@@ -125,37 +133,54 @@ fn draw_frame(
     }
     draw_status_bar(&mut surf, theme, caps, Some("Ova"));
 
-    term.present(&surf)
+    term.present(&surf)?;
+
+    // Out-of-band graphics are drawn over the grid, after the cell frame.
+    if let ImagePlacement::Graphics {
+        at, clear, bytes, ..
+    } = placement
+    {
+        let mut combined = clear;
+        combined.extend_from_slice(&bytes);
+        term.write_graphics(at, &combined)?;
+    }
+    Ok(())
 }
 
 /// Non-interactive fallback: report capabilities and show an ASCII preview.
 fn run_smoke(term: &Terminal, img: &RgbImage) {
     let caps = term.capabilities();
+    let metrics = term.cell_metrics();
     let yn = |b: bool| if b { "oui" } else { "non" };
-
-    println!("Ova — démo M0 (environnement non interactif → aperçu texte)\n");
-    println!("  Terminal interactif : non (stdin/stdout ne sont pas un TTY)");
-    println!(
-        "  Palier image        : {} ({})",
-        caps.image.label(),
-        if caps.image.can_image() {
-            "images possibles"
-        } else {
-            "texte seul"
+    let model = match caps.image {
+        ova_term::ImageTier::Kitty | ova_term::ImageTier::Iterm2 | ova_term::ImageTier::Sixel => {
+            "protocole graphique (hors bande)"
         }
-    );
+        ova_term::ImageTier::HalfBlock => "demi-blocs truecolor (dans la grille)",
+        ova_term::ImageTier::None => "aucune (mode texte)",
+    };
+
+    println!("Ova — démo M1 (environnement non interactif → aperçu texte)\n");
+    println!("  Terminal interactif : non (stdin/stdout ne sont pas un TTY)");
+    println!("  Palier image        : {} → {}", caps.image.label(), model);
     println!("  Vidéo inline        : {}", yn(caps.video));
     println!("  Truecolor           : {}", yn(caps.truecolor));
     println!("  Souris              : {}", yn(caps.mouse));
     println!("  Synchronized output : {}", yn(caps.sync_output));
+    println!(
+        "  Taille de cellule   : {}×{} px (défaut si non sondé)",
+        metrics.w, metrics.h
+    );
     println!(
         "\n  Aperçu ASCII de l'image de démonstration ({}×{} px) :\n",
         img.width(),
         img.height()
     );
     print_ascii_preview(img, 72, 30);
-    println!("\n  Dans un terminal réel : image en demi-blocs truecolor, ligne d'état permanente,");
-    println!("  bandeau de compatibilité au besoin, restauration propre du terminal à la sortie.");
+    println!(
+        "\n  Dans un terminal réel : image à la meilleure qualité possible (kitty/sixel/iTerm2,"
+    );
+    println!("  sinon demi-blocs), ligne d'état permanente, et restauration propre à la sortie.");
 }
 
 /// Render `img` as a small luminance-ramp ASCII picture.

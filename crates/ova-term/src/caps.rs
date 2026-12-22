@@ -8,9 +8,10 @@
 //! Output. The probe *I/O* lives in [`crate::terminal`]; the parsing here is
 //! pure and tested.
 //!
-//! Richer graphics-protocol probing (the kitty graphics query, XTGETTCAP) lands
-//! in M1, once the encoders that need it exist and can hide any stray reply
-//! behind the alternate screen. See docs/DECISIONS.md (ADR-0005).
+//! As of M1 the probe also sends, behind the alternate screen, the kitty
+//! graphics query and the two XTWINOPS size reports (to derive the per-cell
+//! pixel size the sixel/kitty/iTerm2 encoders rasterize against). See
+//! docs/DECISIONS.md (ADR-0005).
 
 /// How richly this terminal can display images, from least to most capable.
 ///
@@ -244,8 +245,14 @@ pub struct ProbeResult {
     pub sixel: bool,
     /// DECRPM reported whether DEC 2026 is recognized (`Some`) and how.
     pub sync: Option<bool>,
-    /// The kitty graphics query was answered `OK` (not sent in M0).
+    /// The kitty graphics query was answered `OK`.
     pub kitty_graphics: bool,
+    /// Text-area size in pixels `(width, height)`, from XTWINOPS report `4;H;W`.
+    pub text_area_px: Option<(u16, u16)>,
+    /// Text-area size in cells `(cols, rows)`, from XTWINOPS report `8;rows;cols`.
+    pub text_area_cells: Option<(u16, u16)>,
+    /// Pixel size of one cell `(w, h)`, derived from the two reports above.
+    pub cell_px: Option<(u16, u16)>,
 }
 
 /// Parse a buffer of terminal replies. Tolerant of interleaving and of partial
@@ -303,6 +310,12 @@ pub fn parse_probe(bytes: &[u8]) -> ProbeResult {
             _ => i += 1,
         }
     }
+    // Derive per-cell pixels once both window reports are in.
+    if let (Some((w, h)), Some((c, r))) = (res.text_area_px, res.text_area_cells) {
+        if c > 0 && r > 0 {
+            res.cell_px = Some((w / c, h / r));
+        }
+    }
     res
 }
 
@@ -326,6 +339,22 @@ fn handle_csi(params: &[u8], final_byte: u8, res: &mut ProbeResult) {
             if mode == Some(2026) {
                 // 0 = not recognized; 1/2/3/4 = recognized.
                 res.sync = Some(value.is_some_and(|v| v != 0));
+            }
+        }
+        // XTWINOPS report: `4;H;W` (pixels) or `8;rows;cols` (cells). No `?`.
+        b't' => {
+            let mut it = params.split(|&b| b == b';');
+            let kind = it.next().and_then(parse_ascii_u32);
+            let a = it.next().and_then(parse_ascii_u32);
+            let b = it.next().and_then(parse_ascii_u32);
+            match (kind, a, b) {
+                (Some(4), Some(h), Some(w)) => {
+                    res.text_area_px = Some((w as u16, h as u16));
+                }
+                (Some(8), Some(r), Some(c)) => {
+                    res.text_area_cells = Some((c as u16, r as u16));
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -466,6 +495,35 @@ mod tests {
     fn parse_kitty_graphics_ok() {
         let res = parse_probe(b"\x1b_Gi=31;OK\x1b\\");
         assert!(res.kitty_graphics);
+    }
+
+    #[test]
+    fn parse_window_reports_derive_cell_size() {
+        // Text area 800x480 px over 80x24 cells → 10x20 px per cell.
+        let res = parse_probe(b"\x1b[4;480;800t\x1b[8;24;80t");
+        assert_eq!(res.text_area_px, Some((800, 480)));
+        assert_eq!(res.text_area_cells, Some((80, 24)));
+        assert_eq!(res.cell_px, Some((10, 20)));
+    }
+
+    #[test]
+    fn parse_window_report_pixels_only_has_no_cell_size() {
+        let res = parse_probe(b"\x1b[4;480;800t");
+        assert_eq!(res.text_area_px, Some((800, 480)));
+        assert_eq!(res.cell_px, None);
+    }
+
+    #[test]
+    fn full_probe_stream_parses_everything() {
+        // DECRPM, both window reports, kitty OK, then DA1 with sixel.
+        let res = parse_probe(
+            b"\x1b[?2026;2$y\x1b[4;480;800t\x1b[8;24;80t\x1b_Gi=31;OK\x1b\\\x1b[?62;4c",
+        );
+        assert_eq!(res.sync, Some(true));
+        assert_eq!(res.cell_px, Some((10, 20)));
+        assert!(res.kitty_graphics);
+        assert!(res.sixel);
+        assert!(res.da1_seen);
     }
 
     #[test]

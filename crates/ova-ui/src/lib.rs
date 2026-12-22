@@ -1,15 +1,20 @@
 //! `ova-ui` — layout and widgets drawn onto an [`ova_term::Surface`].
 //!
-//! M0 ships only what the foundation demo needs and the brief calls for: a
-//! [`Theme`], the permanent compatibility **status line**, and the discreet
-//! launch **banner** shown when the terminal cannot display images. The full
-//! widget set (server/channel lists, message view, call grid, modals) is built
-//! from M2 onward on these same primitives.
+//! M0 shipped a [`Theme`], the permanent compatibility **status line**, and the
+//! discreet launch **banner**. M1 adds tier-aware image display via
+//! [`place_image`] (the one place that chooses between an out-of-band graphics
+//! protocol and the in-band half-block fallback). The full widget set
+//! (server/channel lists, message view, call grid, modals) is built from M2
+//! onward on these same primitives.
 //!
 //! All drawing is width-1 per character (M0 cell model), so these helpers avoid
 //! double-width emoji in the grid to keep columns aligned; the human-readable
 //! strings used for plain stdout may be richer.
 #![forbid(unsafe_code)]
+
+mod image_view;
+
+pub use image_view::{place_image, ImagePlacement};
 
 use ova_term::{Attrs, Capabilities, Cell, Color, Rect, Rgb, Surface};
 
