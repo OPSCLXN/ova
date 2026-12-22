@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use ova_auth::{totp, SecretKey};
 use ova_proto::{
-    ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId, VideoSource,
+    ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId,
+    VideoSource,
 };
 use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service, MEDIA_OUTBOX_CAPACITY};
 use ova_store::BlobStore;
@@ -1080,4 +1081,173 @@ async fn voice_channel_sfu_forwards_audio_and_respects_mute() {
         "carol gets VoiceLeft: {r:?}"
     );
     let _ = (bob_id, carol_id);
+}
+
+/// Onboard three users, create a server with a voice channel they all join, and
+/// return their connections plus the voice channel id. Each connection's control
+/// queue is left drained of the join roster pushes.
+async fn three_in_a_voice_call(h: &Harness) -> (Conn, Conn, Conn, ChannelId) {
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    let mut carol = Conn::new(3);
+    onboard(h, &mut alice, "alice@example.com", "alice", "correct horse").await;
+    onboard(h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+    onboard(h, &mut carol, "carol@example.com", "carol", "stapler horse").await;
+
+    let server = match alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateServer {
+                name: "Partage".into(),
+            },
+        )
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ServerCreated { server }] => server.id,
+        other => panic!("create server: {other:?}"),
+    };
+    let voice_ch = match alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Voice,
+                name: "vocal".into(),
+                topic: String::new(),
+            },
+        )
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ChannelCreated { channel }] => channel.id,
+        other => panic!("create voice channel: {other:?}"),
+    };
+    let code = match alice
+        .step(&h.svc, ClientMsg::CreateInvite { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::InviteCreated { code, .. }] => code.clone(),
+        other => panic!("invite: {other:?}"),
+    };
+    bob.step(&h.svc, ClientMsg::JoinInvite { code: code.clone() })
+        .await;
+    carol.step(&h.svc, ClientMsg::JoinInvite { code }).await;
+    alice
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    bob.step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    carol
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    (alice, bob, carol, voice_ch)
+}
+
+#[tokio::test]
+async fn screen_share_reaches_every_peer_and_degrades_gracefully() {
+    use ova_media::{
+        Frame, MediaPacket, RawVideoCodec, VideoCodec, VideoPacketizer, VideoReassembler,
+    };
+    use std::time::Duration;
+
+    // Drain a peer's media outbox through its own reassembler + decoder, into
+    // the frames it can present (terminal-ready).
+    fn present(
+        rx: &mut Receiver<Vec<u8>>,
+        re: &mut VideoReassembler,
+        dec: &mut RawVideoCodec,
+    ) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let pkt = MediaPacket::decode(&bytes).expect("valid media packet");
+            if let Some(done) = re.push(&pkt) {
+                frames.push(dec.decode(&done.data).expect("decode frame"));
+            }
+        }
+        frames
+    }
+
+    let h = Harness::new(false);
+    let (mut alice, bob, carol, _voice_ch) = three_in_a_voice_call(&h).await;
+
+    // Bob and Carol will receive; register their media outboxes.
+    let (btx, mut brx) = mpsc::channel(MEDIA_OUTBOX_CAPACITY);
+    let (ctx, mut crx) = mpsc::channel(MEDIA_OUTBOX_CAPACITY);
+    h.svc.media().register(bob.id, btx);
+    h.svc.media().register(carol.id, ctx);
+
+    // Alice starts sharing her screen.
+    alice
+        .step(
+            &h.svc,
+            ClientMsg::SetVideo {
+                source: VideoSource::Screen,
+                on: true,
+            },
+        )
+        .await;
+
+    // Her "screen": a 16×16 RGBA frame. Encode (raw codec) then fragment small
+    // enough that it must span several datagrams.
+    let (w, ht) = (16u32, 16u32);
+    let rgba: Vec<u8> = (0..w * ht * 4).map(|i| (i % 256) as u8).collect();
+    let frame = Frame::from_rgba(w, ht, Duration::from_millis(33), rgba).unwrap();
+    let mut enc = RawVideoCodec::new();
+    let mut pk = VideoPacketizer::new(200);
+
+    let f1 = pk.packetize(&enc.encode(&frame).unwrap(), 33, true);
+    assert!(f1.len() > 1, "a screen frame spans several datagrams");
+
+    // Alice relays every fragment; the SFU forwards to Bob and Carol.
+    for p in &f1 {
+        h.svc.relay_media(alice.id, p.encode());
+    }
+
+    let mut bob_re = VideoReassembler::default();
+    let mut bob_dec = RawVideoCodec::new();
+    let mut carol_re = VideoReassembler::default();
+    let mut carol_dec = RawVideoCodec::new();
+
+    let bob_frames = present(&mut brx, &mut bob_re, &mut bob_dec);
+    let carol_frames = present(&mut crx, &mut carol_re, &mut carol_dec);
+    assert_eq!(bob_frames, vec![frame.clone()], "bob sees alice's screen");
+    assert_eq!(carol_frames, vec![frame.clone()], "carol sees it too");
+    // Terminal-ready: compositing yields a full RGB buffer to hand to the blitter.
+    assert_eq!(
+        bob_frames[0].composite_over([0, 0, 0]).len(),
+        (w * ht * 3) as usize
+    );
+
+    // --- Graceful degradation: a lost fragment drops just that frame. --------
+    let frame2 = Frame::transparent(w, ht, Duration::from_millis(66));
+    let f2 = pk.packetize(&enc.encode(&frame2).unwrap(), 66, false);
+    // Relay frame 2 with ONE fragment missing (simulate datagram loss).
+    for p in &f2[..f2.len() - 1] {
+        h.svc.relay_media(alice.id, p.encode());
+    }
+    // A following keyframe arrives whole and recovers the picture.
+    let frame3 = Frame::from_rgba(
+        w,
+        ht,
+        Duration::from_millis(99),
+        vec![200; (w * ht * 4) as usize],
+    )
+    .unwrap();
+    let f3 = pk.packetize(&enc.encode(&frame3).unwrap(), 99, true);
+    for p in &f3 {
+        h.svc.relay_media(alice.id, p.encode());
+    }
+
+    let bob_more = present(&mut brx, &mut bob_re, &mut bob_dec);
+    assert_eq!(
+        bob_more,
+        vec![frame3],
+        "the damaged frame 2 is dropped, the keyframe (frame 3) recovers"
+    );
+    assert!(
+        bob_re.stats().dropped >= 1,
+        "the incomplete frame was abandoned, not shown corrupted"
+    );
 }

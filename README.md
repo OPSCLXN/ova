@@ -19,6 +19,7 @@ Client TUI + serveur maison, écrits en **Rust**.
 **M3 — Serveurs, rôles, DM de groupe & fichiers (CAS) : livré.** ([compte-rendu](docs/M3.md))
 **M4 — Vidéo asynchrone (lecture GIF/vidéo) : livré.** ([compte-rendu](docs/M4.md))
 **M5 — Voix temps réel (SFU, appels de groupe < 150 ms) : livré.** ([compte-rendu](docs/M5.md))
+**M6 — Caméra & partage d'écran : livré.** ([compte-rendu](docs/M6.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
@@ -47,7 +48,15 @@ dissimulation de perte, ~40 ms de latence en régime permanent), et un **SFU** s
 mute. Le codec voix est un joint (`PassthroughCodec` pur-Rust livré ; Opus sous feature). DoD
 atteinte : appel de groupe à 3 sur QUIC réel, voix relayée à tous sauf soi, rejouée dans
 l'ordre et intacte, latence ≤ 150 ms — prouvé de bout en bout.
-Prochaine étape : **M6 — Partage caméra & écran**.
+M6 ajoute la **vidéo** (caméra & écran) sur le même plan média : joint `VideoCodec`
+(`RawVideoCodec` pur-Rust livré ; openh264/libvpx sous feature), **fragmentation/réassemblage**
+d'une frame sur plusieurs datagrammes (une frame perdue est **jetée**, pas affichée corrompue ;
+la keyframe suivante récupère), et un **SFU au courant du flux** qui lit la balise de paquet
+(pas le payload) pour que le **partage d'écran soit indépendant du micro**. Caméra/écran seront
+de simples backends `FrameSource` sous feature (`nokhwa`/`scap`). DoD atteinte : écran partagé
+reçu intact par tous les pairs, composité en RGB terminal, dégradation propre — prouvé via le
+vrai SFU.
+Prochaine étape : **M7 — Finition & distribution (TUI, thèmes, packaging)**.
 
 ## Lancer la démo
 
@@ -82,11 +91,11 @@ crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
   ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
-  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal)
+  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal, vidéo)
   ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
   ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle + datagrammes média
-  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS, SFU vocal ; binaire « ova-server »
+  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS, SFU audio/vidéo ; binaire « ova-server »
   ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
-  ova-media   plan média : lecture (GIF loué, file bornée + drop-late, synchro A/V) + voix (paquet, jitter buffer, joint codec)
+  ova-media   plan média : lecture (GIF loué, file bornée + drop-late, synchro A/V) + voix (paquet, jitter) + vidéo (joint codec, fragmentation)
   ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
 ```
