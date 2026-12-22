@@ -336,6 +336,13 @@ pub enum ClientMsg {
         /// The other participant.
         user: UserId,
     },
+    /// Create a group DM with several other users (and an optional name).
+    CreateGroup {
+        /// Optional group name.
+        name: Option<String>,
+        /// The other members (the caller is added automatically).
+        members: Vec<UserId>,
+    },
     /// Send a message to a DM or channel. `nonce` lets the client correlate.
     SendMessage {
         /// Target conversation.
@@ -471,6 +478,16 @@ pub enum ServerMsg {
         dm: DmId,
         /// The other participant.
         participant: UserProfile,
+    },
+    /// A group DM was created (pushed to every participant, including the
+    /// creator).
+    GroupCreated {
+        /// The group DM id.
+        dm: DmId,
+        /// Optional group name.
+        name: Option<String>,
+        /// Everyone in the group (creator included).
+        participants: Vec<UserProfile>,
     },
     /// A new message (echo to the sender, or delivery to a recipient). The
     /// conversation is `msg.target`.

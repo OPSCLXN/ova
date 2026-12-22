@@ -493,6 +493,54 @@ impl Db {
         .await
     }
 
+    /// Create a group DM (`is_group = 1`) with an optional name and the given
+    /// participants (the caller should already be included). Duplicate ids are
+    /// ignored. Returns the new DM id.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn create_group_dm(
+        &self,
+        name: Option<String>,
+        participants: Vec<UserId>,
+    ) -> Result<DmId, DbError> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO dms (is_group, name) VALUES (1, ?1)",
+                params![name],
+            )?;
+            let dm = tx.last_insert_rowid() as u64;
+            for u in participants {
+                tx.execute(
+                    "INSERT OR IGNORE INTO dm_participants (dm_id, user_id) VALUES (?1, ?2)",
+                    params![sql_id(dm), sql_id(u)],
+                )?;
+            }
+            tx.commit()?;
+            Ok(dm)
+        })
+        .await
+    }
+
+    /// The participants of a DM as full profiles.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn dm_participant_profiles(&self, dm: DmId) -> Result<Vec<UserProfile>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT u.id, u.handle, u.display_name FROM dm_participants p
+                 JOIN users u ON u.id = p.user_id WHERE p.dm_id = ?1 ORDER BY u.id",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(dm)], profile_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// Whether `user` participates in `dm`.
     ///
     /// # Errors

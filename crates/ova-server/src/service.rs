@@ -25,6 +25,7 @@ use crate::now_ms;
 /// Fail-closed limits.
 const MAX_FAILS: u32 = 8;
 const MAX_BODY: usize = 4000;
+const MAX_GROUP_MEMBERS: usize = 50;
 const DEVICE: &str = "ova-tui";
 
 /// Shared, cheaply-cloneable server service.
@@ -139,6 +140,9 @@ impl Service {
                 limit,
             } => {
                 self.history(tx, st, target, before, limit).await;
+            }
+            ClientMsg::CreateGroup { name, members } => {
+                self.create_group(tx, st, name, members).await;
             }
             ClientMsg::ListServers => self.list_servers(tx, st).await,
             ClientMsg::CreateServer { name } => self.create_server(tx, st, name).await,
@@ -429,6 +433,72 @@ impl Service {
         match self.db.open_dm_1to1(me, other).await {
             Ok((dm, _)) => send(tx, ServerMsg::DmOpened { dm, participant }),
             Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn create_group(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        name: Option<String>,
+        members: Vec<UserId>,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        // Normalize the name (empty → none).
+        let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        if name.as_ref().is_some_and(|n| n.chars().count() > 100) {
+            return err(tx, ErrorCode::Protocol, "nom de groupe invalide");
+        }
+        // Dedupe the member set and drop the caller (added below).
+        let mut others: Vec<UserId> = Vec::new();
+        for m in members {
+            if m != me && !others.contains(&m) {
+                others.push(m);
+            }
+        }
+        if others.is_empty() {
+            return err(
+                tx,
+                ErrorCode::Protocol,
+                "un groupe nécessite au moins un autre membre",
+            );
+        }
+        if others.len() > MAX_GROUP_MEMBERS {
+            return err(tx, ErrorCode::Protocol, "groupe trop grand");
+        }
+        // Every named member must exist.
+        for &m in &others {
+            match self.db.profile_by_id(m).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return err(tx, ErrorCode::NotFound, "membre inconnu"),
+                Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+            }
+        }
+        let mut participants_ids = others.clone();
+        participants_ids.push(me);
+        let dm = match self
+            .db
+            .create_group_dm(name.clone(), participants_ids)
+            .await
+        {
+            Ok(d) => d,
+            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        };
+        let participants = match self.db.dm_participant_profiles(dm).await {
+            Ok(p) => p,
+            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        };
+        let event = ServerMsg::GroupCreated {
+            dm,
+            name,
+            participants,
+        };
+        // Confirm to the creator, and push to every other participant online.
+        send(tx, event.clone());
+        for u in others {
+            self.hub.send_to_user(u, &event);
         }
     }
 

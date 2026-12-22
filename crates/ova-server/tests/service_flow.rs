@@ -575,3 +575,105 @@ async fn guilds_roles_and_permissions_are_enforced() {
         "non-member denied: {r:?}"
     );
 }
+
+#[tokio::test]
+async fn group_dm_delivers_to_every_participant() {
+    let h = Harness::new(false);
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    let mut carol = Conn::new(3);
+    let mut dave = Conn::new(4);
+    onboard(
+        &h,
+        &mut alice,
+        "alice@example.com",
+        "alice",
+        "correct horse",
+    )
+    .await;
+    let bob_id = onboard(&h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+    let carol_id = onboard(
+        &h,
+        &mut carol,
+        "carol@example.com",
+        "carol",
+        "stapler horse",
+    )
+    .await;
+    onboard(&h, &mut dave, "dave@example.com", "dave", "purple monkey").await;
+
+    // Alice creates a named group with Bob and Carol.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateGroup {
+                name: Some("équipe".into()),
+                members: vec![bob_id, carol_id],
+            },
+        )
+        .await;
+    let dm = match r.as_slice() {
+        [ServerMsg::GroupCreated {
+            dm,
+            name,
+            participants,
+        }] if participants.len() == 3 && name.as_deref() == Some("équipe") => *dm,
+        other => panic!("create group: {other:?}"),
+    };
+    // Bob and Carol were each notified of the new group.
+    assert!(
+        matches!(bob.drain().as_slice(), [ServerMsg::GroupCreated { dm: d, .. }] if *d == dm),
+        "bob notified"
+    );
+    assert!(
+        matches!(carol.drain().as_slice(), [ServerMsg::GroupCreated { dm: d, .. }] if *d == dm),
+        "carol notified"
+    );
+
+    // Carol posts; Alice and Bob receive it, Carol gets her echo.
+    let r = carol
+        .step(
+            &h.svc,
+            ClientMsg::SendMessage {
+                target: MessageTarget::Dm(dm),
+                body: "salut l'équipe".into(),
+                nonce: 1,
+            },
+        )
+        .await;
+    assert!(
+        r.iter()
+            .any(|m| matches!(m, ServerMsg::Message { msg } if msg.body == "salut l'équipe")),
+        "carol echo: {r:?}"
+    );
+    for (who, conn) in [("alice", &mut alice), ("bob", &mut bob)] {
+        let r = conn.drain();
+        assert!(
+            r.iter().any(|m| matches!(m, ServerMsg::Message { msg }
+                if msg.body == "salut l'équipe" && msg.author == carol_id)),
+            "{who} delivery: {r:?}"
+        );
+    }
+
+    // Dave is not a participant and cannot post to the group.
+    let r = dave
+        .step(
+            &h.svc,
+            ClientMsg::SendMessage {
+                target: MessageTarget::Dm(dm),
+                body: "intrus".into(),
+                nonce: 2,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }]
+        ),
+        "non-participant denied: {r:?}"
+    );
+}
