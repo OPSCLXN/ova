@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ova_auth::{totp, SecretKey};
 use ova_client::{Session, Transport};
 use ova_net::{tls, Server};
-use ova_proto::{ClientMsg, ServerMsg, UserId};
+use ova_proto::{ClientMsg, MessageTarget, ServerMsg, UserId};
 use ova_server::{serve, Db, DevMailer, Hub, Mailer, Service};
 
 /// A running in-process server for one test.
@@ -103,7 +103,7 @@ async fn next_message(s: &mut Session) -> ova_proto::ChatMessage {
         .recv_until(|m| matches!(m, ServerMsg::Message { .. }), &mut skipped)
         .await
     {
-        Some(ServerMsg::Message { msg, .. }) => msg,
+        Some(ServerMsg::Message { msg }) => msg,
         other => panic!("expected a Message, got {other:?} (skipped {skipped:?})"),
     }
 }
@@ -143,7 +143,7 @@ async fn two_accounts_dm_via_the_server() {
     // to Alice.
     alice
         .send(ClientMsg::SendMessage {
-            dm,
+            target: MessageTarget::Dm(dm),
             body: "salut bob".into(),
             nonce: 1,
         })
@@ -156,11 +156,11 @@ async fn two_accounts_dm_via_the_server() {
 
     let echo = next_message(&mut alice).await;
     assert_eq!(echo.body, "salut bob");
-    assert_eq!(echo.dm, dm);
+    assert_eq!(echo.target, MessageTarget::Dm(dm));
 
     // Bob replies; Alice receives it.
     bob.send(ClientMsg::SendMessage {
-        dm,
+        target: MessageTarget::Dm(dm),
         body: "salut alice".into(),
         nonce: 2,
     })
@@ -244,7 +244,7 @@ async fn reconnection_resumes_the_session() {
         other => panic!("search: {other:?}"),
     };
     erin.send(ClientMsg::SendMessage {
-        dm,
+        target: MessageTarget::Dm(dm),
         body: "before".into(),
         nonce: 1,
     })
@@ -267,7 +267,7 @@ async fn reconnection_resumes_the_session() {
 
     // The conversation continues across the reconnection.
     erin.send(ClientMsg::SendMessage {
-        dm,
+        target: MessageTarget::Dm(dm),
         body: "after".into(),
         nonce: 2,
     })

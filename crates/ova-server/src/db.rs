@@ -12,7 +12,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use ova_proto::{ChatMessage, DmId, MessageId, UserId, UserProfile};
+use ova_proto::{
+    Channel, ChannelId, ChannelKind, ChatMessage, DmId, GuildSummary, Member, MessageId,
+    MessageTarget, Permissions, Role, RoleId, ServerId, UserId, UserProfile,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Database errors.
@@ -533,20 +536,22 @@ impl Db {
     /// On a database failure.
     pub async fn insert_message(
         &self,
-        dm: DmId,
+        target: MessageTarget,
         author: UserId,
         body: String,
         now_ms: i64,
     ) -> Result<ChatMessage, DbError> {
+        let (kind, tid) = target_cols(target);
         self.call(move |c| {
             c.execute(
-                "INSERT INTO messages (dm_id, author_id, body, created_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![sql_id(dm), sql_id(author), body, now_ms],
+                "INSERT INTO messages (target_kind, target_id, author_id, body, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![kind, tid, sql_id(author), body, now_ms],
             )?;
             let id = c.last_insert_rowid() as u64;
             Ok(ChatMessage {
                 id,
-                dm,
+                target,
                 author,
                 body,
                 created_unix_ms: now_ms as u64,
@@ -562,33 +567,519 @@ impl Db {
     /// On a database failure.
     pub async fn history(
         &self,
-        dm: DmId,
+        target: MessageTarget,
         before: Option<MessageId>,
         limit: u16,
     ) -> Result<(Vec<ChatMessage>, bool), DbError> {
         let limit = limit.clamp(1, 200);
+        let (kind, tid) = target_cols(target);
         self.call(move |c| {
             let fetch = i64::from(limit) + 1; // one extra to detect "more"
             let before_val = before.unwrap_or(i64::MAX as u64) as i64;
             let mut stmt = c.prepare(
-                "SELECT id, dm_id, author_id, body, created_ms FROM messages
-                 WHERE dm_id = ?1 AND id < ?2
-                 ORDER BY id DESC LIMIT ?3",
+                "SELECT id, author_id, body, created_ms FROM messages
+                 WHERE target_kind = ?1 AND target_id = ?2 AND id < ?3
+                 ORDER BY id DESC LIMIT ?4",
             )?;
             let mut rows: Vec<ChatMessage> = stmt
-                .query_map(params![sql_id(dm), before_val, fetch], |r| {
+                .query_map(params![kind, tid, before_val, fetch], |r| {
                     Ok(ChatMessage {
                         id: id_col(r, 0)?,
-                        dm: id_col(r, 1)?,
-                        author: id_col(r, 2)?,
-                        body: r.get(3)?,
-                        created_unix_ms: r.get::<_, i64>(4)? as u64,
+                        target,
+                        author: id_col(r, 1)?,
+                        body: r.get(2)?,
+                        created_unix_ms: r.get::<_, i64>(3)? as u64,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let more = rows.len() > limit as usize;
             rows.truncate(limit as usize);
             Ok((rows, more))
+        })
+        .await
+    }
+
+    // --- Servers / guilds (M3) -------------------------------------------
+
+    /// Create a server owned by `owner`, with a default `@everyone` role
+    /// (granting the baseline permissions) assigned to the owner, and a default
+    /// `general` text channel. Returns the summary and the general channel.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn create_server(
+        &self,
+        owner: UserId,
+        name: String,
+        now_ms: i64,
+    ) -> Result<(GuildSummary, Channel), DbError> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO servers (owner_id, name, created_ms) VALUES (?1, ?2, ?3)",
+                params![sql_id(owner), name, now_ms],
+            )?;
+            let server = tx.last_insert_rowid() as u64;
+            tx.execute(
+                "INSERT INTO members (server_id, user_id, nickname, joined_ms)
+                 VALUES (?1, ?2, NULL, ?3)",
+                params![sql_id(server), sql_id(owner), now_ms],
+            )?;
+            // Default @everyone role: baseline permissions for all members.
+            let everyone = Permissions::VIEW_CHANNEL
+                .union(Permissions::SEND_MESSAGES)
+                .union(Permissions::ATTACH_FILES)
+                .union(Permissions::CONNECT)
+                .union(Permissions::SPEAK);
+            tx.execute(
+                "INSERT INTO roles (server_id, name, color, position, perms)
+                 VALUES (?1, '@everyone', 0, 0, ?2)",
+                params![sql_id(server), perms_col(everyone)],
+            )?;
+            let role = tx.last_insert_rowid() as u64;
+            tx.execute(
+                "INSERT INTO role_assignments (server_id, user_id, role_id) VALUES (?1, ?2, ?3)",
+                params![sql_id(server), sql_id(owner), sql_id(role)],
+            )?;
+            tx.execute(
+                "INSERT INTO channels (server_id, kind, name, topic, position)
+                 VALUES (?1, 0, 'general', '', 0)",
+                params![sql_id(server)],
+            )?;
+            let channel_id = tx.last_insert_rowid() as u64;
+            tx.commit()?;
+            Ok((
+                GuildSummary {
+                    id: server,
+                    name,
+                    owner,
+                },
+                Channel {
+                    id: channel_id,
+                    server,
+                    kind: ChannelKind::Text,
+                    name: "general".to_string(),
+                    topic: String::new(),
+                    position: 0,
+                },
+            ))
+        })
+        .await
+    }
+
+    /// The servers `user` belongs to.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn list_servers(&self, user: UserId) -> Result<Vec<GuildSummary>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT s.id, s.name, s.owner_id FROM servers s
+                 JOIN members m ON m.server_id = s.id
+                 WHERE m.user_id = ?1 ORDER BY s.id",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(user)], guild_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// A server summary by id.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn server_summary(&self, server: ServerId) -> Result<Option<GuildSummary>, DbError> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT id, name, owner_id FROM servers WHERE id = ?1",
+                params![sql_id(server)],
+                guild_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await
+    }
+
+    /// Whether `user` is a member of `server`.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn is_member(&self, server: ServerId, user: UserId) -> Result<bool, DbError> {
+        self.call(move |c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2",
+                params![sql_id(server), sql_id(user)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })
+        .await
+    }
+
+    /// Add `user` to `server` (idempotent) and assign the `@everyone` role.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn add_member(
+        &self,
+        server: ServerId,
+        user: UserId,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO members (server_id, user_id, nickname, joined_ms)
+                 VALUES (?1, ?2, NULL, ?3)",
+                params![sql_id(server), sql_id(user), now_ms],
+            )?;
+            // Assign @everyone (position 0) if present.
+            let everyone: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM roles WHERE server_id = ?1 AND position = 0 ORDER BY id LIMIT 1",
+                    params![sql_id(server)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(role) = everyone {
+                tx.execute(
+                    "INSERT OR IGNORE INTO role_assignments (server_id, user_id, role_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![sql_id(server), sql_id(user), role],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Create a channel in a server.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn create_channel(
+        &self,
+        server: ServerId,
+        kind: ChannelKind,
+        name: String,
+        topic: String,
+    ) -> Result<Channel, DbError> {
+        let kind_i = channel_kind_col(kind);
+        self.call(move |c| {
+            let position: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM channels WHERE server_id = ?1",
+                    params![sql_id(server)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            c.execute(
+                "INSERT INTO channels (server_id, kind, name, topic, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![sql_id(server), kind_i, name, topic, position],
+            )?;
+            let id = c.last_insert_rowid() as u64;
+            Ok(Channel {
+                id,
+                server,
+                kind,
+                name,
+                topic,
+                position: i32::try_from(position).unwrap_or(0),
+            })
+        })
+        .await
+    }
+
+    /// List a server's channels, by position.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn list_channels(&self, server: ServerId) -> Result<Vec<Channel>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, server_id, kind, name, topic, position FROM channels
+                 WHERE server_id = ?1 ORDER BY position, id",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(server)], channel_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Fetch a channel by id.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn channel(&self, channel: ChannelId) -> Result<Option<Channel>, DbError> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT id, server_id, kind, name, topic, position FROM channels WHERE id = ?1",
+                params![sql_id(channel)],
+                channel_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await
+    }
+
+    /// Create a role in a server (position above `@everyone`).
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn create_role(
+        &self,
+        server: ServerId,
+        name: String,
+        color: u32,
+        permissions: Permissions,
+    ) -> Result<Role, DbError> {
+        self.call(move |c| {
+            let position: i64 = c
+                .query_row(
+                    "SELECT COALESCE(MAX(position) + 1, 1) FROM roles WHERE server_id = ?1",
+                    params![sql_id(server)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(1);
+            c.execute(
+                "INSERT INTO roles (server_id, name, color, position, perms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    sql_id(server),
+                    name,
+                    i64::from(color),
+                    position,
+                    perms_col(permissions)
+                ],
+            )?;
+            let id = c.last_insert_rowid() as u64;
+            Ok(Role {
+                id,
+                server,
+                name,
+                color,
+                position: i32::try_from(position).unwrap_or(0),
+                permissions,
+            })
+        })
+        .await
+    }
+
+    /// List a server's roles, by position.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn list_roles(&self, server: ServerId) -> Result<Vec<Role>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, server_id, name, color, position, perms FROM roles
+                 WHERE server_id = ?1 ORDER BY position, id",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(server)], role_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Assign a role to a member (idempotent). Returns whether the role and
+    /// member both belong to `server`.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn assign_role(
+        &self,
+        server: ServerId,
+        user: UserId,
+        role: RoleId,
+    ) -> Result<bool, DbError> {
+        self.call(move |c| {
+            let role_ok: bool = c
+                .query_row(
+                    "SELECT 1 FROM roles WHERE id = ?1 AND server_id = ?2",
+                    params![sql_id(role), sql_id(server)],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            let member_ok: bool = c
+                .query_row(
+                    "SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2",
+                    params![sql_id(server), sql_id(user)],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !(role_ok && member_ok) {
+                return Ok(false);
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO role_assignments (server_id, user_id, role_id)
+                 VALUES (?1, ?2, ?3)",
+                params![sql_id(server), sql_id(user), sql_id(role)],
+            )?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// List a server's members with their roles.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn list_members(&self, server: ServerId) -> Result<Vec<Member>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT u.id, u.handle, u.display_name, m.nickname
+                 FROM members m JOIN users u ON u.id = m.user_id
+                 WHERE m.server_id = ?1 ORDER BY u.id",
+            )?;
+            let base: Vec<(UserProfile, Option<String>)> = stmt
+                .query_map(params![sql_id(server)], |r| {
+                    Ok((
+                        UserProfile {
+                            id: id_col(r, 0)?,
+                            handle: r.get(1)?,
+                            display_name: r.get(2)?,
+                        },
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(base.len());
+            for (user, nickname) in base {
+                let mut rs = c.prepare(
+                    "SELECT role_id FROM role_assignments WHERE server_id = ?1 AND user_id = ?2",
+                )?;
+                let roles = rs
+                    .query_map(params![sql_id(server), sql_id(user.id)], |r| id_col(r, 0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push(Member {
+                    user,
+                    nickname,
+                    roles,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// The effective permissions of `user` in `server`: `all()` for the owner,
+    /// otherwise the union of their assigned roles' permissions. `None` if the
+    /// user is not a member. This is the single authoritative resolver (§1.4).
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn effective_permissions(
+        &self,
+        server: ServerId,
+        user: UserId,
+    ) -> Result<Option<Permissions>, DbError> {
+        self.call(move |c| {
+            let owner: Option<u64> = c
+                .query_row(
+                    "SELECT owner_id FROM servers WHERE id = ?1",
+                    params![sql_id(server)],
+                    |r| id_col(r, 0),
+                )
+                .optional()?;
+            let Some(owner) = owner else {
+                return Ok(None);
+            };
+            let is_member: bool = c
+                .query_row(
+                    "SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2",
+                    params![sql_id(server), sql_id(user)],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !is_member {
+                return Ok(None);
+            }
+            if owner == user {
+                return Ok(Some(Permissions::all()));
+            }
+            let mut stmt = c.prepare(
+                "SELECT r.perms FROM roles r
+                 JOIN role_assignments ra ON ra.role_id = r.id
+                 WHERE ra.server_id = ?1 AND ra.user_id = ?2",
+            )?;
+            let mut acc = Permissions::empty();
+            let bits = stmt
+                .query_map(params![sql_id(server), sql_id(user)], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for b in bits {
+                acc.insert(perms_from(b));
+            }
+            Ok(Some(acc))
+        })
+        .await
+    }
+
+    /// The user ids of every member of a server (channel fan-out set).
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn server_member_ids(&self, server: ServerId) -> Result<Vec<UserId>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare("SELECT user_id FROM members WHERE server_id = ?1")?;
+            let rows = stmt
+                .query_map(params![sql_id(server)], |r| id_col(r, 0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Store an invite code for a server.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn create_invite(
+        &self,
+        server: ServerId,
+        code: String,
+        now_ms: i64,
+    ) -> Result<(), DbError> {
+        self.call(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO invites (code, server_id, created_ms) VALUES (?1, ?2, ?3)",
+                params![code, sql_id(server), now_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Resolve an invite code to its server.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn invite_server(&self, code: String) -> Result<Option<ServerId>, DbError> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT server_id FROM invites WHERE code = ?1",
+                params![code],
+                |r| id_col(r, 0),
+            )
+            .optional()
+            .map_err(DbError::from)
         })
         .await
     }
@@ -612,6 +1103,74 @@ fn profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserProfile> {
         id: id_col(r, 0)?,
         handle: r.get(1)?,
         display_name: r.get(2)?,
+    })
+}
+
+/// Encode a message target as `(kind, id)` columns.
+fn target_cols(target: MessageTarget) -> (i64, i64) {
+    match target {
+        MessageTarget::Dm(id) => (0, sql_id(id)),
+        MessageTarget::Channel(id) => (1, sql_id(id)),
+    }
+}
+
+/// Encode a channel kind as its column value.
+fn channel_kind_col(kind: ChannelKind) -> i64 {
+    match kind {
+        ChannelKind::Text => 0,
+        ChannelKind::Voice => 1,
+    }
+}
+
+/// Decode a channel-kind column (unknown → Text).
+fn channel_kind_from(v: i64) -> ChannelKind {
+    if v == 1 {
+        ChannelKind::Voice
+    } else {
+        ChannelKind::Text
+    }
+}
+
+/// Encode a permission set as its column value.
+fn perms_col(p: Permissions) -> i64 {
+    p.bits() as i64
+}
+
+/// Decode a permission-bits column.
+fn perms_from(v: i64) -> Permissions {
+    Permissions(v as u64)
+}
+
+/// Map a `(id, name, owner_id)` row to a [`GuildSummary`].
+fn guild_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuildSummary> {
+    Ok(GuildSummary {
+        id: id_col(r, 0)?,
+        name: r.get(1)?,
+        owner: id_col(r, 2)?,
+    })
+}
+
+/// Map a `(id, server_id, kind, name, topic, position)` row to a [`Channel`].
+fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Channel> {
+    Ok(Channel {
+        id: id_col(r, 0)?,
+        server: id_col(r, 1)?,
+        kind: channel_kind_from(r.get::<_, i64>(2)?),
+        name: r.get(3)?,
+        topic: r.get(4)?,
+        position: i32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+    })
+}
+
+/// Map a `(id, server_id, name, color, position, perms)` row to a [`Role`].
+fn role_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Role> {
+    Ok(Role {
+        id: id_col(r, 0)?,
+        server: id_col(r, 1)?,
+        name: r.get(2)?,
+        color: u32::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+        position: i32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        permissions: perms_from(r.get::<_, i64>(5)?),
     })
 }
 
@@ -665,12 +1224,58 @@ CREATE TABLE IF NOT EXISTS dm_participants (
     PRIMARY KEY (dm_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    dm_id      INTEGER NOT NULL REFERENCES dms(id),
-    author_id  INTEGER NOT NULL REFERENCES users(id),
-    body       TEXT NOT NULL,
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_kind INTEGER NOT NULL,   -- 0 = DM, 1 = channel
+    target_id   INTEGER NOT NULL,
+    author_id   INTEGER NOT NULL REFERENCES users(id),
+    body        TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_target ON messages(target_kind, target_id, id);
+CREATE INDEX IF NOT EXISTS idx_participants_user ON dm_participants(user_id);
+
+-- Servers (guilds), channels, members, roles, invites (M3).
+CREATE TABLE IF NOT EXISTS servers (
+    id         INTEGER PRIMARY KEY,
+    owner_id   INTEGER NOT NULL REFERENCES users(id),
+    name       TEXT NOT NULL,
     created_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_messages_dm ON messages(dm_id, id);
-CREATE INDEX IF NOT EXISTS idx_participants_user ON dm_participants(user_id);
+CREATE TABLE IF NOT EXISTS channels (
+    id        INTEGER PRIMARY KEY,
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    kind      INTEGER NOT NULL,   -- 0 = text, 1 = voice
+    name      TEXT NOT NULL,
+    topic     TEXT NOT NULL DEFAULT '',
+    position  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_channels_server ON channels(server_id, position);
+CREATE TABLE IF NOT EXISTS members (
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    user_id   INTEGER NOT NULL REFERENCES users(id),
+    nickname  TEXT,
+    joined_ms INTEGER NOT NULL,
+    PRIMARY KEY (server_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
+CREATE TABLE IF NOT EXISTS roles (
+    id        INTEGER PRIMARY KEY,
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    name      TEXT NOT NULL,
+    color     INTEGER NOT NULL DEFAULT 0,
+    position  INTEGER NOT NULL DEFAULT 0,
+    perms     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_roles_server ON roles(server_id, position);
+CREATE TABLE IF NOT EXISTS role_assignments (
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    user_id   INTEGER NOT NULL REFERENCES users(id),
+    role_id   INTEGER NOT NULL REFERENCES roles(id),
+    PRIMARY KEY (server_id, user_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS invites (
+    code       TEXT PRIMARY KEY,
+    server_id  INTEGER NOT NULL REFERENCES servers(id),
+    created_ms INTEGER NOT NULL
+);
 ";

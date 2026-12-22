@@ -13,7 +13,8 @@ use std::sync::Arc;
 use ova_auth::policy;
 use ova_auth::{password, recovery, secretbox, token, totp, SecretKey};
 use ova_proto::{
-    ClientMsg, DmId, ErrorCode, MessageId, Presence, ServerMsg, SessionGrant, UserId, UserProfile,
+    ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, Presence, RoleId,
+    ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
 };
 
 use crate::db::{CreateUser, Db};
@@ -125,12 +126,47 @@ impl Service {
             ClientMsg::TotpEnrollConfirm { code } => self.enroll_confirm(tx, st, code).await,
             ClientMsg::SearchUser { handle } => self.search(tx, st, handle).await,
             ClientMsg::OpenDm { user } => self.open_dm(tx, st, user).await,
-            ClientMsg::SendMessage { dm, body, nonce } => {
-                self.send_message(tx, st, dm, body, nonce).await;
+            ClientMsg::SendMessage {
+                target,
+                body,
+                nonce,
+            } => {
+                self.send_message(tx, st, target, body, nonce).await;
             }
-            ClientMsg::History { dm, before, limit } => {
-                self.history(tx, st, dm, before, limit).await;
+            ClientMsg::History {
+                target,
+                before,
+                limit,
+            } => {
+                self.history(tx, st, target, before, limit).await;
             }
+            ClientMsg::ListServers => self.list_servers(tx, st).await,
+            ClientMsg::CreateServer { name } => self.create_server(tx, st, name).await,
+            ClientMsg::CreateChannel {
+                server,
+                kind,
+                name,
+                topic,
+            } => self.create_channel(tx, st, server, kind, name, topic).await,
+            ClientMsg::ListChannels { server } => self.list_channels(tx, st, server).await,
+            ClientMsg::CreateRole {
+                server,
+                name,
+                color,
+                permissions,
+            } => {
+                self.create_role(tx, st, server, name, color, permissions)
+                    .await;
+            }
+            ClientMsg::ListRoles { server } => self.list_roles(tx, st, server).await,
+            ClientMsg::AssignRole {
+                server,
+                member,
+                role,
+            } => self.assign_role(tx, st, server, member, role).await,
+            ClientMsg::ListMembers { server } => self.list_members(tx, st, server).await,
+            ClientMsg::CreateInvite { server } => self.create_invite(tx, st, server).await,
+            ClientMsg::JoinInvite { code } => self.join_invite(tx, st, code).await,
         }
     }
 
@@ -396,26 +432,75 @@ impl Service {
         }
     }
 
-    async fn send_message(&self, tx: &Outbox, st: &ConnState, dm: DmId, body: String, _nonce: u64) {
+    async fn send_message(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        target: MessageTarget,
+        body: String,
+        _nonce: u64,
+    ) {
         let Some(me) = authed(st) else {
             return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
         };
         if body.trim().is_empty() || body.len() > MAX_BODY {
             return err(tx, ErrorCode::Protocol, "message vide ou trop long");
         }
-        match self.db.is_participant(dm, me).await {
-            Ok(true) => {}
-            Ok(false) => return err(tx, ErrorCode::NotFound, "conversation inconnue"),
-            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
-        }
-        let msg = match self.db.insert_message(dm, me, body, now_ms()).await {
+        // Authorize and resolve the delivery set, server-side.
+        let recipients = match self.authorize_post(tx, me, target).await {
+            Some(r) => r,
+            None => return, // authorize_post already replied with the error
+        };
+        let msg = match self.db.insert_message(target, me, body, now_ms()).await {
             Ok(m) => m,
             Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
         };
-        if let Ok(participants) = self.db.dm_participants(dm).await {
-            let out = ServerMsg::Message { dm, msg };
-            for p in participants {
-                self.hub.send_to_user(p, &out);
+        let out = ServerMsg::Message { msg };
+        for u in recipients {
+            self.hub.send_to_user(u, &out);
+        }
+    }
+
+    /// Check that `me` may post to `target` and return the user ids to deliver
+    /// to (participants for a DM, members for a channel). Replies with the
+    /// appropriate error and returns `None` if not allowed.
+    async fn authorize_post(
+        &self,
+        tx: &Outbox,
+        me: UserId,
+        target: MessageTarget,
+    ) -> Option<Vec<UserId>> {
+        match target {
+            MessageTarget::Dm(dm) => match self.db.is_participant(dm, me).await {
+                Ok(true) => self.db.dm_participants(dm).await.ok(),
+                Ok(false) => {
+                    err(tx, ErrorCode::NotFound, "conversation inconnue");
+                    None
+                }
+                Err(_) => {
+                    err(tx, ErrorCode::Internal, "base de données");
+                    None
+                }
+            },
+            MessageTarget::Channel(ch) => {
+                let server = match self.db.channel(ch).await {
+                    Ok(Some(c)) => c.server,
+                    Ok(None) => {
+                        err(tx, ErrorCode::NotFound, "salon inconnu");
+                        return None;
+                    }
+                    Err(_) => {
+                        err(tx, ErrorCode::Internal, "base de données");
+                        return None;
+                    }
+                };
+                if !self
+                    .require_perm(tx, server, me, Permissions::SEND_MESSAGES)
+                    .await
+                {
+                    return None;
+                }
+                self.db.server_member_ids(server).await.ok()
             }
         }
     }
@@ -424,21 +509,273 @@ impl Service {
         &self,
         tx: &Outbox,
         st: &ConnState,
-        dm: DmId,
+        target: MessageTarget,
         before: Option<MessageId>,
         limit: u16,
     ) {
         let Some(me) = authed(st) else {
             return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
         };
-        match self.db.is_participant(dm, me).await {
-            Ok(true) => {}
-            Ok(false) => return err(tx, ErrorCode::NotFound, "conversation inconnue"),
-            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        let allowed = match target {
+            MessageTarget::Dm(dm) => self.db.is_participant(dm, me).await.unwrap_or(false),
+            MessageTarget::Channel(ch) => match self.db.channel(ch).await {
+                Ok(Some(c)) => self
+                    .effective(c.server, me)
+                    .await
+                    .is_some_and(|p| p.allows(Permissions::VIEW_CHANNEL)),
+                _ => false,
+            },
+        };
+        if !allowed {
+            return err(tx, ErrorCode::NotFound, "conversation inconnue");
         }
-        match self.db.history(dm, before, limit).await {
-            Ok((messages, more)) => send(tx, ServerMsg::HistoryPage { dm, messages, more }),
+        match self.db.history(target, before, limit).await {
+            Ok((messages, more)) => send(
+                tx,
+                ServerMsg::HistoryPage {
+                    target,
+                    messages,
+                    more,
+                },
+            ),
             Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    // --- Servers / channels / roles (M3) ---------------------------------
+
+    /// A member's effective permissions in a server (`None` if not a member).
+    async fn effective(&self, server: ServerId, user: UserId) -> Option<Permissions> {
+        self.db
+            .effective_permissions(server, user)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Require `needed` of `user` in `server`; on failure reply `Forbidden` and
+    /// return `false`.
+    async fn require_perm(
+        &self,
+        tx: &Outbox,
+        server: ServerId,
+        user: UserId,
+        needed: Permissions,
+    ) -> bool {
+        match self.effective(server, user).await {
+            Some(p) if p.allows(needed) => true,
+            Some(_) => {
+                err(tx, ErrorCode::Forbidden, "permission refusée");
+                false
+            }
+            None => {
+                err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+                false
+            }
+        }
+    }
+
+    async fn list_servers(&self, tx: &Outbox, st: &ConnState) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        match self.db.list_servers(me).await {
+            Ok(servers) => send(tx, ServerMsg::ServerList { servers }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn create_server(&self, tx: &Outbox, st: &ConnState, name: String) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 100 {
+            return err(tx, ErrorCode::Protocol, "nom de serveur invalide");
+        }
+        match self.db.create_server(me, name, now_ms()).await {
+            Ok((server, _general)) => send(tx, ServerMsg::ServerCreated { server }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn create_channel(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        server: ServerId,
+        kind: ChannelKind,
+        name: String,
+        topic: String,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if !self
+            .require_perm(tx, server, me, Permissions::MANAGE_CHANNELS)
+            .await
+        {
+            return;
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 100 {
+            return err(tx, ErrorCode::Protocol, "nom de salon invalide");
+        }
+        match self.db.create_channel(server, kind, name, topic).await {
+            Ok(channel) => send(tx, ServerMsg::ChannelCreated { channel }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn list_channels(&self, tx: &Outbox, st: &ConnState, server: ServerId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if self.effective(server, me).await.is_none() {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        }
+        match self.db.list_channels(server).await {
+            Ok(channels) => send(tx, ServerMsg::ChannelList { server, channels }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn create_role(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        server: ServerId,
+        name: String,
+        color: u32,
+        permissions: Permissions,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let Some(mine) = self.effective(server, me).await else {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        };
+        if !mine.allows(Permissions::MANAGE_ROLES) {
+            return err(tx, ErrorCode::Forbidden, "permission refusée");
+        }
+        // No privilege escalation: you cannot grant permissions you lack.
+        if !mine.allows(permissions) {
+            return err(
+                tx,
+                ErrorCode::Forbidden,
+                "impossible d'accorder des permissions que vous n'avez pas",
+            );
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 100 {
+            return err(tx, ErrorCode::Protocol, "nom de rôle invalide");
+        }
+        match self.db.create_role(server, name, color, permissions).await {
+            Ok(role) => send(tx, ServerMsg::RoleCreated { role }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn list_roles(&self, tx: &Outbox, st: &ConnState, server: ServerId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if self.effective(server, me).await.is_none() {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        }
+        match self.db.list_roles(server).await {
+            Ok(roles) => send(tx, ServerMsg::RoleList { server, roles }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn assign_role(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        server: ServerId,
+        member: UserId,
+        role: RoleId,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let Some(mine) = self.effective(server, me).await else {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        };
+        if !mine.allows(Permissions::MANAGE_ROLES) {
+            return err(tx, ErrorCode::Forbidden, "permission refusée");
+        }
+        let roles = match self.db.list_roles(server).await {
+            Ok(r) => r,
+            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        };
+        let Some(target_role) = roles.into_iter().find(|r| r.id == role) else {
+            return err(tx, ErrorCode::NotFound, "rôle inconnu");
+        };
+        // No privilege escalation: you cannot hand out a role above your own grant.
+        if !mine.allows(target_role.permissions) {
+            return err(tx, ErrorCode::Forbidden, "impossible d'accorder ce rôle");
+        }
+        match self.db.assign_role(server, member, role).await {
+            Ok(true) => send(
+                tx,
+                ServerMsg::RoleAssigned {
+                    server,
+                    member,
+                    role,
+                },
+            ),
+            Ok(false) => err(tx, ErrorCode::NotFound, "membre ou rôle inconnu"),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn list_members(&self, tx: &Outbox, st: &ConnState, server: ServerId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if self.effective(server, me).await.is_none() {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        }
+        match self.db.list_members(server).await {
+            Ok(members) => send(tx, ServerMsg::MemberList { server, members }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn create_invite(&self, tx: &Outbox, st: &ConnState, server: ServerId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if !self
+            .require_perm(tx, server, me, Permissions::MANAGE_SERVER)
+            .await
+        {
+            return;
+        }
+        let code = token::generate_token()[..12].to_string();
+        match self.db.create_invite(server, code.clone(), now_ms()).await {
+            Ok(()) => send(tx, ServerMsg::InviteCreated { server, code }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    async fn join_invite(&self, tx: &Outbox, st: &ConnState, code: String) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let server = match self.db.invite_server(code).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return err(tx, ErrorCode::NotFound, "invitation invalide"),
+            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        };
+        if self.db.add_member(server, me, now_ms()).await.is_err() {
+            return err(tx, ErrorCode::Internal, "base de données");
+        }
+        match self.db.server_summary(server).await {
+            Ok(Some(server)) => send(tx, ServerMsg::JoinedServer { server }),
+            _ => err(tx, ErrorCode::Internal, "base de données"),
         }
     }
 

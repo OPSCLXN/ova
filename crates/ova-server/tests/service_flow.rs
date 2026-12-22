@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use ova_auth::{totp, SecretKey};
-use ova_proto::{ClientMsg, ErrorCode, ServerMsg, UserId};
+use ova_proto::{ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId};
 use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
@@ -139,19 +139,19 @@ async fn two_users_talk_in_a_dm() {
         .step(
             &h.svc,
             ClientMsg::SendMessage {
-                dm,
+                target: MessageTarget::Dm(dm),
                 body: "salut bob".into(),
                 nonce: 1,
             },
         )
         .await;
     assert!(
-        matches!(r.as_slice(), [ServerMsg::Message { dm: d, msg }] if *d == dm && msg.body == "salut bob"),
+        matches!(r.as_slice(), [ServerMsg::Message { msg }] if msg.target == MessageTarget::Dm(dm) && msg.body == "salut bob"),
         "alice echo: {r:?}"
     );
     let r = bob.drain();
     assert!(
-        matches!(r.as_slice(), [ServerMsg::Message { msg, .. }] if msg.body == "salut bob" && msg.author != bob_id),
+        matches!(r.as_slice(), [ServerMsg::Message { msg }] if msg.body == "salut bob" && msg.author != bob_id),
         "bob delivery: {r:?}"
     );
 
@@ -160,7 +160,7 @@ async fn two_users_talk_in_a_dm() {
         .step(
             &h.svc,
             ClientMsg::History {
-                dm,
+                target: MessageTarget::Dm(dm),
                 before: None,
                 limit: 50,
             },
@@ -339,5 +339,239 @@ async fn presence_is_announced_to_dm_peers() {
     assert!(
         matches!(r.as_slice(), [ServerMsg::Presence { user, presence }] if *user == bob_id && matches!(presence, ova_proto::Presence::Online)),
         "online announce: {r:?}"
+    );
+}
+
+#[tokio::test]
+async fn guilds_roles_and_permissions_are_enforced() {
+    let h = Harness::new(false);
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    onboard(
+        &h,
+        &mut alice,
+        "alice@example.com",
+        "alice",
+        "correct horse",
+    )
+    .await;
+    let bob_id = onboard(&h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+
+    // Alice creates a server; she is the owner (ADMINISTRATOR via `all()`).
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateServer {
+                name: "Guilde".into(),
+            },
+        )
+        .await;
+    let server = match r.as_slice() {
+        [ServerMsg::ServerCreated { server }] if server.owner == 1 => server.id,
+        other => panic!("create server: {other:?}"),
+    };
+
+    // A default `general` text channel was created with the server.
+    let r = alice.step(&h.svc, ClientMsg::ListChannels { server }).await;
+    let general = match r.as_slice() {
+        [ServerMsg::ChannelList { channels, .. }]
+            if channels.len() == 1 && channels[0].name == "general" =>
+        {
+            channels[0].id
+        }
+        other => panic!("list channels: {other:?}"),
+    };
+
+    // Owner may create a channel (has MANAGE_CHANNELS).
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Text,
+                name: "annonces".into(),
+                topic: "les annonces".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::ChannelCreated { .. }]),
+        "owner channel: {r:?}"
+    );
+
+    // Alice invites Bob; Bob joins with the code.
+    let r = alice.step(&h.svc, ClientMsg::CreateInvite { server }).await;
+    let code = match r.as_slice() {
+        [ServerMsg::InviteCreated { code, .. }] => code.clone(),
+        other => panic!("invite: {other:?}"),
+    };
+    let r = bob.step(&h.svc, ClientMsg::JoinInvite { code }).await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::JoinedServer { server: s }] if s.id == server),
+        "join: {r:?}"
+    );
+
+    // Bob (only `@everyone`) may post to the channel, and Alice — a member —
+    // receives the fan-out.
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::SendMessage {
+                target: MessageTarget::Channel(general),
+                body: "coucou".into(),
+                nonce: 1,
+            },
+        )
+        .await;
+    assert!(
+        r.iter()
+            .any(|m| matches!(m, ServerMsg::Message { msg } if msg.body == "coucou")),
+        "bob echo: {r:?}"
+    );
+    let r = alice.drain();
+    assert!(
+        r.iter().any(|m| matches!(m, ServerMsg::Message { msg }
+            if msg.body == "coucou" && msg.author == bob_id)),
+        "alice fan-out: {r:?}"
+    );
+
+    // Bob lacks MANAGE_CHANNELS → cannot create a channel.
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Text,
+                name: "pirate".into(),
+                topic: String::new(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }]
+        ),
+        "bob channel denied: {r:?}"
+    );
+
+    // Bob lacks MANAGE_ROLES → cannot create a role.
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::CreateRole {
+                server,
+                name: "pirate".into(),
+                color: 0,
+                permissions: Permissions::MANAGE_CHANNELS,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }]
+        ),
+        "bob role denied: {r:?}"
+    );
+
+    // Alice creates a `mod` role granting MANAGE_CHANNELS and assigns it to Bob.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateRole {
+                server,
+                name: "mod".into(),
+                color: 0x0033_66ff,
+                permissions: Permissions::MANAGE_CHANNELS,
+            },
+        )
+        .await;
+    let role = match r.as_slice() {
+        [ServerMsg::RoleCreated { role }] => role.id,
+        other => panic!("create role: {other:?}"),
+    };
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::AssignRole {
+                server,
+                member: bob_id,
+                role,
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::RoleAssigned { .. }]),
+        "assign: {r:?}"
+    );
+
+    // Bob can now create a channel...
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Voice,
+                name: "vocal".into(),
+                topic: String::new(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::ChannelCreated { channel }] if channel.kind == ChannelKind::Voice),
+        "bob channel now allowed: {r:?}"
+    );
+
+    // ...but still cannot manage roles (MANAGE_CHANNELS ≠ MANAGE_ROLES): no
+    // privilege escalation.
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::CreateRole {
+                server,
+                name: "x".into(),
+                color: 0,
+                permissions: Permissions::empty(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }]
+        ),
+        "bob still cannot manage roles: {r:?}"
+    );
+
+    // A non-member cannot even list the channels.
+    let mut carol = Conn::new(3);
+    onboard(
+        &h,
+        &mut carol,
+        "carol@example.com",
+        "carol",
+        "stapler horse",
+    )
+    .await;
+    let r = carol.step(&h.svc, ClientMsg::ListChannels { server }).await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }]
+        ),
+        "non-member denied: {r:?}"
     );
 }

@@ -6,14 +6,22 @@
 //! session resume), user search, 1-1 DMs, message history and presence; later
 //! milestones extend these enums (servers, roles, attachments, calls).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Server-assigned user id.
 pub type UserId = u64;
 /// Server-assigned direct-message (conversation) id.
 pub type DmId = u64;
-/// Server-assigned message id (monotonic within a DM).
+/// Server-assigned message id (monotonic within a conversation).
 pub type MessageId = u64;
+/// Server-assigned server (guild) id.
+pub type ServerId = u64;
+/// Server-assigned channel id.
+pub type ChannelId = u64;
+/// Server-assigned role id.
+pub type RoleId = u64;
 
 /// A user's public profile, as shown to others.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,13 +43,200 @@ pub enum Presence {
     Offline,
 }
 
+/// A permission set, as a bitfield. Permissions are **authoritative on the
+/// server** (PLAN.md §1.4): the server computes a member's effective set from
+/// their roles and checks every action; the client never decides.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Permissions(pub u64);
+
+impl Permissions {
+    /// See a channel and read its messages.
+    pub const VIEW_CHANNEL: Self = Self(1 << 0);
+    /// Post messages in a channel.
+    pub const SEND_MESSAGES: Self = Self(1 << 1);
+    /// Attach files/images to messages.
+    pub const ATTACH_FILES: Self = Self(1 << 2);
+    /// Delete/pin others' messages.
+    pub const MANAGE_MESSAGES: Self = Self(1 << 3);
+    /// Create/edit/delete channels.
+    pub const MANAGE_CHANNELS: Self = Self(1 << 4);
+    /// Create/edit/delete roles and assign them.
+    pub const MANAGE_ROLES: Self = Self(1 << 5);
+    /// Remove members.
+    pub const KICK_MEMBERS: Self = Self(1 << 6);
+    /// Ban members.
+    pub const BAN_MEMBERS: Self = Self(1 << 7);
+    /// Edit server settings.
+    pub const MANAGE_SERVER: Self = Self(1 << 8);
+    /// Join voice channels.
+    pub const CONNECT: Self = Self(1 << 9);
+    /// Speak in voice.
+    pub const SPEAK: Self = Self(1 << 10);
+    /// Share camera/screen.
+    pub const VIDEO: Self = Self(1 << 11);
+    /// Bypass every permission check.
+    pub const ADMINISTRATOR: Self = Self(1 << 12);
+
+    /// The named permissions, for [`Permissions::all`] and `Debug`.
+    const NAMED: &'static [(Self, &'static str)] = &[
+        (Self::VIEW_CHANNEL, "VIEW_CHANNEL"),
+        (Self::SEND_MESSAGES, "SEND_MESSAGES"),
+        (Self::ATTACH_FILES, "ATTACH_FILES"),
+        (Self::MANAGE_MESSAGES, "MANAGE_MESSAGES"),
+        (Self::MANAGE_CHANNELS, "MANAGE_CHANNELS"),
+        (Self::MANAGE_ROLES, "MANAGE_ROLES"),
+        (Self::KICK_MEMBERS, "KICK_MEMBERS"),
+        (Self::BAN_MEMBERS, "BAN_MEMBERS"),
+        (Self::MANAGE_SERVER, "MANAGE_SERVER"),
+        (Self::CONNECT, "CONNECT"),
+        (Self::SPEAK, "SPEAK"),
+        (Self::VIDEO, "VIDEO"),
+        (Self::ADMINISTRATOR, "ADMINISTRATOR"),
+    ];
+
+    /// The empty set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Union of two sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether `self` contains every bit of `other`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Add `other`'s bits in place.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Every named permission (a convenient "owner" default).
+    #[must_use]
+    pub fn all() -> Self {
+        let mut acc = Self::empty();
+        let mut i = 0;
+        while i < Self::NAMED.len() {
+            acc = acc.union(Self::NAMED[i].0);
+            i += 1;
+        }
+        acc
+    }
+
+    /// The effective check: `ADMINISTRATOR` satisfies any requirement.
+    #[must_use]
+    pub fn allows(self, needed: Self) -> bool {
+        self.contains(Self::ADMINISTRATOR) || self.contains(needed)
+    }
+}
+
+impl fmt::Debug for Permissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            return f.write_str("Permissions(∅)");
+        }
+        let names: Vec<&str> = Self::NAMED
+            .iter()
+            .filter(|(p, _)| self.contains(*p))
+            .map(|&(_, n)| n)
+            .collect();
+        write!(f, "Permissions({})", names.join(" | "))
+    }
+}
+
+/// The kind of a server channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelKind {
+    /// A text channel.
+    Text,
+    /// A voice channel (media plane arrives in M5).
+    Voice,
+}
+
+/// A server (guild) summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildSummary {
+    /// Stable id.
+    pub id: ServerId,
+    /// Display name.
+    pub name: String,
+    /// Owner's user id.
+    pub owner: UserId,
+}
+
+/// A channel within a server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    /// Stable id.
+    pub id: ChannelId,
+    /// Owning server.
+    pub server: ServerId,
+    /// Text or voice.
+    pub kind: ChannelKind,
+    /// Display name.
+    pub name: String,
+    /// Topic (may be empty).
+    pub topic: String,
+    /// Sort position.
+    pub position: i32,
+}
+
+/// A role within a server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Role {
+    /// Stable id.
+    pub id: RoleId,
+    /// Owning server.
+    pub server: ServerId,
+    /// Display name.
+    pub name: String,
+    /// Packed 0xRRGGBB colour.
+    pub color: u32,
+    /// Hierarchy position (higher = more senior).
+    pub position: i32,
+    /// This role's permission bits.
+    pub permissions: Permissions,
+}
+
+/// A server member and their roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// The member's public profile.
+    pub user: UserProfile,
+    /// Optional per-server nickname.
+    pub nickname: Option<String>,
+    /// Role ids held in this server.
+    pub roles: Vec<RoleId>,
+}
+
+/// Where a message lives: a direct conversation or a server channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageTarget {
+    /// A 1-1 or group direct conversation.
+    Dm(DmId),
+    /// A server text channel.
+    Channel(ChannelId),
+}
+
 /// A chat message as persisted and broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
-    /// Id, monotonic within its DM.
+    /// Id, monotonic within its conversation.
     pub id: MessageId,
-    /// The DM this message belongs to.
-    pub dm: DmId,
+    /// The conversation (DM or channel) this message belongs to.
+    pub target: MessageTarget,
     /// Author's user id.
     pub author: UserId,
     /// Message text.
@@ -80,6 +275,8 @@ pub enum ErrorCode {
     Unverified,
     /// The message was malformed or out of sequence.
     Protocol,
+    /// The caller lacks permission for this action.
+    Forbidden,
     /// Unexpected server-side failure.
     Internal,
 }
@@ -139,10 +336,10 @@ pub enum ClientMsg {
         /// The other participant.
         user: UserId,
     },
-    /// Send a message to a DM. `nonce` lets the client correlate the echo.
+    /// Send a message to a DM or channel. `nonce` lets the client correlate.
     SendMessage {
-        /// Target DM.
-        dm: DmId,
+        /// Target conversation.
+        target: MessageTarget,
         /// Message text.
         body: String,
         /// Client-chosen correlation nonce.
@@ -150,12 +347,75 @@ pub enum ClientMsg {
     },
     /// Request a page of history, older than `before` (or the latest).
     History {
-        /// Target DM.
-        dm: DmId,
+        /// Target conversation.
+        target: MessageTarget,
         /// Return messages with id strictly below this, or latest if `None`.
         before: Option<MessageId>,
         /// Maximum messages to return (server clamps).
         limit: u16,
+    },
+    /// List the servers (guilds) the user belongs to.
+    ListServers,
+    /// Create a server; the caller becomes owner.
+    CreateServer {
+        /// Server name.
+        name: String,
+    },
+    /// Create a channel in a server (needs `MANAGE_CHANNELS`).
+    CreateChannel {
+        /// Owning server.
+        server: ServerId,
+        /// Text or voice.
+        kind: ChannelKind,
+        /// Channel name.
+        name: String,
+        /// Topic (may be empty).
+        topic: String,
+    },
+    /// List a server's channels (needs membership).
+    ListChannels {
+        /// The server.
+        server: ServerId,
+    },
+    /// Create a role in a server (needs `MANAGE_ROLES`).
+    CreateRole {
+        /// Owning server.
+        server: ServerId,
+        /// Role name.
+        name: String,
+        /// Packed 0xRRGGBB colour.
+        color: u32,
+        /// Permission bits.
+        permissions: Permissions,
+    },
+    /// List a server's roles (needs membership).
+    ListRoles {
+        /// The server.
+        server: ServerId,
+    },
+    /// Assign a role to a member (needs `MANAGE_ROLES`).
+    AssignRole {
+        /// Owning server.
+        server: ServerId,
+        /// Target member.
+        member: UserId,
+        /// Role to add.
+        role: RoleId,
+    },
+    /// List a server's members (needs membership).
+    ListMembers {
+        /// The server.
+        server: ServerId,
+    },
+    /// Create an invite code for a server (needs `MANAGE_SERVER`).
+    CreateInvite {
+        /// The server.
+        server: ServerId,
+    },
+    /// Join a server via an invite code.
+    JoinInvite {
+        /// The invite code.
+        code: String,
     },
     /// Liveness/keepalive.
     Ping,
@@ -212,21 +472,82 @@ pub enum ServerMsg {
         /// The other participant.
         participant: UserProfile,
     },
-    /// A new message (echo to the sender, or delivery to a recipient).
+    /// A new message (echo to the sender, or delivery to a recipient). The
+    /// conversation is `msg.target`.
     Message {
-        /// The DM it belongs to.
-        dm: DmId,
         /// The message.
         msg: ChatMessage,
     },
     /// A page of history, newest-first within the page.
     HistoryPage {
-        /// The DM it belongs to.
-        dm: DmId,
+        /// The conversation it belongs to.
+        target: MessageTarget,
         /// The messages (at most the requested limit).
         messages: Vec<ChatMessage>,
         /// Whether older messages remain.
         more: bool,
+    },
+    /// The servers the user belongs to.
+    ServerList {
+        /// The user's servers.
+        servers: Vec<GuildSummary>,
+    },
+    /// A server was created (caller is owner).
+    ServerCreated {
+        /// The new server.
+        server: GuildSummary,
+    },
+    /// A channel was created.
+    ChannelCreated {
+        /// The new channel.
+        channel: Channel,
+    },
+    /// A server's channels.
+    ChannelList {
+        /// The server.
+        server: ServerId,
+        /// Its channels, by position.
+        channels: Vec<Channel>,
+    },
+    /// A role was created.
+    RoleCreated {
+        /// The new role.
+        role: Role,
+    },
+    /// A server's roles.
+    RoleList {
+        /// The server.
+        server: ServerId,
+        /// Its roles, by position.
+        roles: Vec<Role>,
+    },
+    /// A role was assigned to a member.
+    RoleAssigned {
+        /// The server.
+        server: ServerId,
+        /// The member.
+        member: UserId,
+        /// The role added.
+        role: RoleId,
+    },
+    /// A server's members.
+    MemberList {
+        /// The server.
+        server: ServerId,
+        /// Its members and their roles.
+        members: Vec<Member>,
+    },
+    /// An invite code was created.
+    InviteCreated {
+        /// The server.
+        server: ServerId,
+        /// The opaque invite code.
+        code: String,
+    },
+    /// The user joined a server.
+    JoinedServer {
+        /// The joined server.
+        server: GuildSummary,
     },
     /// A presence change for a user the client shares a DM with.
     Presence {
@@ -262,7 +583,7 @@ mod tests {
     #[test]
     fn client_msg_round_trips_through_a_frame() {
         let msg = ClientMsg::SendMessage {
-            dm: 42,
+            target: MessageTarget::Dm(42),
             body: "bonjour".into(),
             nonce: 99,
         };
@@ -302,10 +623,10 @@ mod tests {
     #[test]
     fn optional_and_vec_fields_survive() {
         let msg = ServerMsg::HistoryPage {
-            dm: 1,
+            target: MessageTarget::Dm(1),
             messages: vec![ChatMessage {
                 id: 5,
-                dm: 1,
+                target: MessageTarget::Dm(1),
                 author: 7,
                 body: "hi".into(),
                 created_unix_ms: 1_700_000_000_000,
@@ -316,12 +637,12 @@ mod tests {
         assert_eq!(decode_control::<ServerMsg>(&payload).unwrap(), msg);
 
         let none = ClientMsg::History {
-            dm: 1,
+            target: MessageTarget::Dm(1),
             before: None,
             limit: 50,
         };
         let some = ClientMsg::History {
-            dm: 1,
+            target: MessageTarget::Dm(1),
             before: Some(10),
             limit: 50,
         };
@@ -329,5 +650,35 @@ mod tests {
             postcard::to_stdvec(&none).unwrap(),
             postcard::to_stdvec(&some).unwrap()
         );
+    }
+
+    #[test]
+    fn permissions_semantics() {
+        let p = Permissions::VIEW_CHANNEL.union(Permissions::SEND_MESSAGES);
+        assert!(p.contains(Permissions::VIEW_CHANNEL));
+        assert!(!p.contains(Permissions::MANAGE_ROLES));
+        // ADMINISTRATOR satisfies any requirement via `allows`, not `contains`.
+        let admin = Permissions::ADMINISTRATOR;
+        assert!(admin.allows(Permissions::BAN_MEMBERS));
+        assert!(!admin.contains(Permissions::BAN_MEMBERS));
+        assert!(Permissions::all().contains(Permissions::ADMINISTRATOR));
+        // Round-trips as its bitfield.
+        let back: Permissions = postcard::from_bytes(&postcard::to_stdvec(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(format!("{:?}", Permissions::empty()), "Permissions(∅)");
+    }
+
+    #[test]
+    fn channel_message_round_trips() {
+        let msg = ClientMsg::SendMessage {
+            target: MessageTarget::Channel(7),
+            body: "in a channel".into(),
+            nonce: 3,
+        };
+        let framed = encode_control(&msg).unwrap();
+        let mut d = FrameDecoder::new();
+        d.push(&framed);
+        let payload = d.next_frame().unwrap().unwrap().1;
+        assert_eq!(decode_control::<ClientMsg>(&payload).unwrap(), msg);
     }
 }
