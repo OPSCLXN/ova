@@ -54,7 +54,51 @@ impl Theme {
             warn: Rgb::from_u32(0xf0_a5_4a),
         }
     }
+
+    /// A light theme for bright terminals.
+    #[must_use]
+    pub fn light() -> Self {
+        Self {
+            bg: Rgb::from_u32(0xf7_f8_fa),
+            fg: Rgb::from_u32(0x1b_22_2e),
+            dim: Rgb::from_u32(0x6b_74_82),
+            accent: Rgb::from_u32(0x0a_6c_c4),
+            bar_bg: Rgb::from_u32(0xe4_e8_ee),
+            bar_fg: Rgb::from_u32(0x2a_31_3d),
+            ok: Rgb::from_u32(0x1f_9c_63),
+            warn: Rgb::from_u32(0xb5_6a_12),
+        }
+    }
+
+    /// A high-contrast theme (accessibility): pure black/white with vivid cues.
+    #[must_use]
+    pub fn high_contrast() -> Self {
+        Self {
+            bg: Rgb::from_u32(0x00_00_00),
+            fg: Rgb::from_u32(0xff_ff_ff),
+            dim: Rgb::from_u32(0xc0_c0_c0),
+            accent: Rgb::from_u32(0x00_e5_ff),
+            bar_bg: Rgb::from_u32(0xff_ff_ff),
+            bar_fg: Rgb::from_u32(0x00_00_00),
+            ok: Rgb::from_u32(0x00_ff_5f),
+            warn: Rgb::from_u32(0xff_d7_00),
+        }
+    }
+
+    /// Resolve a theme by its config name (see [`THEME_NAMES`]).
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "dark" => Some(Self::dark()),
+            "light" => Some(Self::light()),
+            "high-contrast" => Some(Self::high_contrast()),
+            _ => None,
+        }
+    }
 }
+
+/// The built-in theme names accepted in configuration.
+pub const THEME_NAMES: &[&str] = &["dark", "light", "high-contrast"];
 
 impl Default for Theme {
     fn default() -> Self {
@@ -191,6 +235,21 @@ mod tests {
         assert!(s.contains("kitty"));
         assert!(s.contains("video ✓"));
         assert!(s.contains("truecolor ✓"));
+    }
+
+    #[test]
+    fn themes_resolve_by_name() {
+        assert_eq!(Theme::by_name("dark"), Some(Theme::dark()));
+        assert_eq!(Theme::by_name("light"), Some(Theme::light()));
+        assert_eq!(
+            Theme::by_name("high-contrast"),
+            Some(Theme::high_contrast())
+        );
+        assert_eq!(Theme::by_name("nope"), None);
+        // Every advertised name resolves.
+        for n in THEME_NAMES {
+            assert!(Theme::by_name(n).is_some(), "{n} resolves");
+        }
     }
 
     #[test]

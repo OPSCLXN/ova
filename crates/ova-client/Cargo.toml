@@ -18,6 +18,9 @@ ova-net.workspace = true
 ova-proto.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+# Config file: human-editable TOML (rented, §0).
+serde.workspace = true
+toml.workspace = true
 
 # Test-only: the end-to-end DM/2FA/reconnection test drives a real in-process
 # server over QUIC loopback. This dev-dependency is test-only and does not make

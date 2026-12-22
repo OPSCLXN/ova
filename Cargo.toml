@@ -47,6 +47,8 @@ thiserror = "2"
 # Payload (de)serialization — the message *bodies*; the framing is ours (§0).
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
+# Human-editable client configuration file format — rented commodity (§0).
+toml = "0.8"
 # Crypto primitives — NEVER home-grown (§0). Passwords, 2FA, CSPRNG, fast hash.
 argon2 = "0.5"
 totp-rs = { version = "5", default-features = false, features = ["gen_secret"] }
