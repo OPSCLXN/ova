@@ -10,4 +10,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "ova-server"
+path = "src/main.rs"
+
 [dependencies]
+ova-proto.workspace = true
+ova-net.workspace = true
+ova-auth.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true

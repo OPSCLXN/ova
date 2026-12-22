@@ -35,7 +35,8 @@ ova-core = { path = "crates/ova-core" }
 ova-term = { path = "crates/ova-term" }
 ova-ui = { path = "crates/ova-ui" }
 ova-proto = { path = "crates/ova-proto" }
-# ova-auth joins below when a crate first depends on it (M2 D), per ADR-0002.
+ova-auth = { path = "crates/ova-auth" }
+ova-net = { path = "crates/ova-net" }
 
 # --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
 thiserror = "2"
@@ -57,6 +58,7 @@ tokio = { version = "1", features = [
     "io-util",
     "sync",
     "time",
+    "signal",
 ] }
 quinn = { version = "0.11", default-features = false, features = [
     "runtime-tokio",
@@ -65,6 +67,14 @@ quinn = { version = "0.11", default-features = false, features = [
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Dev-only self-signed certificate generation for the QUIC endpoint.
 rcgen = "0.13"
+# Server database — bundled SQLite (no system dependency); Postgres later (§8).
+# Pinned to 0.41+: it bundles SQLite >= 3.54.1, which closes RUSTSEC-2026-0459
+# (the uninitialised page-cache read via a crafted sibling -wal). cargo-deny is
+# a release gate, and security advisories are never waived — see ADR-0021.
+rusqlite = { version = "0.41", features = ["bundled"] }
+# Structured logging for the server.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
 libc = "0.2"
 # Windows console API (FFI). Only used by ova-term/ova-media.

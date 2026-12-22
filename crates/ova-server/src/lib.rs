@@ -1,10 +1,37 @@
-//! `ova-server` — the Ova server.
+//! The Ova server: authoritative account, DM and presence logic over QUIC.
 //!
-//! Hot state in memory (presence, sessions, media routing); durable state in a
-//! database (SQLite → Postgres) via `ova-store` for blobs. Permissions are
-//! resolved **authoritatively server-side** (the client is never trusted). The
-//! media SFU forwards voice/camera/screen streams without transcoding. See
-//! docs/PLAN.md §8.
+//! Layering (PLAN.md §4): this crate sits above `ova-net` (transport),
+//! `ova-proto` (wire types) and `ova-auth` (credentials), and owns all business
+//! logic. State is split between durable storage ([`Db`], SQLite) and hot
+//! in-memory routing ([`Hub`]); the [`Service`] ties them together and is the
+//! single authority on every request.
 //!
-//! Becomes a binary (`ova-server`) in M2; a library stub for M0.
+//! The crate is both a library (so integration tests and, later, an embedded
+//! server can drive it in-process) and a binary (`main.rs`).
+
 #![forbid(unsafe_code)]
+
+pub mod db;
+pub mod error;
+pub mod hub;
+pub mod mailer;
+pub mod run;
+pub mod service;
+
+pub use db::Db;
+pub use error::ServerError;
+pub use hub::Hub;
+pub use mailer::{DevMailer, Mailer};
+pub use run::serve;
+pub use service::{ConnState, Service};
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Current Unix time in milliseconds (saturating to 0 before the epoch).
+#[must_use]
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
