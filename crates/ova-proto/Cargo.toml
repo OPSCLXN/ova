@@ -11,3 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

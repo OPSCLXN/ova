@@ -34,9 +34,13 @@ publish = false
 ova-core = { path = "crates/ova-core" }
 ova-term = { path = "crates/ova-term" }
 ova-ui = { path = "crates/ova-ui" }
+ova-proto = { path = "crates/ova-proto" }
 
 # --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
 thiserror = "2"
+# Payload (de)serialization — the message *bodies*; the framing is ours (§0).
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
 # Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
 libc = "0.2"
 # Windows console API (FFI). Only used by ova-term/ova-media.
