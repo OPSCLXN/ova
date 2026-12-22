@@ -14,10 +14,12 @@ use std::sync::Arc;
 use ova_auth::policy;
 use ova_auth::{password, recovery, secretbox, token, totp, SecretKey};
 use ova_proto::{
-    Attachment, ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, Presence,
-    RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
+    Attachment, ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget,
+    Permissions, Presence, RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
 };
 use ova_store::{BlobStore, Challenge};
+
+use crate::voice::{MediaHub, VoiceRooms};
 
 use crate::db::{CreateUser, Db};
 use crate::hub::{ConnId, Hub, Outbox};
@@ -43,6 +45,8 @@ pub struct Service {
     hub: Arc<Hub>,
     mailer: Arc<dyn Mailer>,
     store: BlobStore,
+    voice: Arc<VoiceRooms>,
+    media: Arc<MediaHub>,
     key: Arc<SecretKey>,
     issuer: Arc<str>,
     require_verification: bool,
@@ -116,10 +120,33 @@ impl Service {
             hub,
             mailer,
             store,
+            voice: Arc::new(VoiceRooms::new()),
+            media: Arc::new(MediaHub::new()),
             key: Arc::new(key),
             issuer: issuer.into(),
             require_verification,
         }
+    }
+
+    /// The media hub, so the transport can register/unregister a connection's
+    /// datagram outbox and the relay can reach it.
+    #[must_use]
+    pub fn media(&self) -> &Arc<MediaHub> {
+        &self.media
+    }
+
+    /// Relay an inbound media datagram from `conn` to the other participants of
+    /// its voice channel (the SFU forward — no transcoding). Silently does
+    /// nothing if the sender may not be heard (not seated, no `SPEAK`, muted).
+    pub fn relay_media(&self, conn: ConnId, datagram: Vec<u8>) {
+        let targets = self.voice.forward_targets(conn);
+        let Some((last, rest)) = targets.split_last() else {
+            return;
+        };
+        for &target in rest {
+            self.media.send_to(target, datagram.clone());
+        }
+        self.media.send_to(*last, datagram); // move into the final send
     }
 
     /// Handle one client message for connection `conn_id`.
@@ -204,11 +231,17 @@ impl Service {
             ClientMsg::ListMembers { server } => self.list_members(tx, st, server).await,
             ClientMsg::CreateInvite { server } => self.create_invite(tx, st, server).await,
             ClientMsg::JoinInvite { code } => self.join_invite(tx, st, code).await,
+            ClientMsg::JoinVoice { channel } => self.join_voice(conn_id, tx, st, channel).await,
+            ClientMsg::LeaveVoice => self.leave_voice(conn_id, tx, st).await,
+            ClientMsg::SetMute { muted } => self.set_mute(conn_id, tx, st, muted).await,
         }
     }
 
-    /// Clean up a dropped connection (presence off).
+    /// Clean up a dropped connection: leave any voice channel (notifying peers),
+    /// drop its media outbox, and mark it offline.
     pub async fn disconnect(&self, conn_id: ConnId) {
+        self.leave_voice_conn(conn_id);
+        self.media.unregister(conn_id);
         self.go_offline(conn_id).await;
     }
 
@@ -1023,6 +1056,66 @@ impl Service {
         match self.db.server_summary(server).await {
             Ok(Some(server)) => send(tx, ServerMsg::JoinedServer { server }),
             _ => err(tx, ErrorCode::Internal, "base de données"),
+        }
+    }
+
+    // --- Voice channels / SFU (M5) ---------------------------------------
+
+    async fn join_voice(&self, conn: ConnId, tx: &Outbox, st: &ConnState, channel: ChannelId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let c = match self.db.channel(channel).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return err(tx, ErrorCode::NotFound, "salon inconnu"),
+            Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
+        };
+        if c.kind != ChannelKind::Voice {
+            return err(tx, ErrorCode::Protocol, "pas un salon vocal");
+        }
+        let Some(perms) = self.effective(c.server, me).await else {
+            return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+        };
+        if !perms.allows(Permissions::CONNECT) {
+            return err(tx, ErrorCode::Forbidden, "permission refusée");
+        }
+        let can_speak = perms.allows(Permissions::SPEAK);
+        self.voice.join(conn, me, channel, can_speak);
+        self.notify_voice(channel);
+    }
+
+    async fn leave_voice(&self, conn: ConnId, tx: &Outbox, _st: &ConnState) {
+        if let Some(channel) = self.leave_voice_conn(conn) {
+            send(tx, ServerMsg::VoiceLeft { channel });
+        }
+    }
+
+    async fn set_mute(&self, conn: ConnId, tx: &Outbox, _st: &ConnState, muted: bool) {
+        match self.voice.set_muted(conn, muted) {
+            Some(channel) => self.notify_voice(channel),
+            None => err(tx, ErrorCode::Protocol, "pas dans un salon vocal"),
+        }
+    }
+
+    /// Remove `conn` from its voice channel and tell the remaining members.
+    /// Returns the channel it was in, if any.
+    fn leave_voice_conn(&self, conn: ConnId) -> Option<ChannelId> {
+        let channel = self.voice.leave(conn)?;
+        self.notify_voice(channel);
+        Some(channel)
+    }
+
+    /// Push the current roster of `channel` to every member (control plane).
+    fn notify_voice(&self, channel: ChannelId) {
+        let participants = self.voice.participants(channel);
+        for user in self.voice.member_users(channel) {
+            self.hub.send_to_user(
+                user,
+                &ServerMsg::VoiceState {
+                    channel,
+                    participants: participants.clone(),
+                },
+            );
         }
     }
 

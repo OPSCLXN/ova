@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ova_auth::{totp, SecretKey};
 use ova_proto::{ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId};
-use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service};
+use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service, MEDIA_OUTBOX_CAPACITY};
 use ova_store::BlobStore;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
@@ -896,4 +896,160 @@ async fn attachment_handshake_dedups_and_gcs() {
     );
     let removed = h.svc.sweep_blobs().await.unwrap();
     assert_eq!(removed, 1, "exactly the orphan is collected");
+}
+
+#[tokio::test]
+async fn voice_channel_sfu_forwards_audio_and_respects_mute() {
+    let h = Harness::new(false);
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    let mut carol = Conn::new(3);
+    let mut dave = Conn::new(4);
+    onboard(
+        &h,
+        &mut alice,
+        "alice@example.com",
+        "alice",
+        "correct horse",
+    )
+    .await;
+    let bob_id = onboard(&h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+    let carol_id = onboard(
+        &h,
+        &mut carol,
+        "carol@example.com",
+        "carol",
+        "stapler horse",
+    )
+    .await;
+    onboard(&h, &mut dave, "dave@example.com", "dave", "purple monkey").await;
+
+    // Alice makes a server; Bob and Carol join; Dave does not.
+    let server = match alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateServer {
+                name: "Vocal".into(),
+            },
+        )
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ServerCreated { server }] => server.id,
+        other => panic!("create server: {other:?}"),
+    };
+    let general = match alice
+        .step(&h.svc, ClientMsg::ListChannels { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ChannelList { channels, .. }] => channels[0].id, // default text channel
+        other => panic!("channels: {other:?}"),
+    };
+    let voice_ch = match alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Voice,
+                name: "vocal".into(),
+                topic: String::new(),
+            },
+        )
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ChannelCreated { channel }] => channel.id,
+        other => panic!("create voice channel: {other:?}"),
+    };
+    let code = match alice
+        .step(&h.svc, ClientMsg::CreateInvite { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::InviteCreated { code, .. }] => code.clone(),
+        other => panic!("invite: {other:?}"),
+    };
+    bob.step(&h.svc, ClientMsg::JoinInvite { code: code.clone() })
+        .await;
+    carol.step(&h.svc, ClientMsg::JoinInvite { code }).await;
+
+    // The three join the voice channel; the roster propagates to members.
+    alice
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    bob.step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    let r = carol
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    assert!(
+        r.iter().any(
+            |m| matches!(m, ServerMsg::VoiceState { channel, participants }
+            if *channel == voice_ch && participants.len() == 3)
+        ),
+        "carol sees a 3-person roster: {r:?}"
+    );
+
+    // Register each connection's media (datagram) outbox with the SFU.
+    let (atx, mut arx) = mpsc::channel(MEDIA_OUTBOX_CAPACITY);
+    let (btx, mut brx) = mpsc::channel(MEDIA_OUTBOX_CAPACITY);
+    let (ctx, mut crx) = mpsc::channel(MEDIA_OUTBOX_CAPACITY);
+    h.svc.media().register(alice.id, atx);
+    h.svc.media().register(bob.id, btx);
+    h.svc.media().register(carol.id, ctx);
+
+    // Alice speaks: the SFU forwards her datagram to Bob and Carol, not herself.
+    let packet = vec![0xA, 0xB, 0xC, 0xD];
+    h.svc.relay_media(alice.id, packet.clone());
+    assert_eq!(brx.try_recv().ok(), Some(packet.clone()), "bob hears alice");
+    assert_eq!(
+        crx.try_recv().ok(),
+        Some(packet.clone()),
+        "carol hears alice"
+    );
+    assert!(arx.try_recv().is_err(), "alice does not hear herself");
+
+    // Muted, Alice is not forwarded at all.
+    alice.step(&h.svc, ClientMsg::SetMute { muted: true }).await;
+    h.svc.relay_media(alice.id, vec![9, 9, 9]);
+    assert!(brx.try_recv().is_err(), "muted alice is silent to bob");
+    assert!(crx.try_recv().is_err(), "muted alice is silent to carol");
+
+    // A non-member cannot join voice; joining a text channel as voice is refused.
+    let r = dave
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice_ch })
+        .await;
+    assert!(
+        r.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        )),
+        "non-member voice join denied: {r:?}"
+    );
+    let r = bob
+        .step(&h.svc, ClientMsg::JoinVoice { channel: general })
+        .await;
+    assert!(
+        r.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ErrorCode::Protocol,
+                ..
+            }
+        )),
+        "joining a text channel as voice is refused: {r:?}"
+    );
+
+    // Carol leaves; the remaining roster shrinks and she is told.
+    let r = carol.step(&h.svc, ClientMsg::LeaveVoice).await;
+    assert!(
+        r.iter()
+            .any(|m| matches!(m, ServerMsg::VoiceLeft { channel } if *channel == voice_ch)),
+        "carol gets VoiceLeft: {r:?}"
+    );
+    let _ = (bob_id, carol_id);
 }

@@ -17,6 +17,7 @@ pub mod hub;
 pub mod mailer;
 pub mod run;
 pub mod service;
+pub mod voice;
 
 pub use db::Db;
 pub use error::ServerError;
@@ -24,6 +25,7 @@ pub use hub::Hub;
 pub use mailer::{DevMailer, Mailer};
 pub use run::serve;
 pub use service::{ConnState, Service};
+pub use voice::{MediaHub, VoiceRooms, MEDIA_OUTBOX_CAPACITY};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -221,6 +221,15 @@ pub struct Member {
     pub roles: Vec<RoleId>,
 }
 
+/// A participant in a voice channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceParticipant {
+    /// The connected user.
+    pub user: UserId,
+    /// Whether they are muted.
+    pub muted: bool,
+}
+
 /// Where a message lives: a direct conversation or a server channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageTarget {
@@ -472,6 +481,18 @@ pub enum ClientMsg {
         /// The invite code.
         code: String,
     },
+    /// Join a voice channel (the media plane then carries audio datagrams).
+    JoinVoice {
+        /// The voice channel to join.
+        channel: ChannelId,
+    },
+    /// Leave the current voice channel.
+    LeaveVoice,
+    /// Mute or unmute self in the current voice channel.
+    SetMute {
+        /// Whether the microphone is muted.
+        muted: bool,
+    },
     /// Liveness/keepalive.
     Ping,
 }
@@ -635,6 +656,19 @@ pub enum ServerMsg {
     JoinedServer {
         /// The joined server.
         server: GuildSummary,
+    },
+    /// The current roster of a voice channel (pushed to its members on every
+    /// change, and sent to a member when they join).
+    VoiceState {
+        /// The voice channel.
+        channel: ChannelId,
+        /// Everyone currently connected to it.
+        participants: Vec<VoiceParticipant>,
+    },
+    /// Confirmation that the caller left a voice channel.
+    VoiceLeft {
+        /// The channel left.
+        channel: ChannelId,
     },
     /// A presence change for a user the client shares a DM with.
     Presence {
