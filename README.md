@@ -16,6 +16,7 @@ Client TUI + serveur maison, écrits en **Rust**.
 **M0 — Fondation terminal : livré.** ([compte-rendu](docs/M0.md))
 **M1 — Images HD : livré.** ([compte-rendu](docs/M1.md))
 **M2 — Comptes, transport & messagerie directe : livré.** ([compte-rendu](docs/M2.md))
+**M3 — Serveurs, rôles, DM de groupe & fichiers (CAS) : livré.** ([compte-rendu](docs/M3.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
@@ -26,7 +27,13 @@ M2 ajoute la première chaîne bout en bout : protocole filaire (`ova-proto`), a
 serveur autoritaire (`ova-server` : SQLite, présence en mémoire) et moteur de session client
 (`ova-client::net`). DoD atteinte : deux comptes se parlent en DM via le serveur, 2FA et
 reconnexion prouvés par des tests QUIC de bout en bout.
-Prochaine étape : **M3 — Serveurs/guildes, rôles & permissions, DM de groupe, fichiers + CAS**.
+M3 ajoute les serveurs/guildes (salons texte/voix), un **moteur de permissions autoritaire**
+(rôles, `@everyone`, contournement admin, anti-escalade), les **DM de groupe**, et l'envoi de
+fichiers/images par **magasin adressé par contenu** (`ova-store`) : dédup une-seule-copie,
+**sans oracle d'existence** (preuve de possession), refcount + GC. DoD atteinte : créer un
+serveur, gérer des rôles, partager une image, **renvoi identique = 0 téléversement**, prouvés
+de bout en bout sur QUIC.
+Prochaine étape : **M4 — Vidéo asynchrone (décodage/transcodage FFmpeg)**.
 
 ## Lancer la démo
 
@@ -61,10 +68,11 @@ crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
   ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
-  ova-proto   protocole filaire : cadrage binaire + catalogue de messages
+  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes)
   ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
   ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle
-  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire ; binaire « ova-server »
+  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS ; binaire « ova-server »
+  ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
   ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
-  ova-media ova-store   (stubs, cf. PLAN.md §13)
+  ova-media   (stub, cf. PLAN.md §13)
 ```
