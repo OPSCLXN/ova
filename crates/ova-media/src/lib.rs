@@ -25,12 +25,18 @@ mod audio;
 mod clock;
 mod frame;
 mod gifsrc;
+mod jitter;
+mod packet;
 mod player;
 mod source;
+mod voice;
 
 pub use audio::{AudioClock, AudioRing};
 pub use clock::PlaybackClock;
 pub use frame::Frame;
 pub use gifsrc::GifSource;
+pub use jitter::{JitterBuffer, JitterStats, Playout};
+pub use packet::{MediaPacket, MediaStream, MEDIA_HEADER_LEN};
 pub use player::{Player, PlayerStats};
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
+pub use voice::{PassthroughCodec, VoiceCodec};
