@@ -17,6 +17,7 @@ Client TUI + serveur maison, écrits en **Rust**.
 **M1 — Images HD : livré.** ([compte-rendu](docs/M1.md))
 **M2 — Comptes, transport & messagerie directe : livré.** ([compte-rendu](docs/M2.md))
 **M3 — Serveurs, rôles, DM de groupe & fichiers (CAS) : livré.** ([compte-rendu](docs/M3.md))
+**M4 — Vidéo asynchrone (lecture GIF/vidéo) : livré.** ([compte-rendu](docs/M4.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
@@ -33,7 +34,12 @@ fichiers/images par **magasin adressé par contenu** (`ova-store`) : dédup une-
 **sans oracle d'existence** (preuve de possession), refcount + GC. DoD atteinte : créer un
 serveur, gérer des rôles, partager une image, **renvoi identique = 0 téléversement**, prouvés
 de bout en bout sur QUIC.
-Prochaine étape : **M4 — Vidéo asynchrone (décodage/transcodage FFmpeg)**.
+M4 ajoute la **pipeline de lecture** média (`ova-media`) : décodage GIF pur-Rust (LZW loué),
+**file de décodage anticipé bornée** + sélection **drop-late** (fluidité), horloge de lecture
+(play/pause/seek/vitesse) et **synchro A/V** pilotée par une horloge audio à l'échantillon près.
+On loue le codec, on écrit la cadence ; le backend vidéo FFmpeg est un joint sous feature
+(désactivé, faute de libs natives ici). DoD atteinte : lecture fluide bornée, son synchro.
+Prochaine étape : **M5 — Voix temps réel (Opus + SFU, appels de groupe < 150 ms)**.
 
 ## Lancer la démo
 
@@ -73,6 +79,6 @@ crates/
   ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle
   ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS ; binaire « ova-server »
   ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
+  ova-media   pipeline de lecture : décodage GIF (loué), file bornée + drop-late, horloge, synchro A/V
   ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
-  ova-media   (stub, cf. PLAN.md §13)
 ```
