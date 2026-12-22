@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn email_shape() {
-        assert!(validate_email("ops.clxn@gmail.com").is_ok());
+        assert!(validate_email("alice.doe@example.com").is_ok());
         assert!(validate_email("a@b.co").is_ok());
         assert!(validate_email("no-at-sign").is_err());
         assert!(validate_email("@nolocal.com").is_err());
