@@ -11,3 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Content hashing — rented (§0). Dedup / refcount / GC / possession proof: ours.
+blake3.workspace = true
+# CSPRNG for proof-of-possession challenge windows and temp-file names.
+rand.workspace = true
+thiserror.workspace = true

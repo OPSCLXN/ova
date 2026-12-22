@@ -6,6 +6,8 @@
 //! proof-of-possession challenge to avoid an existence oracle (the hashing is
 //! rented from `blake3`; the dedup/refcount/GC logic is ours). See
 //! docs/PLAN.md §3.
-//!
-//! Stub for M0; implemented in M3.
 #![forbid(unsafe_code)]
+
+pub mod blob;
+
+pub use blob::{BlobStore, Challenge, Hash, StoreError};
