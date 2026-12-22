@@ -15,28 +15,37 @@
 //!   [`FrameSource`] seam. It is off by default so the pipeline builds and is
 //!   tested without native dependencies (ADR-0028).
 //!
-//! Later milestones add voice capture/playback (`cpal` + Opus, M5) and camera
-//! (`nokhwa`) / screen capture (`scap`) sources (M6). `unsafe` is permitted in
-//! this crate for FFI, but only under the backend features that need it; the
-//! pure-Rust core forbids it.
+//! Real-time voice (M5) adds the media-plane packet ([`MediaPacket`]), the
+//! [`JitterBuffer`], and the [`VoiceCodec`] seam. Camera & screen share (M6) add
+//! the [`VideoCodec`] seam (pure-Rust [`RawVideoCodec`]; openh264/libvpx behind
+//! features) and video **fragmentation/reassembly** ([`VideoPacketizer`] /
+//! [`VideoReassembler`]) so a frame larger than a datagram crosses the media
+//! plane intact. Camera (`nokhwa`) and screen (`scap`) capture are just
+//! feature-gated [`FrameSource`] backends. `unsafe` is permitted in this crate
+//! for FFI, but only under the backend features that need it; the pure-Rust core
+//! forbids it.
 #![forbid(unsafe_code)]
 
 mod audio;
 mod clock;
+mod fragment;
 mod frame;
 mod gifsrc;
 mod jitter;
 mod packet;
 mod player;
 mod source;
+mod video;
 mod voice;
 
 pub use audio::{AudioClock, AudioRing};
 pub use clock::PlaybackClock;
+pub use fragment::{CompletedFrame, ReassemblyStats, VideoPacketizer, VideoReassembler};
 pub use frame::Frame;
 pub use gifsrc::GifSource;
 pub use jitter::{JitterBuffer, JitterStats, Playout};
 pub use packet::{MediaPacket, MediaStream, MEDIA_HEADER_LEN};
 pub use player::{Player, PlayerStats};
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
+pub use video::{RawVideoCodec, VideoCodec};
 pub use voice::{PassthroughCodec, VoiceCodec};
