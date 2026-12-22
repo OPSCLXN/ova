@@ -38,6 +38,7 @@ ova-proto = { path = "crates/ova-proto" }
 ova-auth = { path = "crates/ova-auth" }
 ova-net = { path = "crates/ova-net" }
 ova-store = { path = "crates/ova-store" }
+ova-media = { path = "crates/ova-media" }
 # Test-only consumer: ova-client's end-to-end test drives an in-process server.
 ova-server = { path = "crates/ova-server" }
 

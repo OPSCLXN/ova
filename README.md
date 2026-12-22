@@ -18,6 +18,7 @@ Client TUI + serveur maison, écrits en **Rust**.
 **M2 — Comptes, transport & messagerie directe : livré.** ([compte-rendu](docs/M2.md))
 **M3 — Serveurs, rôles, DM de groupe & fichiers (CAS) : livré.** ([compte-rendu](docs/M3.md))
 **M4 — Vidéo asynchrone (lecture GIF/vidéo) : livré.** ([compte-rendu](docs/M4.md))
+**M5 — Voix temps réel (SFU, appels de groupe < 150 ms) : livré.** ([compte-rendu](docs/M5.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
@@ -39,7 +40,14 @@ M4 ajoute la **pipeline de lecture** média (`ova-media`) : décodage GIF pur-Ru
 (play/pause/seek/vitesse) et **synchro A/V** pilotée par une horloge audio à l'échantillon près.
 On loue le codec, on écrit la cadence ; le backend vidéo FFmpeg est un joint sous feature
 (désactivé, faute de libs natives ici). DoD atteinte : lecture fluide bornée, son synchro.
-Prochaine étape : **M5 — Voix temps réel (Opus + SFU, appels de groupe < 150 ms)**.
+M5 ajoute la **voix temps réel** : plan média sur **datagrammes QUIC** (non fiables, jamais
+retransmis), cadrage de paquets maison (`MediaPacket`) + **jitter buffer** borné (réordre,
+dissimulation de perte, ~40 ms de latence en régime permanent), et un **SFU** serveur qui
+**relaie sans transcoder** (`VoiceRooms`/`MediaHub`) avec `SPEAK`/`CONNECT` autoritaires et
+mute. Le codec voix est un joint (`PassthroughCodec` pur-Rust livré ; Opus sous feature). DoD
+atteinte : appel de groupe à 3 sur QUIC réel, voix relayée à tous sauf soi, rejouée dans
+l'ordre et intacte, latence ≤ 150 ms — prouvé de bout en bout.
+Prochaine étape : **M6 — Partage caméra & écran**.
 
 ## Lancer la démo
 
@@ -74,11 +82,11 @@ crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
   ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
-  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes)
+  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal)
   ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
-  ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle
-  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS ; binaire « ova-server »
+  ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle + datagrammes média
+  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS, SFU vocal ; binaire « ova-server »
   ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
-  ova-media   pipeline de lecture : décodage GIF (loué), file bornée + drop-late, horloge, synchro A/V
+  ova-media   plan média : lecture (GIF loué, file bornée + drop-late, synchro A/V) + voix (paquet, jitter buffer, joint codec)
   ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
 ```

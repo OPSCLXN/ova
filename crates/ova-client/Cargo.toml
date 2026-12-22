@@ -28,6 +28,9 @@ ova-server.workspace = true
 ova-auth.workspace = true
 # The in-process server needs a content-addressed store for attachments.
 ova-store.workspace = true
+# The voice-call end-to-end test drives the media pipeline (codec + packet +
+# jitter buffer) across the SFU.
+ova-media.workspace = true
 tracing-subscriber.workspace = true
 
 [[bin]]

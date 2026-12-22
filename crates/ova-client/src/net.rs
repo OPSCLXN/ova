@@ -169,6 +169,26 @@ impl Session {
         None
     }
 
+    /// Send one media datagram over the voice/media plane (unreliable and
+    /// unordered — exactly what real-time audio wants, since a late packet is
+    /// worse than a lost one).
+    ///
+    /// # Errors
+    /// If the datagram cannot be queued (too large for the path, or the peer
+    /// disabled datagrams).
+    pub fn send_datagram(&self, payload: Vec<u8>) -> Result<(), ClientError> {
+        self.conn.send_datagram(payload)?;
+        Ok(())
+    }
+
+    /// Await the next inbound media datagram (e.g. relayed voice).
+    ///
+    /// # Errors
+    /// If the connection closed.
+    pub async fn recv_datagram(&self) -> Result<Vec<u8>, ClientError> {
+        Ok(self.conn.recv_datagram().await?)
+    }
+
     /// The server's address.
     #[must_use]
     pub fn remote_address(&self) -> SocketAddr {

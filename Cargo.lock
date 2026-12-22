@@ -765,6 +765,7 @@ version = "0.0.0"
 dependencies = [
  "ova-auth",
  "ova-core",
+ "ova-media",
  "ova-net",
  "ova-proto",
  "ova-server",
