@@ -747,9 +747,16 @@ dependencies = [
 name = "ova-client"
 version = "0.0.0"
 dependencies = [
+ "ova-auth",
  "ova-core",
+ "ova-net",
+ "ova-proto",
+ "ova-server",
  "ova-term",
  "ova-ui",
+ "thiserror",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

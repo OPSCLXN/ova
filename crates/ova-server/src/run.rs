@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ova_net::{Connection, Server};
-use ova_proto::{decode_control, encode_control, ClientMsg, ErrorCode, ServerMsg};
+use ova_proto::{decode_payload, encode_payload, ClientMsg, ErrorCode, ServerMsg};
 use tokio::sync::mpsc;
 
 use crate::hub::OUTBOX_CAPACITY;
@@ -49,7 +49,7 @@ async fn handle_connection(conn: Connection, service: Service) {
     // Writer task: drain the outbox to the wire until the channel closes.
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            match encode_control(&msg) {
+            match encode_payload(&msg) {
                 Ok(bytes) => {
                     if writer.send(&bytes).await.is_err() {
                         break;
@@ -64,7 +64,7 @@ async fn handle_connection(conn: Connection, service: Service) {
     let mut st = ConnState::new();
     loop {
         match reader.recv().await {
-            Ok(Some(payload)) => match decode_control::<ClientMsg>(&payload) {
+            Ok(Some(payload)) => match decode_payload::<ClientMsg>(&payload) {
                 Ok(msg) => service.handle(conn_id, &tx, &mut st, msg).await,
                 Err(e) => {
                     tracing::debug!(conn_id, "undecodable frame: {e}");

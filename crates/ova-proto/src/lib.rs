@@ -28,21 +28,44 @@ pub use message::{
 
 use serde::{de::DeserializeOwned, Serialize};
 
-/// Encode a control message into a complete, framed, ready-to-send byte vector.
+/// Serialize a control message **body** (postcard), *without* framing.
+///
+/// Use this when the transport frames separately — e.g. `ova-net`'s control
+/// stream, which length-delimits each body itself. Pairs with [`decode_payload`].
+///
+/// # Errors
+/// If the message cannot be serialized.
+pub fn encode_payload<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtoError> {
+    Ok(postcard::to_stdvec(msg)?)
+}
+
+/// Deserialize a control message body produced by [`encode_payload`] (also the
+/// payload carried inside a [`FrameKind::Control`] frame).
+///
+/// # Errors
+/// If the body cannot be deserialized into `T`.
+pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtoError> {
+    Ok(postcard::from_bytes(payload)?)
+}
+
+/// Encode a control message into a complete, **framed**, ready-to-send byte
+/// vector (`[len][ver][kind][body]`), for writing to a raw byte stream that
+/// does no framing of its own. Pairs with a [`FrameDecoder`] + [`decode_payload`].
 ///
 /// # Errors
 /// If the message cannot be serialized.
 pub fn encode_control<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtoError> {
-    let payload = postcard::to_stdvec(msg)?;
+    let payload = encode_payload(msg)?;
     let mut out = Vec::with_capacity(payload.len() + 8);
     frame::encode(FrameKind::Control, &payload, &mut out);
     Ok(out)
 }
 
-/// Decode a control-frame payload into a typed message.
+/// Decode a control-frame payload into a typed message (alias of
+/// [`decode_payload`], named for symmetry with [`encode_control`]).
 ///
 /// # Errors
 /// If the payload cannot be deserialized into `T`.
 pub fn decode_control<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtoError> {
-    Ok(postcard::from_bytes(payload)?)
+    decode_payload(payload)
 }

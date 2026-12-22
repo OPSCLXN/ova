@@ -37,6 +37,8 @@ ova-ui = { path = "crates/ova-ui" }
 ova-proto = { path = "crates/ova-proto" }
 ova-auth = { path = "crates/ova-auth" }
 ova-net = { path = "crates/ova-net" }
+# Test-only consumer: ova-client's end-to-end test drives an in-process server.
+ova-server = { path = "crates/ova-server" }
 
 # --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
 thiserror = "2"

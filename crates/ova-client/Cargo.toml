@@ -14,6 +14,19 @@ workspace = true
 ova-core.workspace = true
 ova-term.workspace = true
 ova-ui.workspace = true
+ova-net.workspace = true
+ova-proto.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+# Test-only: the end-to-end DM/2FA/reconnection test drives a real in-process
+# server over QUIC loopback. This dev-dependency is test-only and does not make
+# the server part of the client's shipped dependency graph (layering, §4).
+[dev-dependencies]
+ova-server.workspace = true
+# To compute a live TOTP code when driving the 2FA flow end-to-end.
+ova-auth.workspace = true
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "ova"

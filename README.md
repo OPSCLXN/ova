@@ -15,13 +15,18 @@ Client TUI + serveur maison, écrits en **Rust**.
 
 **M0 — Fondation terminal : livré.** ([compte-rendu](docs/M0.md))
 **M1 — Images HD : livré.** ([compte-rendu](docs/M1.md))
+**M2 — Comptes, transport & messagerie directe : livré.** ([compte-rendu](docs/M2.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
 (Synchronized Output, zéro alloc par frame), détection de capacités. Côté image : encodeurs
-**kitty / sixel / iTerm2** (sélection automatique selon le palier) en plus des demi-blocs,
-avec probe de la taille de cellule derrière l'écran alternatif.
-Prochaine étape : **M2 — Comptes & chat privé** (`ova-auth`, `ova-proto`, `ova-net`, `ova-server`).
+**kitty / sixel / iTerm2** (sélection automatique selon le palier) en plus des demi-blocs.
+M2 ajoute la première chaîne bout en bout : protocole filaire (`ova-proto`), authentification
+(`ova-auth` : Argon2id, TOTP 2FA, jetons hachés), transport **QUIC épinglé** (`ova-net`),
+serveur autoritaire (`ova-server` : SQLite, présence en mémoire) et moteur de session client
+(`ova-client::net`). DoD atteinte : deux comptes se parlent en DM via le serveur, 2FA et
+reconnexion prouvés par des tests QUIC de bout en bout.
+Prochaine étape : **M3 — Serveurs/guildes, rôles & permissions, DM de groupe, fichiers + CAS**.
 
 ## Lancer la démo
 
@@ -56,6 +61,10 @@ crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
   ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
-  ova-client  client TUI (M1 : démo images HD ; binaire « ova »)
-  ova-media ova-proto ova-net ova-auth ova-store ova-server   (stubs, cf. PLAN.md §13)
+  ova-proto   protocole filaire : cadrage binaire + catalogue de messages
+  ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
+  ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle
+  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire ; binaire « ova-server »
+  ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
+  ova-media ova-store   (stubs, cf. PLAN.md §13)
 ```
