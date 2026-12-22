@@ -140,6 +140,26 @@ impl Permissions {
     pub fn allows(self, needed: Self) -> bool {
         self.contains(Self::ADMINISTRATOR) || self.contains(needed)
     }
+
+    /// Construct from raw bits (unknown bits are kept, for forward-compat).
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Set-difference: `self` with every bit of `other` removed.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Apply a channel permission override: first clear the `deny` bits, then
+    /// set the `allow` bits (allow wins ties). This is the per-channel layer on
+    /// top of the role-union base (ADR-0031).
+    #[must_use]
+    pub const fn with_override(self, allow: Self, deny: Self) -> Self {
+        Self((self.0 & !deny.0) | allow.0)
+    }
 }
 
 impl fmt::Debug for Permissions {
@@ -241,6 +261,27 @@ pub enum VideoSource {
     Camera,
     /// A screen / window share.
     Screen,
+}
+
+/// Who a per-channel permission override applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverrideTarget {
+    /// Everyone with this role (use the `@everyone` role for a channel default).
+    Role(RoleId),
+    /// One specific member.
+    Member(UserId),
+}
+
+/// A per-channel permission override: bits to force-allow and bits to
+/// force-deny, layered on top of the server-wide role union (ADR-0031).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOverride {
+    /// Who it applies to.
+    pub target: OverrideTarget,
+    /// Permissions forced on.
+    pub allow: Permissions,
+    /// Permissions forced off (allow wins a tie).
+    pub deny: Permissions,
 }
 
 /// Where a message lives: a direct conversation or a server channel.
@@ -514,6 +555,30 @@ pub enum ClientMsg {
         /// Whether it is now being shared.
         on: bool,
     },
+    /// Create or replace a per-channel permission override (requires
+    /// `MANAGE_ROLES` in that channel; cannot touch bits the caller lacks).
+    SetChannelPermissions {
+        /// The channel.
+        channel: ChannelId,
+        /// Who the override is for.
+        target: OverrideTarget,
+        /// Bits to force-allow.
+        allow: Permissions,
+        /// Bits to force-deny.
+        deny: Permissions,
+    },
+    /// Remove a per-channel permission override.
+    ClearChannelPermissions {
+        /// The channel.
+        channel: ChannelId,
+        /// Whose override to remove.
+        target: OverrideTarget,
+    },
+    /// List a channel's permission overrides.
+    ListChannelPermissions {
+        /// The channel.
+        channel: ChannelId,
+    },
     /// Liveness/keepalive.
     Ping,
 }
@@ -691,6 +756,13 @@ pub enum ServerMsg {
         /// The channel left.
         channel: ChannelId,
     },
+    /// A channel's permission overrides changed or were requested.
+    ChannelPermissions {
+        /// The channel.
+        channel: ChannelId,
+        /// Its current overrides.
+        overrides: Vec<ChannelOverride>,
+    },
     /// A presence change for a user the client shares a DM with.
     Presence {
         /// The user whose presence changed.
@@ -815,6 +887,42 @@ mod tests {
         let back: Permissions = postcard::from_bytes(&postcard::to_stdvec(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(format!("{:?}", Permissions::empty()), "Permissions(∅)");
+    }
+
+    #[test]
+    fn channel_override_layers_deny_then_allow() {
+        let base = Permissions::VIEW_CHANNEL
+            .union(Permissions::SEND_MESSAGES)
+            .union(Permissions::SPEAK);
+        // Deny SEND_MESSAGES, allow MANAGE_MESSAGES; VIEW_CHANNEL and SPEAK stay.
+        let got = base.with_override(Permissions::MANAGE_MESSAGES, Permissions::SEND_MESSAGES);
+        assert!(got.contains(Permissions::VIEW_CHANNEL));
+        assert!(got.contains(Permissions::SPEAK));
+        assert!(got.contains(Permissions::MANAGE_MESSAGES));
+        assert!(!got.contains(Permissions::SEND_MESSAGES));
+        // Allow beats deny on the same bit.
+        let tie = base.with_override(Permissions::SEND_MESSAGES, Permissions::SEND_MESSAGES);
+        assert!(tie.contains(Permissions::SEND_MESSAGES));
+        // difference / from_bits round-trip.
+        assert_eq!(
+            base.difference(Permissions::SPEAK),
+            Permissions::from_bits(base.bits() & !Permissions::SPEAK.bits())
+        );
+    }
+
+    #[test]
+    fn channel_override_message_round_trips() {
+        let msg = ClientMsg::SetChannelPermissions {
+            channel: 9,
+            target: OverrideTarget::Member(42),
+            allow: Permissions::CONNECT,
+            deny: Permissions::SPEAK,
+        };
+        let framed = encode_control(&msg).unwrap();
+        let mut d = FrameDecoder::new();
+        d.push(&framed);
+        let payload = d.next_frame().unwrap().unwrap().1;
+        assert_eq!(decode_control::<ClientMsg>(&payload).unwrap(), msg);
     }
 
     #[test]

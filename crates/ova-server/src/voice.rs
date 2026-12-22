@@ -39,6 +39,9 @@ struct Seat {
     /// Whether this participant may be heard (the `SPEAK` permission, resolved
     /// at join). The relay gates on this without touching the database.
     can_speak: bool,
+    /// Whether this participant may publish video (the `VIDEO` permission,
+    /// resolved at join). `SetVideo` is refused if false.
+    can_video: bool,
     /// Publishing a camera feed.
     camera: bool,
     /// Publishing a screen share.
@@ -77,8 +80,17 @@ impl VoiceRooms {
     }
 
     /// Seat `conn` (as `user`) in `channel`. Replaces any previous seat for the
-    /// connection (joining a second channel leaves the first).
-    pub fn join(&self, conn: ConnId, user: UserId, channel: ChannelId, can_speak: bool) {
+    /// connection (joining a second channel leaves the first). `can_speak` and
+    /// `can_video` are the channel-scoped `SPEAK`/`VIDEO` permissions, resolved
+    /// once here so the relay never hits the database per packet.
+    pub fn join(
+        &self,
+        conn: ConnId,
+        user: UserId,
+        channel: ChannelId,
+        can_speak: bool,
+        can_video: bool,
+    ) {
         let mut g = self.inner.lock().expect("voice poisoned");
         g.seats.insert(
             conn,
@@ -87,6 +99,7 @@ impl VoiceRooms {
                 channel,
                 muted: false,
                 can_speak,
+                can_video,
                 camera: false,
                 screen: false,
             },
@@ -107,10 +120,15 @@ impl VoiceRooms {
         Some(seat.channel)
     }
 
-    /// Start or stop a video source for `conn`. Returns its channel, if seated.
+    /// Start or stop a video source for `conn`. Returns `Some(channel)` if the
+    /// seat exists and may publish video (the `VIDEO` permission); `None` if it
+    /// is not seated or lacks the permission, so the caller can refuse.
     pub fn set_video(&self, conn: ConnId, source: VideoSource, on: bool) -> Option<ChannelId> {
         let mut g = self.inner.lock().expect("voice poisoned");
         let seat = g.seats.get_mut(&conn)?;
+        if !seat.can_video {
+            return None;
+        }
         match source {
             VideoSource::Camera => seat.camera = on,
             VideoSource::Screen => seat.screen = on,
@@ -226,9 +244,9 @@ mod tests {
     #[test]
     fn join_leave_and_participants() {
         let v = VoiceRooms::new();
-        v.join(1, 10, 100, true);
-        v.join(2, 20, 100, true);
-        v.join(3, 30, 200, true); // different channel
+        v.join(1, 10, 100, true, true);
+        v.join(2, 20, 100, true, true);
+        v.join(3, 30, 200, true, true); // different channel
         assert_eq!(v.participants(100).len(), 2);
         assert_eq!(v.member_users(100), vec![10, 20]);
         assert_eq!(v.channel_of(3), Some(200));
@@ -239,10 +257,10 @@ mod tests {
     #[test]
     fn forward_targets_are_other_seats_in_the_same_channel() {
         let v = VoiceRooms::new();
-        v.join(1, 10, 100, true);
-        v.join(2, 20, 100, true);
-        v.join(3, 30, 100, true);
-        v.join(4, 40, 200, true); // other channel
+        v.join(1, 10, 100, true, true);
+        v.join(2, 20, 100, true, true);
+        v.join(3, 30, 100, true, true);
+        v.join(4, 40, 200, true, true); // other channel
         let mut t = v.forward_targets(1, Some(MediaStream::Audio));
         t.sort_unstable();
         assert_eq!(t, vec![2, 3]); // not self, not the other channel
@@ -252,14 +270,14 @@ mod tests {
     fn muted_or_speechless_sender_is_not_forwarded() {
         let v = VoiceRooms::new();
         let audio = Some(MediaStream::Audio);
-        v.join(1, 10, 100, true);
-        v.join(2, 20, 100, true);
+        v.join(1, 10, 100, true, true);
+        v.join(2, 20, 100, true, true);
         v.set_muted(1, true);
         assert!(v.forward_targets(1, audio).is_empty(), "muted → no forward");
         v.set_muted(1, false);
         assert_eq!(v.forward_targets(1, audio), vec![2]);
 
-        v.join(3, 30, 100, false); // no SPEAK
+        v.join(3, 30, 100, false, false); // no SPEAK
         assert!(
             v.forward_targets(3, audio).is_empty(),
             "no SPEAK → no forward"
@@ -271,8 +289,8 @@ mod tests {
         let v = VoiceRooms::new();
         let audio = Some(MediaStream::Audio);
         let video = Some(MediaStream::Video);
-        v.join(1, 10, 100, true);
-        v.join(2, 20, 100, true);
+        v.join(1, 10, 100, true, true);
+        v.join(2, 20, 100, true, true);
 
         // No source yet: audio forwards, video does not.
         assert_eq!(v.forward_targets(1, audio), vec![2]);

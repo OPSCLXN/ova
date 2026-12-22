@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use ova_auth::{totp, SecretKey};
 use ova_proto::{
-    ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId,
-    VideoSource,
+    ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageTarget, OverrideTarget, Permissions,
+    ServerMsg, UserId, VideoSource,
 };
 use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service, MEDIA_OUTBOX_CAPACITY};
 use ova_store::BlobStore;
@@ -1249,5 +1249,262 @@ async fn screen_share_reaches_every_peer_and_degrades_gracefully() {
     assert!(
         bob_re.stats().dropped >= 1,
         "the incomplete frame was abandoned, not shown corrupted"
+    );
+}
+
+#[tokio::test]
+async fn channel_permission_overrides_layer_on_roles() {
+    let h = Harness::new(false);
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    onboard(
+        &h,
+        &mut alice,
+        "alice@example.com",
+        "alice",
+        "correct horse",
+    )
+    .await;
+    let bob_id = onboard(&h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+
+    let server = match alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateServer {
+                name: "Perms".into(),
+            },
+        )
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ServerCreated { server }] => server.id,
+        other => panic!("create server: {other:?}"),
+    };
+    let text = match alice
+        .step(&h.svc, ClientMsg::ListChannels { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::ChannelList { channels, .. }] => channels[0].id,
+        other => panic!("channels: {other:?}"),
+    };
+    let everyone = match alice
+        .step(&h.svc, ClientMsg::ListRoles { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::RoleList { roles, .. }] => {
+            roles
+                .iter()
+                .find(|r| r.name == "@everyone")
+                .expect("@everyone")
+                .id
+        }
+        other => panic!("roles: {other:?}"),
+    };
+    let code = match alice
+        .step(&h.svc, ClientMsg::CreateInvite { server })
+        .await
+        .as_slice()
+    {
+        [ServerMsg::InviteCreated { code, .. }] => code.clone(),
+        other => panic!("invite: {other:?}"),
+    };
+    bob.step(&h.svc, ClientMsg::JoinInvite { code }).await;
+
+    // Helper: does Bob's post land (Message echo) or get refused (Forbidden)?
+    async fn bob_can_post(bob: &mut Conn, svc: &Service, channel: ChannelId, nonce: u64) -> bool {
+        let r = bob
+            .step(
+                svc,
+                ClientMsg::SendMessage {
+                    target: MessageTarget::Channel(channel),
+                    body: "coucou".into(),
+                    attachments: Vec::new(),
+                    nonce,
+                },
+            )
+            .await;
+        let ok = r.iter().any(|m| matches!(m, ServerMsg::Message { .. }));
+        let denied = r.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            )
+        });
+        assert!(ok ^ denied, "exactly one of post/deny: {r:?}");
+        ok
+    }
+
+    // 1) Default: @everyone grants SEND_MESSAGES, so Bob can post.
+    assert!(
+        bob_can_post(&mut bob, &h.svc, text, 1).await,
+        "default allow"
+    );
+
+    // 2) Deny SEND_MESSAGES to @everyone in this channel → Bob cannot post.
+    // (Alice is a member too, so her queue also carries Bob's channel messages;
+    // match on *any* reply rather than the exact slice.)
+    assert!(alice
+        .step(
+            &h.svc,
+            ClientMsg::SetChannelPermissions {
+                channel: text,
+                target: OverrideTarget::Role(everyone),
+                allow: Permissions::empty(),
+                deny: Permissions::SEND_MESSAGES,
+            },
+        )
+        .await
+        .iter()
+        .any(|m| matches!(m, ServerMsg::ChannelPermissions { .. })));
+    assert!(
+        !bob_can_post(&mut bob, &h.svc, text, 2).await,
+        "@everyone deny blocks Bob"
+    );
+
+    // 3) A member override for Bob allowing SEND_MESSAGES wins over the role deny.
+    alice
+        .step(
+            &h.svc,
+            ClientMsg::SetChannelPermissions {
+                channel: text,
+                target: OverrideTarget::Member(bob_id),
+                allow: Permissions::SEND_MESSAGES,
+                deny: Permissions::empty(),
+            },
+        )
+        .await;
+    assert!(
+        bob_can_post(&mut bob, &h.svc, text, 3).await,
+        "member allow beats role deny"
+    );
+
+    // 4) Voice: deny CONNECT to @everyone in a voice channel blocks the join.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateChannel {
+                server,
+                kind: ChannelKind::Voice,
+                name: "vocal".into(),
+                topic: String::new(),
+            },
+        )
+        .await;
+    let voice = r
+        .iter()
+        .find_map(|m| match m {
+            ServerMsg::ChannelCreated { channel } => Some(channel.id),
+            _ => None,
+        })
+        .expect("voice channel created");
+    alice
+        .step(
+            &h.svc,
+            ClientMsg::SetChannelPermissions {
+                channel: voice,
+                target: OverrideTarget::Role(everyone),
+                allow: Permissions::empty(),
+                deny: Permissions::CONNECT,
+            },
+        )
+        .await;
+    let r = bob
+        .step(&h.svc, ClientMsg::JoinVoice { channel: voice })
+        .await;
+    assert!(
+        r.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        )),
+        "CONNECT deny blocks voice join: {r:?}"
+    );
+
+    // 5) Listing shows the text channel's two overrides.
+    let r = alice
+        .step(&h.svc, ClientMsg::ListChannelPermissions { channel: text })
+        .await;
+    let overrides = r
+        .iter()
+        .find_map(|m| match m {
+            ServerMsg::ChannelPermissions { overrides, .. } => Some(overrides),
+            _ => None,
+        })
+        .expect("channel permissions reply");
+    assert_eq!(overrides.len(), 2, "@everyone + member override");
+
+    // 6) Anti-escalation: give Bob MANAGE_ROLES; he still cannot grant a bit he
+    //    lacks (ADMINISTRATOR), but can set one he holds.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::CreateRole {
+                server,
+                name: "mod".into(),
+                color: 0,
+                permissions: Permissions::MANAGE_ROLES,
+            },
+        )
+        .await;
+    let role = r
+        .iter()
+        .find_map(|m| match m {
+            ServerMsg::RoleCreated { role } => Some(role.id),
+            _ => None,
+        })
+        .expect("role created");
+    alice
+        .step(
+            &h.svc,
+            ClientMsg::AssignRole {
+                server,
+                member: bob_id,
+                role,
+            },
+        )
+        .await;
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::SetChannelPermissions {
+                channel: text,
+                target: OverrideTarget::Role(everyone),
+                allow: Permissions::ADMINISTRATOR,
+                deny: Permissions::empty(),
+            },
+        )
+        .await;
+    assert!(
+        r.iter().any(|m| matches!(
+            m,
+            ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        )),
+        "cannot grant ADMINISTRATOR he lacks: {r:?}"
+    );
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::SetChannelPermissions {
+                channel: text,
+                target: OverrideTarget::Role(everyone),
+                allow: Permissions::MANAGE_ROLES,
+                deny: Permissions::empty(),
+            },
+        )
+        .await;
+    assert!(
+        r.iter()
+            .any(|m| matches!(m, ServerMsg::ChannelPermissions { .. })),
+        "can grant a permission he holds: {r:?}"
     );
 }

@@ -13,8 +13,9 @@
 use std::sync::{Arc, Mutex};
 
 use ova_proto::{
-    Attachment, Channel, ChannelId, ChannelKind, ChatMessage, DmId, GuildSummary, Member,
-    MessageId, MessageTarget, Permissions, Role, RoleId, ServerId, UserId, UserProfile,
+    Attachment, Channel, ChannelId, ChannelKind, ChannelOverride, ChatMessage, DmId, GuildSummary,
+    Member, MessageId, MessageTarget, OverrideTarget, Permissions, Role, RoleId, ServerId, UserId,
+    UserProfile,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -690,7 +691,8 @@ impl Db {
                 .union(Permissions::SEND_MESSAGES)
                 .union(Permissions::ATTACH_FILES)
                 .union(Permissions::CONNECT)
-                .union(Permissions::SPEAK);
+                .union(Permissions::SPEAK)
+                .union(Permissions::VIDEO);
             tx.execute(
                 "INSERT INTO roles (server_id, name, color, position, perms)
                  VALUES (?1, '@everyone', 0, 0, ?2)",
@@ -1092,6 +1094,207 @@ impl Db {
         .await
     }
 
+    /// A member's **channel-scoped** effective permissions: the server-wide role
+    /// union, then the channel's overrides applied in Discord order —
+    /// `@everyone`, then the union of the member's role overrides, then the
+    /// member override (ADR-0031). `None` if the channel is unknown or the user
+    /// is not a member. Owner and `ADMINISTRATOR` always resolve to everything
+    /// (overrides can never lock an admin out).
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn effective_in_channel(
+        &self,
+        channel: ChannelId,
+        user: UserId,
+    ) -> Result<Option<Permissions>, DbError> {
+        self.call(move |c| {
+            // Resolve the channel's server and owner in one hop.
+            let row: Option<(i64, i64)> = c
+                .query_row(
+                    "SELECT ch.server_id, s.owner_id FROM channels ch
+                     JOIN servers s ON s.id = ch.server_id WHERE ch.id = ?1",
+                    params![sql_id(channel)],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((server_i, owner_i)) = row else {
+                return Ok(None);
+            };
+            let is_member = c
+                .query_row(
+                    "SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2",
+                    params![server_i, sql_id(user)],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !is_member {
+                return Ok(None);
+            }
+            if owner_i as u64 == user {
+                return Ok(Some(Permissions::all()));
+            }
+
+            // Base = union of the member's role permissions.
+            let mut base = Permissions::empty();
+            {
+                let mut stmt = c.prepare(
+                    "SELECT r.perms FROM roles r
+                     JOIN role_assignments ra ON ra.role_id = r.id
+                     WHERE ra.server_id = ?1 AND ra.user_id = ?2",
+                )?;
+                let bits = stmt
+                    .query_map(params![server_i, sql_id(user)], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for b in bits {
+                    base.insert(perms_from(b));
+                }
+            }
+            if base.contains(Permissions::ADMINISTRATOR) {
+                return Ok(Some(Permissions::all()));
+            }
+
+            let everyone: Option<u64> = c
+                .query_row(
+                    "SELECT id FROM roles WHERE server_id = ?1 AND position = 0",
+                    params![server_i],
+                    |r| id_col(r, 0),
+                )
+                .optional()?;
+            let mut stmt_roles = c.prepare(
+                "SELECT role_id FROM role_assignments WHERE server_id = ?1 AND user_id = ?2",
+            )?;
+            let user_roles: std::collections::HashSet<u64> = stmt_roles
+                .query_map(params![server_i, sql_id(user)], |r| id_col(r, 0))?
+                .collect::<Result<_, _>>()?;
+            // (target_kind, target_id, allow, deny) for this channel.
+            let mut stmt_ov = c.prepare(
+                "SELECT target_kind, target_id, allow, deny
+                 FROM channel_overrides WHERE channel_id = ?1",
+            )?;
+            let overrides: Vec<(i64, u64, i64, i64)> = stmt_ov
+                .query_map(params![sql_id(channel)], |r| {
+                    Ok((r.get(0)?, id_col(r, 1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut p = base;
+            // 1) @everyone override.
+            if let Some(ev) = everyone {
+                if let Some((_, _, a, d)) =
+                    overrides.iter().find(|(k, id, _, _)| *k == 0 && *id == ev)
+                {
+                    p = p.with_override(perms_from(*a), perms_from(*d));
+                }
+            }
+            // 2) Union of the member's (non-@everyone) role overrides.
+            let mut r_allow = Permissions::empty();
+            let mut r_deny = Permissions::empty();
+            for (k, id, a, d) in &overrides {
+                if *k == 0 && Some(*id) != everyone && user_roles.contains(id) {
+                    r_allow.insert(perms_from(*a));
+                    r_deny.insert(perms_from(*d));
+                }
+            }
+            p = p.with_override(r_allow, r_deny);
+            // 3) Member-specific override.
+            if let Some((_, _, a, d)) = overrides
+                .iter()
+                .find(|(k, id, _, _)| *k == 1 && *id == user)
+            {
+                p = p.with_override(perms_from(*a), perms_from(*d));
+            }
+            Ok(Some(p))
+        })
+        .await
+    }
+
+    /// Create or replace a channel's permission override for `target`.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn set_channel_override(
+        &self,
+        channel: ChannelId,
+        target: OverrideTarget,
+        allow: Permissions,
+        deny: Permissions,
+    ) -> Result<(), DbError> {
+        let (kind, tid) = override_cols(target);
+        self.call(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO channel_overrides
+                 (channel_id, target_kind, target_id, allow, deny) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    sql_id(channel),
+                    kind,
+                    sql_id(tid),
+                    perms_col(allow),
+                    perms_col(deny)
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a channel's permission override for `target`. Returns whether one
+    /// existed.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn clear_channel_override(
+        &self,
+        channel: ChannelId,
+        target: OverrideTarget,
+    ) -> Result<bool, DbError> {
+        let (kind, tid) = override_cols(target);
+        self.call(move |c| {
+            let n = c.execute(
+                "DELETE FROM channel_overrides
+                 WHERE channel_id = ?1 AND target_kind = ?2 AND target_id = ?3",
+                params![sql_id(channel), kind, sql_id(tid)],
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// List a channel's permission overrides.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn list_channel_overrides(
+        &self,
+        channel: ChannelId,
+    ) -> Result<Vec<ChannelOverride>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT target_kind, target_id, allow, deny FROM channel_overrides
+                 WHERE channel_id = ?1 ORDER BY target_kind, target_id",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(channel)], |r| {
+                    let kind: i64 = r.get(0)?;
+                    let tid = id_col(r, 1)?;
+                    let target = if kind == 1 {
+                        OverrideTarget::Member(tid)
+                    } else {
+                        OverrideTarget::Role(tid)
+                    };
+                    Ok(ChannelOverride {
+                        target,
+                        allow: perms_from(r.get(2)?),
+                        deny: perms_from(r.get(3)?),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     /// The user ids of every member of a server (channel fan-out set).
     ///
     /// # Errors
@@ -1269,6 +1472,14 @@ fn perms_col(p: Permissions) -> i64 {
     p.bits() as i64
 }
 
+/// Encode an override target as `(target_kind, target_id)` columns.
+fn override_cols(target: OverrideTarget) -> (i64, u64) {
+    match target {
+        OverrideTarget::Role(id) => (0, id),
+        OverrideTarget::Member(id) => (1, id),
+    }
+}
+
 /// Decode a permission-bits column.
 fn perms_from(v: i64) -> Permissions {
     Permissions(v as u64)
@@ -1439,4 +1650,16 @@ CREATE TABLE IF NOT EXISTS message_attachments (
     PRIMARY KEY (message_id, hash)
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_message ON message_attachments(message_id);
+
+-- Per-channel permission overrides (M7): allow/deny bitfields layered on top of
+-- the server-wide role union. target_kind 0 = role, 1 = member.
+CREATE TABLE IF NOT EXISTS channel_overrides (
+    channel_id  INTEGER NOT NULL REFERENCES channels(id),
+    target_kind INTEGER NOT NULL,
+    target_id   INTEGER NOT NULL,
+    allow       INTEGER NOT NULL DEFAULT 0,
+    deny        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (channel_id, target_kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_overrides_channel ON channel_overrides(channel_id);
 ";

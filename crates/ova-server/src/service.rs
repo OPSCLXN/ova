@@ -15,8 +15,8 @@ use ova_auth::policy;
 use ova_auth::{password, recovery, secretbox, token, totp, SecretKey};
 use ova_proto::{
     Attachment, ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget,
-    Permissions, Presence, RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
-    VideoSource,
+    OverrideTarget, Permissions, Presence, RoleId, ServerId, ServerMsg, SessionGrant, UserId,
+    UserProfile, VideoSource,
 };
 use ova_store::{BlobStore, Challenge};
 
@@ -239,6 +239,22 @@ impl Service {
             ClientMsg::LeaveVoice => self.leave_voice(conn_id, tx, st).await,
             ClientMsg::SetMute { muted } => self.set_mute(conn_id, tx, st, muted).await,
             ClientMsg::SetVideo { source, on } => self.set_video(conn_id, tx, st, source, on).await,
+            ClientMsg::SetChannelPermissions {
+                channel,
+                target,
+                allow,
+                deny,
+            } => {
+                self.set_channel_permissions(tx, st, channel, target, allow, deny)
+                    .await;
+            }
+            ClientMsg::ClearChannelPermissions { channel, target } => {
+                self.clear_channel_permissions(tx, st, channel, target)
+                    .await;
+            }
+            ClientMsg::ListChannelPermissions { channel } => {
+                self.list_channel_permissions(tx, st, channel).await;
+            }
         }
     }
 
@@ -674,8 +690,17 @@ impl Service {
                 if has_attachments {
                     needed = needed.union(Permissions::ATTACH_FILES);
                 }
-                if !self.require_perm(tx, server, me, needed).await {
-                    return None;
+                // Authorise per-channel (overrides included), not just server-wide.
+                match self.effective_in_channel(ch, me).await {
+                    Some(p) if p.allows(needed) => {}
+                    Some(_) => {
+                        err(tx, ErrorCode::Forbidden, "permission refusée");
+                        return None;
+                    }
+                    None => {
+                        err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+                        return None;
+                    }
                 }
                 self.db.server_member_ids(server).await.ok()
             }
@@ -833,6 +858,17 @@ impl Service {
     async fn effective(&self, server: ServerId, user: UserId) -> Option<Permissions> {
         self.db
             .effective_permissions(server, user)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// `user`'s **channel-scoped** permissions (role union with the channel's
+    /// overrides applied, ADR-0031). `None` if the channel is unknown or `user`
+    /// is not a member of its server.
+    async fn effective_in_channel(&self, channel: ChannelId, user: UserId) -> Option<Permissions> {
+        self.db
+            .effective_in_channel(channel, user)
             .await
             .ok()
             .flatten()
@@ -1078,14 +1114,16 @@ impl Service {
         if c.kind != ChannelKind::Voice {
             return err(tx, ErrorCode::Protocol, "pas un salon vocal");
         }
-        let Some(perms) = self.effective(c.server, me).await else {
+        let Some(perms) = self.effective_in_channel(channel, me).await else {
             return err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
         };
         if !perms.allows(Permissions::CONNECT) {
             return err(tx, ErrorCode::Forbidden, "permission refusée");
         }
+        // Resolve SPEAK/VIDEO once here (channel-scoped); the relay caches them.
         let can_speak = perms.allows(Permissions::SPEAK);
-        self.voice.join(conn, me, channel, can_speak);
+        let can_video = perms.allows(Permissions::VIDEO);
+        self.voice.join(conn, me, channel, can_speak, can_video);
         self.notify_voice(channel);
     }
 
@@ -1112,7 +1150,126 @@ impl Service {
     ) {
         match self.voice.set_video(conn, source, on) {
             Some(channel) => self.notify_voice(channel),
+            // `set_video` returns `None` both when not seated and when the seat
+            // lacks the `VIDEO` permission — distinguish for a useful error.
+            None if self.voice.channel_of(conn).is_some() => {
+                err(tx, ErrorCode::Forbidden, "permission vidéo refusée");
+            }
             None => err(tx, ErrorCode::Protocol, "pas dans un salon vocal"),
+        }
+    }
+
+    // --- Channel permission overrides (M7) -------------------------------
+
+    async fn set_channel_permissions(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        channel: ChannelId,
+        target: OverrideTarget,
+        allow: Permissions,
+        deny: Permissions,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        let Some(mine) = self.channel_admin_perms(tx, channel, me).await else {
+            return;
+        };
+        // Anti-escalation: you may only grant/deny bits you yourself hold
+        // (ADMINISTRATOR satisfies any, via `allows`).
+        if !mine.allows(allow.union(deny)) {
+            return err(
+                tx,
+                ErrorCode::Forbidden,
+                "permissions au-delà des vôtres refusées",
+            );
+        }
+        // A bit cannot be both allowed and denied (allow would win anyway).
+        let deny = deny.difference(allow);
+        if self
+            .db
+            .set_channel_override(channel, target, allow, deny)
+            .await
+            .is_err()
+        {
+            return err(tx, ErrorCode::Internal, "base de données");
+        }
+        self.push_channel_overrides(tx, channel).await;
+    }
+
+    async fn clear_channel_permissions(
+        &self,
+        tx: &Outbox,
+        st: &ConnState,
+        channel: ChannelId,
+        target: OverrideTarget,
+    ) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if self.channel_admin_perms(tx, channel, me).await.is_none() {
+            return;
+        }
+        if self
+            .db
+            .clear_channel_override(channel, target)
+            .await
+            .is_err()
+        {
+            return err(tx, ErrorCode::Internal, "base de données");
+        }
+        self.push_channel_overrides(tx, channel).await;
+    }
+
+    async fn list_channel_permissions(&self, tx: &Outbox, st: &ConnState, channel: ChannelId) {
+        let Some(me) = authed(st) else {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        };
+        if self.channel_admin_perms(tx, channel, me).await.is_none() {
+            return;
+        }
+        self.push_channel_overrides(tx, channel).await;
+    }
+
+    /// Verify `user` exists as a member and holds `MANAGE_ROLES` in `channel`,
+    /// returning their channel-scoped permissions. Replies with the right error
+    /// and returns `None` otherwise.
+    async fn channel_admin_perms(
+        &self,
+        tx: &Outbox,
+        channel: ChannelId,
+        user: UserId,
+    ) -> Option<Permissions> {
+        match self.db.channel(channel).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                err(tx, ErrorCode::NotFound, "salon inconnu");
+                return None;
+            }
+            Err(_) => {
+                err(tx, ErrorCode::Internal, "base de données");
+                return None;
+            }
+        }
+        match self.effective_in_channel(channel, user).await {
+            Some(p) if p.allows(Permissions::MANAGE_ROLES) => Some(p),
+            Some(_) => {
+                err(tx, ErrorCode::Forbidden, "permission refusée");
+                None
+            }
+            None => {
+                err(tx, ErrorCode::Forbidden, "non membre de ce serveur");
+                None
+            }
+        }
+    }
+
+    /// Send a channel's current overrides to `tx`.
+    async fn push_channel_overrides(&self, tx: &Outbox, channel: ChannelId) {
+        match self.db.list_channel_overrides(channel).await {
+            Ok(overrides) => send(tx, ServerMsg::ChannelPermissions { channel, overrides }),
+            Err(_) => err(tx, ErrorCode::Internal, "base de données"),
         }
     }
 
