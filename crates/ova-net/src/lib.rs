@@ -15,7 +15,7 @@
 pub mod endpoint;
 pub mod tls;
 
-pub use endpoint::{Client, Connection, ControlStream, Server, ALPN};
+pub use endpoint::{Client, Connection, ControlReader, ControlStream, ControlWriter, Server, ALPN};
 pub use tls::DevIdentity;
 
 /// Errors from the transport layer.

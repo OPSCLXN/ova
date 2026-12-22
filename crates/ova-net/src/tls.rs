@@ -37,10 +37,26 @@ pub struct DevIdentity {
 }
 
 impl DevIdentity {
-    /// The certificate bytes a client must pin to connect.
+    /// The certificate DER a client must pin to connect (raw bytes, so callers
+    /// need not depend on `rustls` types).
     #[must_use]
-    pub fn pin(&self) -> CertificateDer<'static> {
-        self.cert_der.clone()
+    pub fn pin(&self) -> Vec<u8> {
+        self.cert_der.as_ref().to_vec()
+    }
+
+    /// The private key as PKCS#8 DER bytes (for persisting the identity).
+    #[must_use]
+    pub fn key_der_bytes(&self) -> Vec<u8> {
+        self.key_der.secret_der().to_vec()
+    }
+
+    /// Reconstruct an identity from saved certificate + PKCS#8 key DER bytes.
+    #[must_use]
+    pub fn from_der(cert_der: Vec<u8>, key_pkcs8_der: Vec<u8>) -> Self {
+        Self {
+            cert_der: CertificateDer::from(cert_der),
+            key_der: PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_pkcs8_der)),
+        }
     }
 }
 

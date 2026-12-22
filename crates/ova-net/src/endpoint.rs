@@ -63,11 +63,13 @@ pub struct Client {
 }
 
 impl Client {
-    /// Create a client that pins `pinned` as the only acceptable server cert.
+    /// Create a client that pins `pinned_cert_der` (raw certificate DER bytes,
+    /// e.g. from [`DevIdentity::pin`]) as the only acceptable server cert.
     ///
     /// # Errors
     /// If the client socket cannot be bound or the TLS config is invalid.
-    pub fn new(pinned: CertificateDer<'static>) -> Result<Self, NetError> {
+    pub fn new(pinned_cert_der: Vec<u8>) -> Result<Self, NetError> {
+        let pinned = CertificateDer::from(pinned_cert_der);
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
         endpoint.set_default_client_config(tls::client_config(pinned)?);
         Ok(Self { endpoint })
@@ -160,11 +162,7 @@ impl ControlStream {
     /// # Errors
     /// If the stream write fails.
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), NetError> {
-        let framed = frame::encode_to_vec(FrameKind::Control, payload);
-        self.send
-            .write_all(&framed)
-            .await
-            .map_err(|e| NetError::Write(e.to_string()))
+        write_framed(&mut self.send, payload).await
     }
 
     /// Receive the next control-message payload, or `None` at end of stream.
@@ -172,21 +170,7 @@ impl ControlStream {
     /// # Errors
     /// If the stream read fails or a frame is malformed.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        loop {
-            if let Some((_kind, payload)) = self.decoder.next_frame()? {
-                return Ok(Some(payload));
-            }
-            let mut buf = [0u8; READ_CHUNK];
-            match self
-                .recv
-                .read(&mut buf)
-                .await
-                .map_err(|e| NetError::Read(e.to_string()))?
-            {
-                Some(n) if n > 0 => self.decoder.push(&buf[..n]),
-                _ => return Ok(None),
-            }
-        }
+        read_framed(&mut self.recv, &mut self.decoder).await
     }
 
     /// Finish the send side cleanly (no more messages will be sent).
@@ -196,6 +180,90 @@ impl ControlStream {
     pub fn finish(&mut self) -> Result<(), NetError> {
         let _ = self.send.finish();
         Ok(())
+    }
+
+    /// Split into independent read and write halves, so one task can read
+    /// client messages while another writes server pushes to the same peer.
+    #[must_use]
+    pub fn into_split(self) -> (ControlWriter, ControlReader) {
+        (
+            ControlWriter { send: self.send },
+            ControlReader {
+                recv: self.recv,
+                decoder: self.decoder,
+            },
+        )
+    }
+}
+
+/// The write half of a split [`ControlStream`].
+#[derive(Debug)]
+pub struct ControlWriter {
+    send: quinn::SendStream,
+}
+
+impl ControlWriter {
+    /// Frame and send a control-message payload.
+    ///
+    /// # Errors
+    /// If the stream write fails.
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), NetError> {
+        write_framed(&mut self.send, payload).await
+    }
+
+    /// Finish the send side cleanly.
+    ///
+    /// # Errors
+    /// Never currently; shaped as `Result` for symmetry.
+    pub fn finish(&mut self) -> Result<(), NetError> {
+        let _ = self.send.finish();
+        Ok(())
+    }
+}
+
+/// The read half of a split [`ControlStream`].
+#[derive(Debug)]
+pub struct ControlReader {
+    recv: quinn::RecvStream,
+    decoder: FrameDecoder,
+}
+
+impl ControlReader {
+    /// Receive the next control-message payload, or `None` at end of stream.
+    ///
+    /// # Errors
+    /// If the stream read fails or a frame is malformed.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
+        read_framed(&mut self.recv, &mut self.decoder).await
+    }
+}
+
+/// Frame `payload` and write it to a QUIC send stream.
+async fn write_framed(send: &mut quinn::SendStream, payload: &[u8]) -> Result<(), NetError> {
+    let framed = frame::encode_to_vec(FrameKind::Control, payload);
+    send.write_all(&framed)
+        .await
+        .map_err(|e| NetError::Write(e.to_string()))
+}
+
+/// Pull the next complete frame payload from a QUIC recv stream.
+async fn read_framed(
+    recv: &mut quinn::RecvStream,
+    decoder: &mut FrameDecoder,
+) -> Result<Option<Vec<u8>>, NetError> {
+    loop {
+        if let Some((_kind, payload)) = decoder.next_frame()? {
+            return Ok(Some(payload));
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match recv
+            .read(&mut buf)
+            .await
+            .map_err(|e| NetError::Read(e.to_string()))?
+        {
+            Some(n) if n > 0 => decoder.push(&buf[..n]),
+            _ => return Ok(None),
+        }
     }
 }
 
