@@ -26,6 +26,8 @@ thiserror.workspace = true
 ova-server.workspace = true
 # To compute a live TOTP code when driving the 2FA flow end-to-end.
 ova-auth.workspace = true
+# The in-process server needs a content-addressed store for attachments.
+ova-store.workspace = true
 tracing-subscriber.workspace = true
 
 [[bin]]

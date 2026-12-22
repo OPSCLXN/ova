@@ -10,7 +10,22 @@ use std::sync::Arc;
 use ova_auth::{totp, SecretKey};
 use ova_proto::{ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId};
 use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service};
+use ova_store::BlobStore;
 use tokio::sync::mpsc::{self, Receiver, Sender};
+
+/// A fresh, process-unique content store for a test harness.
+fn unique_store() -> BlobStore {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("ova-test-store-{}-{nanos}-{n}", std::process::id()));
+    BlobStore::open(dir).unwrap()
+}
 
 /// A test harness around one `Service` and its dev mailer.
 struct Harness {
@@ -25,6 +40,7 @@ impl Harness {
             Db::in_memory().unwrap(),
             Arc::new(Hub::new()),
             Arc::new(mailer.clone()) as Arc<dyn Mailer>,
+            unique_store(),
             SecretKey::generate(),
             "Ova",
             require_verification,
@@ -141,6 +157,7 @@ async fn two_users_talk_in_a_dm() {
             ClientMsg::SendMessage {
                 target: MessageTarget::Dm(dm),
                 body: "salut bob".into(),
+                attachments: Vec::new(),
                 nonce: 1,
             },
         )
@@ -419,6 +436,7 @@ async fn guilds_roles_and_permissions_are_enforced() {
             ClientMsg::SendMessage {
                 target: MessageTarget::Channel(general),
                 body: "coucou".into(),
+                attachments: Vec::new(),
                 nonce: 1,
             },
         )
@@ -637,6 +655,7 @@ async fn group_dm_delivers_to_every_participant() {
             ClientMsg::SendMessage {
                 target: MessageTarget::Dm(dm),
                 body: "salut l'équipe".into(),
+                attachments: Vec::new(),
                 nonce: 1,
             },
         )
@@ -662,6 +681,7 @@ async fn group_dm_delivers_to_every_participant() {
             ClientMsg::SendMessage {
                 target: MessageTarget::Dm(dm),
                 body: "intrus".into(),
+                attachments: Vec::new(),
                 nonce: 2,
             },
         )
@@ -676,4 +696,204 @@ async fn group_dm_delivers_to_every_participant() {
         ),
         "non-participant denied: {r:?}"
     );
+}
+
+/// Build a client-declared attachment descriptor for `data`.
+fn attachment_of(data: &[u8], name: &str) -> ova_proto::Attachment {
+    ova_proto::Attachment {
+        hash: BlobStore::hash_bytes(data),
+        name: name.into(),
+        mime: "image/png".into(),
+        size: data.len() as u64,
+    }
+}
+
+#[tokio::test]
+async fn attachment_handshake_dedups_and_gcs() {
+    let h = Harness::new(false);
+    let mut alice = Conn::new(1);
+    let mut bob = Conn::new(2);
+    let mut carol = Conn::new(3);
+    let alice_id = onboard(
+        &h,
+        &mut alice,
+        "alice@example.com",
+        "alice",
+        "correct horse",
+    )
+    .await;
+    let bob_id = onboard(&h, &mut bob, "bob@example.com", "bob", "battery staple").await;
+    onboard(
+        &h,
+        &mut carol,
+        "carol@example.com",
+        "carol",
+        "stapler horse",
+    )
+    .await;
+
+    // A DM alice ↔ bob to attach into.
+    let r = alice.step(&h.svc, ClientMsg::OpenDm { user: bob_id }).await;
+    let dm = match r.as_slice() {
+        [ServerMsg::DmOpened { dm, .. }] => *dm,
+        other => panic!("open dm: {other:?}"),
+    };
+
+    // A pretend image.
+    let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let att = attachment_of(&data, "cat.png");
+    let hash = att.hash.clone();
+
+    // 1) Alice offers the (new) blob → the server asks for an upload.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::AttachOffer {
+                hash: hash.clone(),
+                size: data.len() as u64,
+                mime: "image/png".into(),
+                name: "cat.png".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::AttachNeedUpload { hash: hh }] if *hh == hash),
+        "offer (new): {r:?}"
+    );
+
+    // 2) Alice uploads the bytes → ready.
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::AttachUpload {
+                hash: hash.clone(),
+                bytes: data.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::AttachReady { hash: hh }] if *hh == hash),
+        "upload: {r:?}"
+    );
+
+    // 3) Alice sends a message referencing it; Bob receives it with the
+    //    attachment (server-verified size).
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::SendMessage {
+                target: MessageTarget::Dm(dm),
+                body: "regarde".into(),
+                attachments: vec![att.clone()],
+                nonce: 1,
+            },
+        )
+        .await;
+    assert!(
+        r.iter().any(|m| matches!(m, ServerMsg::Message { msg }
+            if msg.attachments.len() == 1
+                && msg.attachments[0].hash == hash
+                && msg.attachments[0].size == data.len() as u64)),
+        "alice echo with attachment: {r:?}"
+    );
+    let r = bob.drain();
+    assert!(
+        r.iter().any(|m| matches!(m, ServerMsg::Message { msg }
+            if msg.author == alice_id && msg.attachments.first().is_some_and(|a| a.hash == hash))),
+        "bob delivery with attachment: {r:?}"
+    );
+
+    // 4) Bob re-sends the SAME content. Offer → the server already has it, so it
+    //    issues a possession challenge instead of accepting an upload.
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::AttachOffer {
+                hash: hash.clone(),
+                size: data.len() as u64,
+                mime: "image/png".into(),
+                name: "cat.png".into(),
+            },
+        )
+        .await;
+    let (offset, len) = match r.as_slice() {
+        [ServerMsg::AttachChallenge {
+            hash: hh,
+            offset,
+            len,
+        }] if *hh == hash => (*offset, *len),
+        other => panic!("offer (existing) should challenge, got {other:?}"),
+    };
+    // Bob holds the bytes, so he answers the window correctly — zero upload.
+    let window = data[offset as usize..(offset + len) as usize].to_vec();
+    let r = bob
+        .step(
+            &h.svc,
+            ClientMsg::AttachProof {
+                hash: hash.clone(),
+                window,
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::AttachReady { hash: hh }] if *hh == hash),
+        "proof: {r:?}"
+    );
+
+    // 5) Carol, who does NOT hold the bytes, cannot prove possession: the dedup
+    //    "skip" is not an existence oracle.
+    let r = carol
+        .step(
+            &h.svc,
+            ClientMsg::AttachOffer {
+                hash: hash.clone(),
+                size: data.len() as u64,
+                mime: "image/png".into(),
+                name: "cat.png".into(),
+            },
+        )
+        .await;
+    let len = match r.as_slice() {
+        [ServerMsg::AttachChallenge { len, .. }] => *len,
+        other => panic!("carol challenge: {other:?}"),
+    };
+    let r = carol
+        .step(
+            &h.svc,
+            ClientMsg::AttachProof {
+                hash: hash.clone(),
+                window: vec![0u8; len as usize], // wrong bytes
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            r.as_slice(),
+            [ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }]
+        ),
+        "carol cannot prove possession: {r:?}"
+    );
+
+    // 6) GC: upload an orphan blob (never referenced by a message), then sweep.
+    //    Only the orphan is collected; the referenced blob survives.
+    let orphan = b"nobody references me".to_vec();
+    let orphan_hash = BlobStore::hash_bytes(&orphan);
+    let r = alice
+        .step(
+            &h.svc,
+            ClientMsg::AttachUpload {
+                hash: orphan_hash.clone(),
+                bytes: orphan,
+            },
+        )
+        .await;
+    assert!(
+        matches!(r.as_slice(), [ServerMsg::AttachReady { .. }]),
+        "{r:?}"
+    );
+    let removed = h.svc.sweep_blobs().await.unwrap();
+    assert_eq!(removed, 1, "exactly the orphan is collected");
 }

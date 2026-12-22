@@ -19,6 +19,10 @@ pub enum ServerError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Content-addressed store failure.
+    #[error(transparent)]
+    Store(#[from] ova_store::StoreError),
+
     /// Anything else, with context.
     #[error("{0}")]
     Other(String),

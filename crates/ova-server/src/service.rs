@@ -8,14 +8,16 @@
 //! credentials, 2FA, DM membership — is made here, server-side; the client is
 //! never trusted.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ova_auth::policy;
 use ova_auth::{password, recovery, secretbox, token, totp, SecretKey};
 use ova_proto::{
-    ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, Presence, RoleId,
-    ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
+    Attachment, ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, Presence,
+    RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
 };
+use ova_store::{BlobStore, Challenge};
 
 use crate::db::{CreateUser, Db};
 use crate::hub::{ConnId, Hub, Outbox};
@@ -26,6 +28,12 @@ use crate::now_ms;
 const MAX_FAILS: u32 = 8;
 const MAX_BODY: usize = 4000;
 const MAX_GROUP_MEMBERS: usize = 50;
+const MAX_ATTACHMENTS: usize = 10;
+const MAX_NAME: usize = 255;
+const MAX_MIME: usize = 128;
+/// Largest single attachment accepted in M3 (buffered whole-file; streaming is
+/// a documented evolution, ADR-0023).
+const MAX_ATTACH_BYTES: u64 = 32 * 1024 * 1024;
 const DEVICE: &str = "ova-tui";
 
 /// Shared, cheaply-cloneable server service.
@@ -34,6 +42,7 @@ pub struct Service {
     db: Db,
     hub: Arc<Hub>,
     mailer: Arc<dyn Mailer>,
+    store: BlobStore,
     key: Arc<SecretKey>,
     issuer: Arc<str>,
     require_verification: bool,
@@ -63,6 +72,12 @@ enum Stage {
 pub struct ConnState {
     stage: Stage,
     fails: u32,
+    /// Blob hashes this connection may reference: it has either uploaded them
+    /// or proven possession this session. Referencing an attachment not in this
+    /// set is refused, so a client cannot attach content it does not hold.
+    unlocked: HashSet<String>,
+    /// Outstanding possession challenges, keyed by blob hash.
+    challenges: HashMap<String, Challenge>,
 }
 
 impl ConnState {
@@ -72,6 +87,8 @@ impl ConnState {
         Self {
             stage: Stage::Anon,
             fails: 0,
+            unlocked: HashSet::new(),
+            challenges: HashMap::new(),
         }
     }
 }
@@ -89,6 +106,7 @@ impl Service {
         db: Db,
         hub: Arc<Hub>,
         mailer: Arc<dyn Mailer>,
+        store: BlobStore,
         key: SecretKey,
         issuer: impl Into<Arc<str>>,
         require_verification: bool,
@@ -97,6 +115,7 @@ impl Service {
             db,
             hub,
             mailer,
+            store,
             key: Arc::new(key),
             issuer: issuer.into(),
             require_verification,
@@ -130,9 +149,23 @@ impl Service {
             ClientMsg::SendMessage {
                 target,
                 body,
+                attachments,
                 nonce,
             } => {
-                self.send_message(tx, st, target, body, nonce).await;
+                self.send_message(tx, st, target, body, attachments, nonce)
+                    .await;
+            }
+            ClientMsg::AttachOffer {
+                hash,
+                size,
+                mime,
+                name,
+            } => self.attach_offer(tx, st, hash, size, mime, name).await,
+            ClientMsg::AttachProof { hash, window } => {
+                self.attach_proof(tx, st, hash, window).await;
+            }
+            ClientMsg::AttachUpload { hash, bytes } => {
+                self.attach_upload(tx, st, hash, bytes).await;
             }
             ClientMsg::History {
                 target,
@@ -508,37 +541,72 @@ impl Service {
         st: &ConnState,
         target: MessageTarget,
         body: String,
+        attachments: Vec<Attachment>,
         _nonce: u64,
     ) {
         let Some(me) = authed(st) else {
             return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
         };
-        if body.trim().is_empty() || body.len() > MAX_BODY {
-            return err(tx, ErrorCode::Protocol, "message vide ou trop long");
+        let has_attachments = !attachments.is_empty();
+        if attachments.len() > MAX_ATTACHMENTS {
+            return err(tx, ErrorCode::Protocol, "trop de pièces jointes");
+        }
+        if body.len() > MAX_BODY {
+            return err(tx, ErrorCode::Protocol, "message trop long");
+        }
+        if !has_attachments && body.trim().is_empty() {
+            return err(tx, ErrorCode::Protocol, "message vide");
         }
         // Authorize and resolve the delivery set, server-side.
-        let recipients = match self.authorize_post(tx, me, target).await {
+        let recipients = match self.authorize_post(tx, me, target, has_attachments).await {
             Some(r) => r,
             None => return, // authorize_post already replied with the error
         };
-        let msg = match self.db.insert_message(target, me, body, now_ms()).await {
+        // Verify every attachment: this connection must have unlocked it (upload
+        // or possession proof), and the bytes must be in the store. The size is
+        // taken from the store (authoritative), name/mime are advisory.
+        let mut verified = Vec::with_capacity(attachments.len());
+        for a in attachments {
+            if !st.unlocked.contains(&a.hash) {
+                return err(tx, ErrorCode::Protocol, "pièce jointe non téléversée");
+            }
+            let size = match self.store.size(&a.hash) {
+                Ok(s) => s,
+                Err(_) => return err(tx, ErrorCode::Protocol, "pièce jointe absente"),
+            };
+            verified.push(Attachment {
+                hash: a.hash,
+                name: clip(a.name, MAX_NAME),
+                mime: clip(a.mime, MAX_MIME),
+                size,
+            });
+        }
+        let mut msg = match self.db.insert_message(target, me, body, now_ms()).await {
             Ok(m) => m,
             Err(_) => return err(tx, ErrorCode::Internal, "base de données"),
         };
+        for a in &verified {
+            if self.db.attach_to_message(msg.id, a.clone()).await.is_err() {
+                return err(tx, ErrorCode::Internal, "base de données");
+            }
+        }
+        msg.attachments = verified;
         let out = ServerMsg::Message { msg };
         for u in recipients {
             self.hub.send_to_user(u, &out);
         }
     }
 
-    /// Check that `me` may post to `target` and return the user ids to deliver
-    /// to (participants for a DM, members for a channel). Replies with the
-    /// appropriate error and returns `None` if not allowed.
+    /// Check that `me` may post to `target` (and, if `has_attachments`, may
+    /// attach files there) and return the user ids to deliver to (participants
+    /// for a DM, members for a channel). Replies with the appropriate error and
+    /// returns `None` if not allowed.
     async fn authorize_post(
         &self,
         tx: &Outbox,
         me: UserId,
         target: MessageTarget,
+        has_attachments: bool,
     ) -> Option<Vec<UserId>> {
         match target {
             MessageTarget::Dm(dm) => match self.db.is_participant(dm, me).await {
@@ -564,15 +632,124 @@ impl Service {
                         return None;
                     }
                 };
-                if !self
-                    .require_perm(tx, server, me, Permissions::SEND_MESSAGES)
-                    .await
-                {
+                let mut needed = Permissions::SEND_MESSAGES;
+                if has_attachments {
+                    needed = needed.union(Permissions::ATTACH_FILES);
+                }
+                if !self.require_perm(tx, server, me, needed).await {
                     return None;
                 }
                 self.db.server_member_ids(server).await.ok()
             }
         }
+    }
+
+    // --- Attachments: the content-addressed handshake (M3) ---------------
+
+    /// Offer a blob by content hash. If stored already, reply with a possession
+    /// challenge (dedup must not be an existence oracle, §3); otherwise ask for
+    /// an upload.
+    async fn attach_offer(
+        &self,
+        tx: &Outbox,
+        st: &mut ConnState,
+        hash: String,
+        size: u64,
+        _mime: String,
+        _name: String,
+    ) {
+        if authed(st).is_none() {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        }
+        if !is_hex_hash(&hash) {
+            return err(tx, ErrorCode::Protocol, "hash invalide");
+        }
+        if size > MAX_ATTACH_BYTES {
+            return err(tx, ErrorCode::Protocol, "fichier trop volumineux");
+        }
+        if self.store.exists(&hash) {
+            match self.store.issue_challenge(&hash) {
+                Ok(ch) => {
+                    st.challenges.insert(hash.clone(), ch);
+                    send(
+                        tx,
+                        ServerMsg::AttachChallenge {
+                            hash,
+                            offset: ch.offset,
+                            len: ch.len,
+                        },
+                    );
+                }
+                Err(_) => err(tx, ErrorCode::Internal, "stockage"),
+            }
+        } else {
+            send(tx, ServerMsg::AttachNeedUpload { hash });
+        }
+    }
+
+    /// Answer a possession challenge. On success the blob is unlocked for this
+    /// connection and may be referenced in a message.
+    async fn attach_proof(&self, tx: &Outbox, st: &mut ConnState, hash: String, window: Vec<u8>) {
+        if authed(st).is_none() {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        }
+        let Some(ch) = st.challenges.get(&hash).copied() else {
+            return err(tx, ErrorCode::Protocol, "aucun défi en cours");
+        };
+        st.challenges.remove(&hash);
+        if self.store.verify_possession(&hash, ch, &window) {
+            st.unlocked.insert(hash.clone());
+            send(tx, ServerMsg::AttachReady { hash });
+        } else {
+            err(tx, ErrorCode::Forbidden, "preuve de possession invalide");
+        }
+    }
+
+    /// Upload a blob's full content. The store verifies the bytes hash to
+    /// `hash`; on success the blob is unlocked for this connection.
+    async fn attach_upload(&self, tx: &Outbox, st: &mut ConnState, hash: String, bytes: Vec<u8>) {
+        if authed(st).is_none() {
+            return err(tx, ErrorCode::NotAuthenticated, "non authentifié");
+        }
+        if bytes.len() as u64 > MAX_ATTACH_BYTES {
+            return err(tx, ErrorCode::Protocol, "fichier trop volumineux");
+        }
+        let store = self.store.clone();
+        let h = hash.clone();
+        // Potentially large write: keep it off the async executor.
+        let result = tokio::task::spawn_blocking(move || store.write(&h, &bytes)).await;
+        match result {
+            Ok(Ok(())) => {
+                st.unlocked.insert(hash.clone());
+                send(tx, ServerMsg::AttachReady { hash });
+            }
+            Ok(Err(ova_store::StoreError::HashMismatch { .. })) => {
+                err(
+                    tx,
+                    ErrorCode::Protocol,
+                    "le contenu ne correspond pas au hash",
+                );
+            }
+            Ok(Err(ova_store::StoreError::InvalidHash(_))) => {
+                err(tx, ErrorCode::Protocol, "hash invalide");
+            }
+            _ => err(tx, ErrorCode::Internal, "stockage"),
+        }
+    }
+
+    /// Garbage-collect orphan blobs: delete every stored blob with no live
+    /// reference (`refcount > 0`) in the database. Returns how many were
+    /// removed. The database refcount is authoritative (ADR-0023).
+    ///
+    /// # Errors
+    /// On a database or store failure.
+    pub async fn sweep_blobs(&self) -> Result<usize, crate::error::ServerError> {
+        let live: HashSet<String> = self.db.live_blob_hashes().await?.into_iter().collect();
+        let store = self.store.clone();
+        let removed = tokio::task::spawn_blocking(move || store.sweep(&live))
+            .await
+            .map_err(|e| crate::error::ServerError::Other(e.to_string()))??;
+        Ok(removed)
     }
 
     async fn history(
@@ -966,6 +1143,20 @@ fn err(tx: &Outbox, code: ErrorCode, detail: &str) {
             detail: detail.to_string(),
         },
     );
+}
+
+/// Whether `s` is a 64-char lowercase-or-upper hex string (a BLAKE3 key).
+fn is_hex_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Truncate `s` to at most `max` characters (not bytes).
+fn clip(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        s
+    } else {
+        s.chars().take(max).collect()
+    }
 }
 
 /// Hash a password on a blocking thread (Argon2id is CPU-bound).

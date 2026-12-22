@@ -18,6 +18,7 @@ path = "src/main.rs"
 ova-proto.workspace = true
 ova-net.workspace = true
 ova-auth.workspace = true
+ova-store.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true

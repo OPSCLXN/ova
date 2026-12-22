@@ -22,9 +22,9 @@ pub mod message;
 pub use error::ProtoError;
 pub use frame::{FrameDecoder, FrameKind, MAX_FRAME_LEN, PROTOCOL_VERSION};
 pub use message::{
-    Channel, ChannelId, ChannelKind, ChatMessage, ClientMsg, DmId, ErrorCode, GuildSummary, Member,
-    MessageId, MessageTarget, Permissions, Presence, Role, RoleId, ServerId, ServerMsg,
-    SessionGrant, UserId, UserProfile,
+    Attachment, Channel, ChannelId, ChannelKind, ChatMessage, ClientMsg, DmId, ErrorCode,
+    GuildSummary, Member, MessageId, MessageTarget, Permissions, Presence, Role, RoleId, ServerId,
+    ServerMsg, SessionGrant, UserId, UserProfile,
 };
 
 use serde::{de::DeserializeOwned, Serialize};

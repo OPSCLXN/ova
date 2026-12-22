@@ -13,8 +13,8 @@
 use std::sync::{Arc, Mutex};
 
 use ova_proto::{
-    Channel, ChannelId, ChannelKind, ChatMessage, DmId, GuildSummary, Member, MessageId,
-    MessageTarget, Permissions, Role, RoleId, ServerId, UserId, UserProfile,
+    Attachment, Channel, ChannelId, ChannelKind, ChatMessage, DmId, GuildSummary, Member,
+    MessageId, MessageTarget, Permissions, Role, RoleId, ServerId, UserId, UserProfile,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -602,6 +602,7 @@ impl Db {
                 target,
                 author,
                 body,
+                attachments: Vec::new(), // filled by the caller after linking
                 created_unix_ms: now_ms as u64,
             })
         })
@@ -636,12 +637,23 @@ impl Db {
                         target,
                         author: id_col(r, 1)?,
                         body: r.get(2)?,
+                        attachments: Vec::new(),
                         created_unix_ms: r.get::<_, i64>(3)? as u64,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let more = rows.len() > limit as usize;
             rows.truncate(limit as usize);
+            // Populate attachments for the page (same connection, no round-trip).
+            let mut att = c.prepare(
+                "SELECT hash, name, mime, size FROM message_attachments
+                 WHERE message_id = ?1 ORDER BY rowid",
+            )?;
+            for m in &mut rows {
+                m.attachments = att
+                    .query_map(params![sql_id(m.id)], attachment_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
             Ok((rows, more))
         })
         .await
@@ -1131,6 +1143,79 @@ impl Db {
         })
         .await
     }
+
+    // --- Attachments / content-addressed blobs (M3) ----------------------
+
+    /// Link an attachment to a message: upsert the `blobs` row (authoritative
+    /// `size`/`mime`, bumping `refcount`) and insert the per-message link. The
+    /// `size` is the one the server verified against the stored blob.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn attach_to_message(
+        &self,
+        message_id: MessageId,
+        attachment: Attachment,
+    ) -> Result<(), DbError> {
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            // Upsert the blob and increment its reference count.
+            tx.execute(
+                "INSERT INTO blobs (hash, size, mime, refcount) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(hash) DO UPDATE SET refcount = refcount + 1",
+                params![attachment.hash, attachment.size as i64, attachment.mime],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO message_attachments (message_id, hash, name, mime, size)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    sql_id(message_id),
+                    attachment.hash,
+                    attachment.name,
+                    attachment.mime,
+                    attachment.size as i64
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The attachments of a message, in insertion order.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn attachments_for(&self, message_id: MessageId) -> Result<Vec<Attachment>, DbError> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT hash, name, mime, size FROM message_attachments
+                 WHERE message_id = ?1 ORDER BY rowid",
+            )?;
+            let rows = stmt
+                .query_map(params![sql_id(message_id)], attachment_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Every blob hash with a positive reference count — the live set the GC
+    /// must keep. (The grace period for freshly uploaded, not-yet-referenced
+    /// blobs is the caller's concern.)
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn live_blob_hashes(&self) -> Result<Vec<String>, DbError> {
+        self.call(|c| {
+            let mut stmt = c.prepare("SELECT hash FROM blobs WHERE refcount > 0")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
 }
 
 /// A protocol id (`u64`) as SQLite's native signed integer.
@@ -1207,6 +1292,16 @@ fn channel_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Channel> {
         name: r.get(3)?,
         topic: r.get(4)?,
         position: i32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+    })
+}
+
+/// Map a `(hash, name, mime, size)` row to an [`Attachment`].
+fn attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
+    Ok(Attachment {
+        hash: r.get(0)?,
+        name: r.get(1)?,
+        mime: r.get(2)?,
+        size: r.get::<_, i64>(3)? as u64,
     })
 }
 
@@ -1326,4 +1421,22 @@ CREATE TABLE IF NOT EXISTS invites (
     server_id  INTEGER NOT NULL REFERENCES servers(id),
     created_ms INTEGER NOT NULL
 );
+
+-- Content-addressed blobs (bytes live in ova-store; this is the refcount of
+-- authority for GC) and the per-message attachment links (M3).
+CREATE TABLE IF NOT EXISTS blobs (
+    hash     TEXT PRIMARY KEY,
+    size     INTEGER NOT NULL,
+    mime     TEXT NOT NULL,
+    refcount INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS message_attachments (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    hash       TEXT NOT NULL REFERENCES blobs(hash),
+    name       TEXT NOT NULL,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    PRIMARY KEY (message_id, hash)
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_message ON message_attachments(message_id);
 ";

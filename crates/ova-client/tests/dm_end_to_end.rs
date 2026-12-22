@@ -10,6 +10,7 @@ use ova_client::{Session, Transport};
 use ova_net::{tls, Server};
 use ova_proto::{ClientMsg, MessageTarget, ServerMsg, UserId};
 use ova_server::{serve, Db, DevMailer, Hub, Mailer, Service};
+use ova_store::BlobStore;
 
 /// A running in-process server for one test.
 struct TestServer {
@@ -46,10 +47,19 @@ async fn start_server(require_verification: bool) -> TestServer {
     let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
     let addr = server.local_addr().unwrap();
     let mailer = DevMailer::new();
+    let store_dir = std::env::temp_dir().join(format!(
+        "ova-e2e-store-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let service = Service::new(
         Db::in_memory().unwrap(),
         Arc::new(Hub::new()),
         Arc::new(mailer.clone()) as Arc<dyn Mailer>,
+        BlobStore::open(store_dir).unwrap(),
         SecretKey::generate(),
         "Ova",
         require_verification,
@@ -145,6 +155,7 @@ async fn two_accounts_dm_via_the_server() {
         .send(ClientMsg::SendMessage {
             target: MessageTarget::Dm(dm),
             body: "salut bob".into(),
+            attachments: Vec::new(),
             nonce: 1,
         })
         .await
@@ -162,6 +173,7 @@ async fn two_accounts_dm_via_the_server() {
     bob.send(ClientMsg::SendMessage {
         target: MessageTarget::Dm(dm),
         body: "salut alice".into(),
+        attachments: Vec::new(),
         nonce: 2,
     })
     .await
@@ -246,6 +258,7 @@ async fn reconnection_resumes_the_session() {
     erin.send(ClientMsg::SendMessage {
         target: MessageTarget::Dm(dm),
         body: "before".into(),
+        attachments: Vec::new(),
         nonce: 1,
     })
     .await
@@ -269,6 +282,7 @@ async fn reconnection_resumes_the_session() {
     erin.send(ClientMsg::SendMessage {
         target: MessageTarget::Dm(dm),
         body: "after".into(),
+        attachments: Vec::new(),
         nonce: 2,
     })
     .await

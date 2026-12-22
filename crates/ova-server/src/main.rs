@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use ova_auth::SecretKey;
 use ova_net::{tls, Server};
 use ova_server::{serve, Db, DevMailer, Hub, Mailer, ServerError, Service};
+use ova_store::BlobStore;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -50,7 +51,16 @@ async fn main() -> Result<(), ServerError> {
     let db = Db::open(&db_path)?;
     let hub = Arc::new(Hub::new());
     let mailer: Arc<dyn Mailer> = Arc::new(DevMailer::new());
-    let service = Service::new(db, hub, mailer, key, issuer.as_str(), require_verification);
+    let store = BlobStore::open(state_dir.join("blobs"))?;
+    let service = Service::new(
+        db,
+        hub,
+        mailer,
+        store,
+        key,
+        issuer.as_str(),
+        require_verification,
+    );
 
     let server = Server::bind(addr, &identity)?;
     let local = server.local_addr()?;

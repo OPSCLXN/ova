@@ -230,6 +230,21 @@ pub enum MessageTarget {
     Channel(ChannelId),
 }
 
+/// A file attached to a message. The `hash` is a content address (BLAKE3-256
+/// hex); the bytes live in the content-addressed store, shared across every
+/// message that references the same content (§3 dedup).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Content address: BLAKE3-256 hex of the bytes (64 chars).
+    pub hash: String,
+    /// Original file name (advisory, client-declared).
+    pub name: String,
+    /// MIME type (advisory, client-declared).
+    pub mime: String,
+    /// Size in bytes (server-verified against the stored blob).
+    pub size: u64,
+}
+
 /// A chat message as persisted and broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -241,6 +256,8 @@ pub struct ChatMessage {
     pub author: UserId,
     /// Message text.
     pub body: String,
+    /// Attachments referenced by content hash (may be empty).
+    pub attachments: Vec<Attachment>,
     /// Creation time, Unix milliseconds.
     pub created_unix_ms: u64,
 }
@@ -349,8 +366,39 @@ pub enum ClientMsg {
         target: MessageTarget,
         /// Message text.
         body: String,
+        /// Attachments (each hash must have been offered+unlocked first).
+        attachments: Vec<Attachment>,
         /// Client-chosen correlation nonce.
         nonce: u64,
+    },
+    /// Begin attaching a file identified by its content hash. The server
+    /// answers with [`ServerMsg::AttachNeedUpload`] (new content) or
+    /// [`ServerMsg::AttachChallenge`] (already stored — prove you hold it, so
+    /// the dedup "skip" is not an existence oracle, §3).
+    AttachOffer {
+        /// Content address (BLAKE3-256 hex).
+        hash: String,
+        /// Declared size in bytes.
+        size: u64,
+        /// Declared MIME type.
+        mime: String,
+        /// Declared file name.
+        name: String,
+    },
+    /// Answer a possession challenge with the raw content bytes of the
+    /// requested window.
+    AttachProof {
+        /// The blob being proven.
+        hash: String,
+        /// The content bytes at the challenged `[offset, offset+len)`.
+        window: Vec<u8>,
+    },
+    /// Upload a blob's full content (used when the server asked for it).
+    AttachUpload {
+        /// Content address the bytes must hash to.
+        hash: String,
+        /// The whole content.
+        bytes: Vec<u8>,
     },
     /// Request a page of history, older than `before` (or the latest).
     History {
@@ -489,6 +537,28 @@ pub enum ServerMsg {
         /// Everyone in the group (creator included).
         participants: Vec<UserProfile>,
     },
+    /// The offered blob is not stored: upload its bytes with
+    /// [`ClientMsg::AttachUpload`].
+    AttachNeedUpload {
+        /// The blob awaited.
+        hash: String,
+    },
+    /// The offered blob is already stored: prove possession by returning the
+    /// content bytes in `[offset, offset+len)` via [`ClientMsg::AttachProof`].
+    AttachChallenge {
+        /// The blob being challenged.
+        hash: String,
+        /// Window start offset.
+        offset: u64,
+        /// Window length in bytes.
+        len: u64,
+    },
+    /// The blob is stored and unlocked for this connection: it may now be
+    /// referenced as an attachment in a message.
+    AttachReady {
+        /// The blob now available.
+        hash: String,
+    },
     /// A new message (echo to the sender, or delivery to a recipient). The
     /// conversation is `msg.target`.
     Message {
@@ -602,6 +672,12 @@ mod tests {
         let msg = ClientMsg::SendMessage {
             target: MessageTarget::Dm(42),
             body: "bonjour".into(),
+            attachments: vec![Attachment {
+                hash: "a".repeat(64),
+                name: "chat.png".into(),
+                mime: "image/png".into(),
+                size: 1234,
+            }],
             nonce: 99,
         };
         let framed = encode_control(&msg).unwrap();
@@ -646,6 +722,7 @@ mod tests {
                 target: MessageTarget::Dm(1),
                 author: 7,
                 body: "hi".into(),
+                attachments: Vec::new(),
                 created_unix_ms: 1_700_000_000_000,
             }],
             more: true,
@@ -690,6 +767,7 @@ mod tests {
         let msg = ClientMsg::SendMessage {
             target: MessageTarget::Channel(7),
             body: "in a channel".into(),
+            attachments: Vec::new(),
             nonce: 3,
         };
         let framed = encode_control(&msg).unwrap();
