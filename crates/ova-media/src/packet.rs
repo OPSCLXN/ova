@@ -25,8 +25,9 @@ pub enum MediaStream {
 }
 
 impl MediaStream {
+    /// The wire tag byte for this stream kind.
     #[must_use]
-    fn to_byte(self) -> u8 {
+    pub fn to_byte(self) -> u8 {
         match self {
             MediaStream::Audio => 0,
             MediaStream::Video => 1,
@@ -34,8 +35,9 @@ impl MediaStream {
         }
     }
 
+    /// The stream kind for a wire tag byte.
     #[must_use]
-    fn from_byte(b: u8) -> Self {
+    pub fn from_byte(b: u8) -> Self {
         match b {
             0 => MediaStream::Audio,
             1 => MediaStream::Video,
@@ -90,6 +92,14 @@ impl MediaPacket {
         out
     }
 
+    /// Read just the stream tag from a datagram, without copying the payload.
+    /// The relay (SFU) uses this to route and gate per stream while leaving the
+    /// payload opaque. Returns `None` if the header is truncated.
+    #[must_use]
+    pub fn peek_stream(bytes: &[u8]) -> Option<MediaStream> {
+        (bytes.len() >= MEDIA_HEADER_LEN).then(|| MediaStream::from_byte(bytes[0]))
+    }
+
     /// Parse from bytes. Returns `None` if the header is truncated.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -140,6 +150,22 @@ mod tests {
     #[test]
     fn rejects_truncated_header() {
         assert!(MediaPacket::decode(&[0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn peek_stream_reads_only_the_tag() {
+        let bytes = MediaPacket::audio(1, 0, false, vec![9; 4]).encode();
+        assert_eq!(MediaPacket::peek_stream(&bytes), Some(MediaStream::Audio));
+        let vid = MediaPacket {
+            stream: MediaStream::Video,
+            seq: 0,
+            timestamp: 0,
+            marker: false,
+            payload: vec![],
+        }
+        .encode();
+        assert_eq!(MediaPacket::peek_stream(&vid), Some(MediaStream::Video));
+        assert_eq!(MediaPacket::peek_stream(&[0, 0, 0]), None); // truncated
     }
 
     #[test]

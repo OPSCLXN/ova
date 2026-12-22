@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use ova_auth::{totp, SecretKey};
-use ova_proto::{ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId};
+use ova_proto::{
+    ChannelKind, ClientMsg, ErrorCode, MessageTarget, Permissions, ServerMsg, UserId, VideoSource,
+};
 use ova_server::{ConnState, Db, DevMailer, Hub, Mailer, Service, MEDIA_OUTBOX_CAPACITY};
 use ova_store::BlobStore;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -1010,11 +1012,37 @@ async fn voice_channel_sfu_forwards_audio_and_respects_mute() {
     );
     assert!(arx.try_recv().is_err(), "alice does not hear herself");
 
-    // Muted, Alice is not forwarded at all.
+    // Muted, Alice's AUDIO is not forwarded at all. (A tagged audio packet, so
+    // the SFU gates it as audio.)
     alice.step(&h.svc, ClientMsg::SetMute { muted: true }).await;
-    h.svc.relay_media(alice.id, vec![9, 9, 9]);
+    let audio = vec![0u8, 0, 0, 0, 0, 0, 0, 0, 9]; // 8-byte header, stream 0 = audio
+    h.svc.relay_media(alice.id, audio);
     assert!(brx.try_recv().is_err(), "muted alice is silent to bob");
     assert!(crx.try_recv().is_err(), "muted alice is silent to carol");
+
+    // ...but a screen share survives the muted mic: a VIDEO datagram from the
+    // same (muted) Alice is still forwarded to her peers.
+    alice
+        .step(
+            &h.svc,
+            ClientMsg::SetVideo {
+                source: VideoSource::Screen,
+                on: true,
+            },
+        )
+        .await;
+    let video = vec![1u8, 0, 0, 0, 0, 0, 0, 0, 42]; // 8-byte header, stream 1 = video
+    h.svc.relay_media(alice.id, video.clone());
+    assert_eq!(
+        brx.try_recv().ok(),
+        Some(video.clone()),
+        "bob sees alice's screen despite her mute"
+    );
+    assert_eq!(
+        crx.try_recv().ok(),
+        Some(video),
+        "carol sees alice's screen"
+    );
 
     // A non-member cannot join voice; joining a text channel as voice is refused.
     let r = dave

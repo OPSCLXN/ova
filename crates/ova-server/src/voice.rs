@@ -16,7 +16,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ova_proto::{ChannelId, UserId, VoiceParticipant};
+use ova_media::MediaStream;
+use ova_proto::{ChannelId, UserId, VideoSource, VoiceParticipant};
 use tokio::sync::mpsc::Sender;
 
 use crate::hub::ConnId;
@@ -38,6 +39,22 @@ struct Seat {
     /// Whether this participant may be heard (the `SPEAK` permission, resolved
     /// at join). The relay gates on this without touching the database.
     can_speak: bool,
+    /// Publishing a camera feed.
+    camera: bool,
+    /// Publishing a screen share.
+    screen: bool,
+}
+
+impl Seat {
+    /// Whether a packet of `stream` from this seat should be relayed to peers.
+    /// Audio needs `SPEAK` and an unmuted mic; video needs an active source.
+    /// Unknown streams follow the audio rule (fail safe).
+    fn may_send(&self, stream: Option<MediaStream>) -> bool {
+        match stream {
+            Some(MediaStream::Video) => self.camera || self.screen,
+            _ => self.can_speak && !self.muted,
+        }
+    }
 }
 
 /// Voice-channel membership (hot state): connection ⇄ channel, with per-seat
@@ -70,6 +87,8 @@ impl VoiceRooms {
                 channel,
                 muted: false,
                 can_speak,
+                camera: false,
+                screen: false,
             },
         );
     }
@@ -85,6 +104,17 @@ impl VoiceRooms {
         let mut g = self.inner.lock().expect("voice poisoned");
         let seat = g.seats.get_mut(&conn)?;
         seat.muted = muted;
+        Some(seat.channel)
+    }
+
+    /// Start or stop a video source for `conn`. Returns its channel, if seated.
+    pub fn set_video(&self, conn: ConnId, source: VideoSource, on: bool) -> Option<ChannelId> {
+        let mut g = self.inner.lock().expect("voice poisoned");
+        let seat = g.seats.get_mut(&conn)?;
+        match source {
+            VideoSource::Camera => seat.camera = on,
+            VideoSource::Screen => seat.screen = on,
+        }
         Some(seat.channel)
     }
 
@@ -109,6 +139,8 @@ impl VoiceRooms {
             .map(|s| VoiceParticipant {
                 user: s.user,
                 muted: s.muted,
+                camera: s.camera,
+                screen: s.screen,
             })
             .collect();
         v.sort_by_key(|p| p.user);
@@ -131,17 +163,18 @@ impl VoiceRooms {
         v
     }
 
-    /// The connections that should receive a media packet from `sender`: the
-    /// other seats in the same channel — but only if the sender may actually be
-    /// heard (seated, `can_speak`, not muted). Otherwise empty, so a muted or
-    /// unauthorized sender is silently not forwarded.
+    /// The connections that should receive a `stream` packet from `sender`: the
+    /// other seats in the same channel — but only if the sender may actually
+    /// publish it (audio needs `SPEAK` + unmuted; video needs an active source).
+    /// Otherwise empty, so a muted, silent or non-publishing sender is not
+    /// forwarded. `stream` is `None` when the datagram is too short to tag.
     #[must_use]
-    pub fn forward_targets(&self, sender: ConnId) -> Vec<ConnId> {
+    pub fn forward_targets(&self, sender: ConnId, stream: Option<MediaStream>) -> Vec<ConnId> {
         let g = self.inner.lock().expect("voice poisoned");
         let Some(seat) = g.seats.get(&sender) else {
             return Vec::new();
         };
-        if seat.muted || !seat.can_speak {
+        if !seat.may_send(stream) {
             return Vec::new();
         }
         g.seats
@@ -210,7 +243,7 @@ mod tests {
         v.join(2, 20, 100, true);
         v.join(3, 30, 100, true);
         v.join(4, 40, 200, true); // other channel
-        let mut t = v.forward_targets(1);
+        let mut t = v.forward_targets(1, Some(MediaStream::Audio));
         t.sort_unstable();
         assert_eq!(t, vec![2, 3]); // not self, not the other channel
     }
@@ -218,15 +251,52 @@ mod tests {
     #[test]
     fn muted_or_speechless_sender_is_not_forwarded() {
         let v = VoiceRooms::new();
+        let audio = Some(MediaStream::Audio);
         v.join(1, 10, 100, true);
         v.join(2, 20, 100, true);
         v.set_muted(1, true);
-        assert!(v.forward_targets(1).is_empty(), "muted → no forward");
+        assert!(v.forward_targets(1, audio).is_empty(), "muted → no forward");
         v.set_muted(1, false);
-        assert_eq!(v.forward_targets(1), vec![2]);
+        assert_eq!(v.forward_targets(1, audio), vec![2]);
 
         v.join(3, 30, 100, false); // no SPEAK
-        assert!(v.forward_targets(3).is_empty(), "no SPEAK → no forward");
+        assert!(
+            v.forward_targets(3, audio).is_empty(),
+            "no SPEAK → no forward"
+        );
+    }
+
+    #[test]
+    fn video_forwarding_is_independent_of_the_mic() {
+        let v = VoiceRooms::new();
+        let audio = Some(MediaStream::Audio);
+        let video = Some(MediaStream::Video);
+        v.join(1, 10, 100, true);
+        v.join(2, 20, 100, true);
+
+        // No source yet: audio forwards, video does not.
+        assert_eq!(v.forward_targets(1, audio), vec![2]);
+        assert!(
+            v.forward_targets(1, video).is_empty(),
+            "no active source → no video"
+        );
+
+        // Share the screen AND mute the mic: video forwards, audio does not.
+        v.set_video(1, VideoSource::Screen, true);
+        v.set_muted(1, true);
+        assert_eq!(
+            v.forward_targets(1, video),
+            vec![2],
+            "screen share survives a muted mic"
+        );
+        assert!(
+            v.forward_targets(1, audio).is_empty(),
+            "muted mic still silences audio"
+        );
+
+        // Stop sharing: video stops again.
+        v.set_video(1, VideoSource::Screen, false);
+        assert!(v.forward_targets(1, video).is_empty());
     }
 
     #[tokio::test]

@@ -819,6 +819,7 @@ name = "ova-server"
 version = "0.0.0"
 dependencies = [
  "ova-auth",
+ "ova-media",
  "ova-net",
  "ova-proto",
  "ova-store",

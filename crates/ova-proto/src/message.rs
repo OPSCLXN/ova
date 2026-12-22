@@ -226,8 +226,21 @@ pub struct Member {
 pub struct VoiceParticipant {
     /// The connected user.
     pub user: UserId,
-    /// Whether they are muted.
+    /// Whether their microphone is muted.
     pub muted: bool,
+    /// Whether they are sharing their camera.
+    pub camera: bool,
+    /// Whether they are sharing their screen.
+    pub screen: bool,
+}
+
+/// A video source a participant can publish into a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoSource {
+    /// A camera feed.
+    Camera,
+    /// A screen / window share.
+    Screen,
 }
 
 /// Where a message lives: a direct conversation or a server channel.
@@ -492,6 +505,14 @@ pub enum ClientMsg {
     SetMute {
         /// Whether the microphone is muted.
         muted: bool,
+    },
+    /// Start or stop publishing a video source (camera or screen) in the current
+    /// voice channel. The media plane then carries the video datagrams.
+    SetVideo {
+        /// Which source to toggle.
+        source: VideoSource,
+        /// Whether it is now being shared.
+        on: bool,
     },
     /// Liveness/keepalive.
     Ping,

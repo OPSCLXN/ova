@@ -16,6 +16,7 @@ use ova_auth::{password, recovery, secretbox, token, totp, SecretKey};
 use ova_proto::{
     Attachment, ChannelId, ChannelKind, ClientMsg, ErrorCode, MessageId, MessageTarget,
     Permissions, Presence, RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile,
+    VideoSource,
 };
 use ova_store::{BlobStore, Challenge};
 
@@ -139,7 +140,10 @@ impl Service {
     /// its voice channel (the SFU forward — no transcoding). Silently does
     /// nothing if the sender may not be heard (not seated, no `SPEAK`, muted).
     pub fn relay_media(&self, conn: ConnId, datagram: Vec<u8>) {
-        let targets = self.voice.forward_targets(conn);
+        // Read only the transport stream tag (audio vs video) to route and gate;
+        // the payload stays opaque to the SFU.
+        let stream = ova_media::MediaPacket::peek_stream(&datagram);
+        let targets = self.voice.forward_targets(conn, stream);
         let Some((last, rest)) = targets.split_last() else {
             return;
         };
@@ -234,6 +238,7 @@ impl Service {
             ClientMsg::JoinVoice { channel } => self.join_voice(conn_id, tx, st, channel).await,
             ClientMsg::LeaveVoice => self.leave_voice(conn_id, tx, st).await,
             ClientMsg::SetMute { muted } => self.set_mute(conn_id, tx, st, muted).await,
+            ClientMsg::SetVideo { source, on } => self.set_video(conn_id, tx, st, source, on).await,
         }
     }
 
@@ -1092,6 +1097,20 @@ impl Service {
 
     async fn set_mute(&self, conn: ConnId, tx: &Outbox, _st: &ConnState, muted: bool) {
         match self.voice.set_muted(conn, muted) {
+            Some(channel) => self.notify_voice(channel),
+            None => err(tx, ErrorCode::Protocol, "pas dans un salon vocal"),
+        }
+    }
+
+    async fn set_video(
+        &self,
+        conn: ConnId,
+        tx: &Outbox,
+        _st: &ConnState,
+        source: VideoSource,
+        on: bool,
+    ) {
+        match self.voice.set_video(conn, source, on) {
             Some(channel) => self.notify_voice(channel),
             None => err(tx, ErrorCode::Protocol, "pas dans un salon vocal"),
         }

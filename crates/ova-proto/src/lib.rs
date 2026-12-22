@@ -24,7 +24,7 @@ pub use frame::{FrameDecoder, FrameKind, MAX_FRAME_LEN, PROTOCOL_VERSION};
 pub use message::{
     Attachment, Channel, ChannelId, ChannelKind, ChatMessage, ClientMsg, DmId, ErrorCode,
     GuildSummary, Member, MessageId, MessageTarget, Permissions, Presence, Role, RoleId, ServerId,
-    ServerMsg, SessionGrant, UserId, UserProfile, VoiceParticipant,
+    ServerMsg, SessionGrant, UserId, UserProfile, VideoSource, VoiceParticipant,
 };
 
 use serde::{de::DeserializeOwned, Serialize};

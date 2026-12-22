@@ -19,6 +19,9 @@ ova-proto.workspace = true
 ova-net.workspace = true
 ova-auth.workspace = true
 ova-store.workspace = true
+# The SFU reads only the media-plane packet's stream tag (to gate audio vs
+# video forwarding); the payload stays opaque. Layering §4 allows server→media.
+ova-media.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
 tracing.workspace = true
