@@ -67,6 +67,9 @@ quinn = { version = "0.11", default-features = false, features = [
     "runtime-tokio",
     "rustls-ring",
 ] }
+# Zero-copy byte buffer — quinn's datagram API takes/returns `bytes::Bytes`.
+# Rented (§0); already in the tree transitively via quinn.
+bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Dev-only self-signed certificate generation for the QUIC endpoint.
 rcgen = "0.13"

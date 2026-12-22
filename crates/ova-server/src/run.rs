@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::hub::OUTBOX_CAPACITY;
 use crate::service::{ConnState, Service};
+use crate::voice::MEDIA_OUTBOX_CAPACITY;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -61,6 +62,30 @@ async fn handle_connection(conn: Connection, service: Service) {
         let _ = writer.finish();
     });
 
+    // Media plane (QUIC datagrams). The SFU writes relayed audio into this
+    // connection's media outbox; a writer task flushes it to the wire, and a
+    // reader task feeds inbound datagrams back into the SFU. Both are
+    // best-effort: a lost datagram is never retransmitted.
+    let (media_tx, mut media_rx) = mpsc::channel::<Vec<u8>>(MEDIA_OUTBOX_CAPACITY);
+    service.media().register(conn_id, media_tx);
+
+    let out_conn = conn.clone();
+    let media_writer = tokio::spawn(async move {
+        while let Some(bytes) = media_rx.recv().await {
+            if let Err(e) = out_conn.send_datagram(bytes) {
+                tracing::trace!(conn_id, "datagram dropped: {e}");
+            }
+        }
+    });
+
+    let in_conn = conn.clone();
+    let in_svc = service.clone();
+    let media_reader = tokio::spawn(async move {
+        while let Ok(bytes) = in_conn.recv_datagram().await {
+            in_svc.relay_media(conn_id, bytes);
+        }
+    });
+
     let mut st = ConnState::new();
     loop {
         match reader.recv().await {
@@ -83,9 +108,11 @@ async fn handle_connection(conn: Connection, service: Service) {
         }
     }
 
-    service.disconnect(conn_id).await;
+    service.disconnect(conn_id).await; // also unregisters the media outbox
     drop(tx); // closes the outbox so the writer task can finish
     let _ = writer_task.await;
+    media_reader.abort(); // unblock it from recv_datagram
+    let _ = media_writer.await; // ends once the media outbox is unregistered
     conn.close();
     tracing::debug!(conn_id, %peer, "connection closed");
 }

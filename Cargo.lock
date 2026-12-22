@@ -795,6 +795,7 @@ dependencies = [
 name = "ova-net"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "ova-proto",
  "quinn",
  "rcgen",

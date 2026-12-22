@@ -48,4 +48,8 @@ pub enum NetError {
     /// A framing/decoding violation on the control plane.
     #[error("protocol error: {0}")]
     Proto(#[from] ova_proto::ProtoError),
+
+    /// Sending a media datagram failed (too large, or unsupported by the peer).
+    #[error("datagram error: {0}")]
+    Datagram(String),
 }

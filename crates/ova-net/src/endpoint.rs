@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use ova_proto::frame::{self, FrameDecoder, FrameKind};
 use rustls::pki_types::CertificateDer;
 
@@ -121,6 +122,35 @@ impl Connection {
     pub async fn accept_control(&self) -> Result<ControlStream, NetError> {
         let (send, recv) = self.0.accept_bi().await?;
         Ok(ControlStream::new(send, recv))
+    }
+
+    /// Send one media datagram (the unreliable, unordered media plane). QUIC
+    /// datagrams are not retransmitted — exactly the semantics real-time audio
+    /// wants, since a late packet is worse than a lost one. Fails if the payload
+    /// exceeds the path's [`Self::max_datagram_size`] or the peer disabled them.
+    ///
+    /// # Errors
+    /// [`NetError::Datagram`] if the datagram cannot be queued.
+    pub fn send_datagram(&self, payload: Vec<u8>) -> Result<(), NetError> {
+        self.0
+            .send_datagram(Bytes::from(payload))
+            .map_err(|e| NetError::Datagram(e.to_string()))
+    }
+
+    /// Receive the next media datagram from the peer.
+    ///
+    /// # Errors
+    /// [`NetError::Connection`] if the connection closed.
+    pub async fn recv_datagram(&self) -> Result<Vec<u8>, NetError> {
+        let bytes = self.0.read_datagram().await?;
+        Ok(bytes.to_vec())
+    }
+
+    /// The largest datagram payload the current path accepts, if the peer
+    /// supports datagrams at all.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.0.max_datagram_size()
     }
 
     /// Wait until the connection is closed, returning why.

@@ -17,6 +17,7 @@ rustls.workspace = true
 rcgen.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+bytes.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
