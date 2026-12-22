@@ -34,8 +34,8 @@ publish = false
 ova-core = { path = "crates/ova-core" }
 ova-term = { path = "crates/ova-term" }
 ova-ui = { path = "crates/ova-ui" }
-# ova-proto / ova-auth join below when a crate first depends on them (M2 C/D),
-# per ADR-0002 (no unused-workspace-dependency warnings).
+ova-proto = { path = "crates/ova-proto" }
+# ova-auth joins below when a crate first depends on it (M2 D), per ADR-0002.
 
 # --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
 thiserror = "2"
@@ -49,6 +49,22 @@ rand = "0.8"
 blake3 = "1"
 # AEAD for encrypting the TOTP secret at rest (§11 "secret chiffré au repos").
 chacha20poly1305 = "0.10"
+# Async runtime + QUIC/TLS transport — rented (§0). ring provider (no C toolchain).
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+] }
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# Dev-only self-signed certificate generation for the QUIC endpoint.
+rcgen = "0.13"
 # Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
 libc = "0.2"
 # Windows console API (FFI). Only used by ova-term/ova-media.

@@ -113,3 +113,9 @@
 - **Contexte :** les tokens (hex) et codes de secours (base32 lisible) ont besoin d'un encodage texte déterministe.
 - **Décision :** petits encodeurs hex (`token`) et base32 Crockford sans glyphes ambigus (`recovery`) écrits main. L'**aléa** vient du CSPRNG de l'OS (`rand::rngs::OsRng`) et le **hachage** de blake3 ; seuls le transport texte des octets est maison.
 - **Justification :** même esprit qu'ADR-0013 — un encodage de présentation n'est pas un codec/crypto interdit. Garde le code typable (codes de secours) et déterministe, sans dépendance supplémentaire (`data-encoding`).
+
+## ADR-0019 — Transport QUIC : quinn + rustls, provider `ring`, certificat épinglé en dev
+- **Date :** 2026-12-22 · **Milestone :** M2
+- **Contexte :** §8 impose QUIC (TLS 1.3, flux multiplexés, datagrammes) ; il faut du TLS **sans jamais accepter un certificat inconnu aveuglément**, mais sans CA en dev.
+- **Décision :** `ova-net` = `quinn` 0.11 + `rustls` 0.23 avec le provider **`ring`** (pas de toolchain C, contrairement à aws-lc-rs ; `default_provider` est `#[deprecated]` seulement pour l'absence de KEX post-quantique, hors périmètre M2). ALPN `ova/1`. En dev, le serveur génère un certificat auto-signé (`rcgen`) et le client **épingle ce certificat exact** via un `ServerCertVerifier` maison (comparaison DER ; les signatures restent vérifiées par le provider). `ControlStream` délimite les trames `ova-proto` sur un flux QUIC bi-directionnel fiable. Le plan média (datagrammes) viendra en M5.
+- **Justification :** sécurité réelle (TLS 1.3 + identité épinglée) sans infrastructure CA ; un vrai déploiement remplace le certificat épinglé par un certificat émis par une CA. Test loopback vert + test « épingle incorrecte → refus ». `ring` garde le build portable Win/Linux sans dépendance système.

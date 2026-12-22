@@ -11,3 +11,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ova-proto.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
