@@ -101,3 +101,15 @@
 - **Contexte :** le plan demande une quantification de palette **maison** pour le sixel.
 - **Décision :** median cut jusqu'à 256 couleurs ; le tri de coupe casse les égalités par la couleur packée complète (indépendant de l'ordre instable du tri) → quantizer et golden tests **déterministes** multi-plateformes. Émission par bandes de 6 pixels, RLE `!n<char>`.
 - **Justification :** déterminisme = golden fiables. Perf mesurée (bench `encode`) : kitty ~5 ms, iTerm2 ~8 ms, sixel ~29 ms sur une image 800×480 **pire cas** (couleurs max/bande). Acceptable : placement d'image **occasionnel**, pas un chemin par-frame. Optimisation sixel (colonnes transposées, cache) notée pour plus tard (nécessaire seulement si sixel sert de transport **vidéo** en M4).
+
+## ADR-0017 — Secret TOTP chiffré au repos (XChaCha20-Poly1305), sécurité non différée
+- **Date :** 2026-12-22 · **Milestone :** M2
+- **Contexte :** §11 exige « secret chiffré au repos » ; la latitude de dérogation du brief ne couvre **jamais** la sécurité/crypto. Stocker le secret TOTP en clair serait une faiblesse.
+- **Décision :** `ova-auth::secretbox` scelle le secret TOTP avec **XChaCha20-Poly1305** (AEAD loué, `chacha20poly1305`), nonce 24 o aléatoire préfixé. Le serveur détient une **clé maître** 32 o (générée une fois, fichier à permissions restreintes — mis en place en phase serveur). `open` échoue sur clé fausse / altération / troncature.
+- **Justification :** on honore l'exigence de sécurité dès M2 plutôt que de la reporter (interdit). Crypto **louée**, pas maison. `SecretKey` a un `Debug` qui masque la clé. (Les mots de passe sont en Argon2id PHC ; tokens/codes en hash blake3 — jamais de secret réversible en base à part le secret TOTP, qui est donc chiffré.)
+
+## ADR-0018 — Encodages maison (hex, base32) pour tokens et codes — pas de la crypto
+- **Date :** 2026-12-22 · **Milestone :** M2
+- **Contexte :** les tokens (hex) et codes de secours (base32 lisible) ont besoin d'un encodage texte déterministe.
+- **Décision :** petits encodeurs hex (`token`) et base32 Crockford sans glyphes ambigus (`recovery`) écrits main. L'**aléa** vient du CSPRNG de l'OS (`rand::rngs::OsRng`) et le **hachage** de blake3 ; seuls le transport texte des octets est maison.
+- **Justification :** même esprit qu'ADR-0013 — un encodage de présentation n'est pas un codec/crypto interdit. Garde le code typable (codes de secours) et déterministe, sans dépendance supplémentaire (`data-encoding`).

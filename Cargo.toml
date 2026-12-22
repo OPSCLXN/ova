@@ -34,13 +34,21 @@ publish = false
 ova-core = { path = "crates/ova-core" }
 ova-term = { path = "crates/ova-term" }
 ova-ui = { path = "crates/ova-ui" }
-ova-proto = { path = "crates/ova-proto" }
+# ova-proto / ova-auth join below when a crate first depends on them (M2 C/D),
+# per ADR-0002 (no unused-workspace-dependency warnings).
 
 # --- external: "rented correctness" (crypto/codecs/OS/runtime) + small helpers ---
 thiserror = "2"
 # Payload (de)serialization — the message *bodies*; the framing is ours (§0).
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
+# Crypto primitives — NEVER home-grown (§0). Passwords, 2FA, CSPRNG, fast hash.
+argon2 = "0.5"
+totp-rs = { version = "5", default-features = false, features = ["gen_secret"] }
+rand = "0.8"
+blake3 = "1"
+# AEAD for encrypting the TOTP secret at rest (§11 "secret chiffré au repos").
+chacha20poly1305 = "0.10"
 # Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
 libc = "0.2"
 # Windows console API (FFI). Only used by ova-term/ova-media.
