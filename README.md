@@ -20,6 +20,7 @@ Client TUI + serveur maison, écrits en **Rust**.
 **M4 — Vidéo asynchrone (lecture GIF/vidéo) : livré.** ([compte-rendu](docs/M4.md))
 **M5 — Voix temps réel (SFU, appels de groupe < 150 ms) : livré.** ([compte-rendu](docs/M5.md))
 **M6 — Caméra & partage d'écran : livré.** ([compte-rendu](docs/M6.md))
+**M7 — Finition & distribution : en cours** (permissions par salon, config/thèmes/keybindings, profil de distribution livrés ; TUI interactive et auto-update signé restants). ([compte-rendu](docs/M7.md))
 
 Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
 raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
@@ -56,7 +57,12 @@ la keyframe suivante récupère), et un **SFU au courant du flux** qui lit la ba
 de simples backends `FrameSource` sous feature (`nokhwa`/`scap`). DoD atteinte : écran partagé
 reçu intact par tous les pairs, composité en RGB terminal, dégradation propre — prouvé via le
 vrai SFU.
-Prochaine étape : **M7 — Finition & distribution (TUI, thèmes, packaging)**.
+M7 (finition) ajoute les **permissions par salon** (overrides allow/deny empilés sur les rôles,
+ordre @everyone→rôles→membre, anti-escalade ; corrige aussi le gating `VIDEO`), la
+**configuration client** TOML (serveur, thèmes `dark`/`light`/`high-contrast`, keybindings —
+validée au chargement), et fixe le **profil de distribution** (binaire unique par OS).
+Restent la **TUI interactive** complète et l'**auto-update** (différé à dessein : exige des
+artefacts signés — la sécurité n'est jamais bâclée). Voir [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Lancer la démo
 
@@ -90,12 +96,12 @@ fmt + clippy + build + test sur **Linux et Windows**, un build **musl**, et `car
 crates/
   ova-core    primitives partagées (géométrie, couleur, erreurs)
   ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
-  ova-ui      layout & widgets (M1 : thème, bandeau, ligne d'état, place_image)
-  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal, vidéo)
+  ova-ui      layout & widgets : thèmes (dark/light/high-contrast), bandeau, ligne d'état, place_image
+  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal, vidéo, overrides)
   ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
   ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle + datagrammes média
-  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions, poignée CAS, SFU audio/vidéo ; binaire « ova-server »
+  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions (serveur + par salon), poignée CAS, SFU audio/vidéo ; binaire « ova-server »
   ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
   ova-media   plan média : lecture (GIF loué, file bornée + drop-late, synchro A/V) + voix (paquet, jitter) + vidéo (joint codec, fragmentation)
-  ova-client  client (M1 : démo images ; M2 : moteur de session réseau) ; binaire « ova »
+  ova-client  client : session réseau QUIC + config TOML (serveur/thème/keybindings) ; binaire « ova »
 ```
