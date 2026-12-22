@@ -10,4 +10,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The FFmpeg video backend (demux/decode of real video files). Off by default:
+# it links the system FFmpeg libraries, which are not required to build or test
+# the playback pipeline or the pure-Rust GIF backend. See ADR-0028.
+ffmpeg = []
+
 [dependencies]
+thiserror.workspace = true
+gif.workspace = true
