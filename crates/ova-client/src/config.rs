@@ -47,7 +47,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            address: "127.0.0.1:4433".into(),
+            address: "82.66.160.4:25565".into(),
             server_name: "localhost".into(),
             cert_pin_hex: None,
         }

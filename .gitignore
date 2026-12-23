@@ -1,3 +1,5 @@
 target/
 *.log
 .ova-run/
+# Server state (master key, TLS private key, database): never commit.
+ova-state/

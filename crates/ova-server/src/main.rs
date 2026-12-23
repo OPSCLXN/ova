@@ -5,7 +5,7 @@
 //! restarts), opens the SQLite database, and serves QUIC until Ctrl-C.
 //!
 //! Configuration is by environment variable, all optional:
-//! - `OVA_ADDR`           — listen address (default `127.0.0.1:4433`)
+//! - `OVA_ADDR`           — listen address (default `0.0.0.0:25565`)
 //! - `OVA_STATE_DIR`      — key/cert/db directory (default `./ova-state`)
 //! - `OVA_DB`             — database path (default `<state>/ova.db`)
 //! - `OVA_ISSUER`         — TOTP issuer label (default `Ova`)
@@ -32,7 +32,7 @@ async fn main() -> Result<(), ServerError> {
         )
         .init();
 
-    let addr: SocketAddr = env_or("OVA_ADDR", "127.0.0.1:4433")
+    let addr: SocketAddr = env_or("OVA_ADDR", "0.0.0.0:25565")
         .parse()
         .map_err(|e| ServerError::Other(format!("OVA_ADDR invalide: {e}")))?;
     let state_dir = PathBuf::from(env_or("OVA_STATE_DIR", "./ova-state"));

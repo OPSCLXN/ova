@@ -13,7 +13,7 @@ theme = "dark"
 
 [server]
 # Adresse du serveur, "hôte:port".
-address = "127.0.0.1:4433"
+address = "82.66.160.4:25565"
 # Nom TLS présenté (SNI). L'empreinte épinglée ci-dessous fait foi.
 server_name = "localhost"
 # Empreinte du certificat serveur (DER, hex). Renseignée au premier contact
