@@ -579,6 +579,26 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_replaces_another_is_all_that_is_painted() {
+        for tier in [ImageTier::Sixel, ImageTier::Iterm2] {
+            let (mut r, mut s) = screen(tier);
+            s.add_image(&at(&swatch(), 1, 0));
+            body(&mut r, &mut s);
+            s.clear();
+            let other = Arc::new(RgbImage::from_fn(2, 2, |_, _| Rgb::new(9, 9, 9)));
+            s.add_image(&at(&other, 1, 0));
+            let out = body(&mut r, &mut s);
+            let begins =
+                "\x1b[1;2H\x1b".to_string() + if tier == ImageTier::Sixel { "P" } else { "]" };
+            assert!(out.starts_with(&begins), "{out:?}");
+            // Its cells are still known: they come back when it goes.
+            s.clear();
+            assert!(body(&mut r, &mut s).contains("\x1b[2;2H"));
+            assert!(r.render(&mut s).is_empty());
+        }
+    }
+
+    #[test]
     fn sixel_never_touches_the_last_line() {
         let (mut r, mut s) = screen(ImageTier::Sixel);
         s.add_image(&at(&swatch(), 0, 2));

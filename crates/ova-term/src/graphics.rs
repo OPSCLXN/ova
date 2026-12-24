@@ -310,7 +310,11 @@ impl Pictures {
             ImageTier::Iterm2 | ImageTier::Sixel => self.shown.retain(|s| {
                 let rect = s.placement.rect;
                 if !next.images.contains(&s.placement) {
-                    forget(front, rect);
+                    // One that takes its place hides it. Painting the cells between the
+                    // two would show: a film would flicker.
+                    if next.images.iter().all(|p| p.rect != rect) {
+                        forget(front, rect);
+                    }
                     return false;
                 }
                 // Text painted over it would damage it.
