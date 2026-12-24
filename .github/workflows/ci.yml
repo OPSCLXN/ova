@@ -58,7 +58,21 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: test
-        run: cargo test --workspace --all-features --locked
+        shell: bash
+        run: cargo test --workspace --all-features --locked --no-fail-fast 2>&1 | tee essais.txt
+      # Why, where it is seen at once: no need to look for it in the log.
+      - name: ce qui a échoué
+        if: failure()
+        shell: bash
+        run: |
+          [ -f essais.txt ] || exit 0
+          awk '
+            function dire() { if (nom) print "::error title=" nom "::" texte; nom = "" }
+            { sub(/\r$/, ""); gsub(/%/, "%25") }
+            /^---- .* stdout ----$/ { dire(); nom = $2; gsub(/:/, "%3A", nom); texte = ""; next }
+            /^failures:$/ { dire() }
+            nom && length(texte) < 3000 { texte = texte $0 "%0A" }
+            END { dire() }' essais.txt
 
   # From a key to the screen in less than 8 ms, in the program as it is published.
   delay:
