@@ -281,7 +281,7 @@ impl Service {
         }
         self.access.invalidate(server);
         self.refresh_calls(server).await; // hang up on them if need be
-        let _turn = self.describing.lock().await;
+        let _turn = self.turns.of(server).await;
         // None if the server was deleted at the same moment.
         if let Some(now) = self.access(server).await? {
             if now.is_member(user) {
@@ -717,7 +717,7 @@ impl Service {
             .collect();
         let joined = ServerMsg::JoinedServer { server: guild };
         {
-            let _turn = self.describing.lock().await;
+            let _turn = self.turns.of(server).await;
             // They may have been removed already.
             if let Some(member) = self.db.member(server, me.user).await? {
                 self.hub.push(

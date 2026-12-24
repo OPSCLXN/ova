@@ -145,7 +145,7 @@ impl Service {
         some: impl Fn(UserId) -> bool,
         except: Option<ConnId>,
     ) -> Reply {
-        let _turn = self.describing.lock().await;
+        let _turn = self.turns.of(dm).await;
         let dm = self.summary(dm).await?;
         let there = dm.participants.iter().map(|p| p.id);
         let people: Vec<UserId> = there.filter(|u| some(*u)).collect();
@@ -253,7 +253,7 @@ impl Service {
         // The last to leave takes it along: there may be nothing left to show.
         let _ = self.show_dm(dm, |_| true, None).await;
         let gone = ServerMsg::DmRemoved { dm };
-        let _turn = self.describing.lock().await;
+        let _turn = self.turns.of(dm).await;
         // Someone may have brought them back already.
         if !self.db.dm_participants(dm).await?.contains(&me.user) {
             self.hub.push([me.user], Some(me.conn), gone.clone());
@@ -328,10 +328,12 @@ impl Service {
         if newcomers.is_empty() {
             return;
         }
-        let _ = self.show_dm(dm, |u| newcomers.contains(&u), None).await;
-        let everyone = self.db.dm_participants(dm).await.unwrap_or_default();
-        for user in newcomers {
-            self.introduce(*user, &everyone);
+        let shown = self.show_dm(dm, |u| newcomers.contains(&u), None).await;
+        if let Ok(ServerMsg::DmOpened { dm }) = shown {
+            let everyone: Vec<UserId> = dm.participants.iter().map(|p| p.id).collect();
+            for user in newcomers {
+                self.introduce(*user, &everyone);
+            }
         }
     }
 

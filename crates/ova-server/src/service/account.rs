@@ -462,7 +462,7 @@ impl Service {
         self.db.set_display_name(me.user, name).await?;
         let mut people = self.acquaintances(me.user).await?;
         people.push(me.user);
-        let _turn = self.describing.lock().await;
+        let _turn = self.turns.of_a_name().await;
         let user = self.profile(me.user).await?;
         let msg = ServerMsg::UserUpdated { user };
         self.hub.push(people, Some(me.conn), msg.clone());

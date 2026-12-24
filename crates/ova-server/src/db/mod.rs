@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ova_proto::{MessageTarget, Permissions, UserProfile};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 /// Database errors.
@@ -107,6 +108,9 @@ impl Db {
         // Deleted messages and accounts must not linger in free pages.
         conn.pragma_update(None, "secure_delete", "FAST")?;
         conn.set_prepared_statement_cache_capacity(128);
+        // Without this, SQLite compiles a query that sorts again whenever the value it looks
+        // for changes: far longer than running it, and most of the server's work.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         schema::migrate(&mut conn, backup)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -352,6 +356,20 @@ mod tests {
             })
             .count();
         assert_eq!(copies, 1);
+    }
+
+    #[tokio::test]
+    async fn a_query_is_compiled_once_whatever_it_looks_for() {
+        let compiled_again = |c: &mut Connection| {
+            let sorted = "SELECT user_id FROM dm_participants WHERE dm_id = ?1 ORDER BY user_id";
+            let mut query = c.prepare_cached(sorted).unwrap();
+            for dm in 1..4 {
+                query.exists([dm]).unwrap();
+            }
+            query.get_status(rusqlite::StatementStatus::RePrepare)
+        };
+        let db = Db::in_memory().unwrap();
+        assert_eq!(db.call(compiled_again).await, 0);
     }
 
     #[test]

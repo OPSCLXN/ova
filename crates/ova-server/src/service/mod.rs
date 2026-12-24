@@ -1,10 +1,10 @@
 //! The authoritative request handlers.
 //!
 //! One [`Service`] is shared by every connection. Each connection has a
-//! [`ConnState`]; [`Service::handle`] processes one request against it. Every handler returns either a message or a
-//! [`Fail`], and `handle` sends it: **exactly one reply per request** is a
-//! property of the types, not a habit. Events for other people go through the
-//! [`Hub`].
+//! [`ConnState`]; [`Service::handle`] processes one request against it. Every handler
+//! returns either a message or a [`Fail`], and `handle` sends it: **exactly one reply per
+//! request** is a property of the types, not a habit. Events for other people go through
+//! the [`Hub`].
 //!
 //! Every decision — credentials, second factor, membership, permissions — is
 //! made here, server-side; the client is never trusted.
@@ -14,6 +14,7 @@ mod calls;
 mod chat;
 mod files;
 mod guilds;
+mod turns;
 
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -39,6 +40,7 @@ use crate::now_ms;
 
 pub(crate) use account::code_tag;
 pub use files::ConnFiles;
+use turns::Turns;
 
 /// Password hashes computed at the same time. Each takes about 20 MiB and a
 /// core, so a flood of logins must queue rather than exhaust the machine.
@@ -232,7 +234,7 @@ pub struct Service {
     telling: Arc<Mutex<()>>,
     /// The same for what is read from the database: conversations, names, and who
     /// belongs to a server.
-    describing: Arc<tokio::sync::Mutex<()>>,
+    turns: Arc<Turns>,
 }
 
 impl Service {
@@ -270,7 +272,7 @@ impl Service {
             limits: Arc::new(limits),
             hashing: Arc::new(Semaphore::new(PARALLEL_HASHES)),
             telling: Arc::default(),
-            describing: Arc::default(),
+            turns: Arc::default(),
         }
     }
 
@@ -343,7 +345,7 @@ impl Service {
                 }
             }
             ServerMsg::DmOpened { dm: told } => {
-                let _turn = self.describing.lock().await;
+                let _turn = self.turns.of(told.id).await;
                 let now = self.db.dm_summary(told.id).await?;
                 match now.filter(|dm| dm.participants.iter().any(|p| p.id == me)) {
                     Some(dm) if dm == told => {}
@@ -352,14 +354,14 @@ impl Service {
                 }
             }
             ServerMsg::DmRemoved { dm } => {
-                let _turn = self.describing.lock().await;
+                let _turn = self.turns.of(dm).await;
                 let now = self.db.dm_summary(dm).await?;
                 if let Some(dm) = now.filter(|dm| dm.participants.iter().any(|p| p.id == me)) {
                     link.push(&Arc::new(ServerMsg::DmOpened { dm }));
                 }
             }
             ServerMsg::JoinedServer { server } => {
-                let _turn = self.describing.lock().await;
+                let _turn = self.turns.of(server.id).await;
                 if self.db.member(server.id, me).await?.is_none() {
                     link.push(&Arc::new(ServerMsg::ServerRemoved {
                         server: server.id,
