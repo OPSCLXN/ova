@@ -21,18 +21,22 @@ mod lists;
 mod net;
 mod pictures;
 mod screen;
+mod share;
 mod side;
 mod sound;
+mod stage;
 mod viewer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ova_media::sight::Sight;
 use ova_media::sound::{Devices, Sound};
+use ova_media::Device;
 use ova_net::{Fingerprint, ServerAddr};
 use ova_proto::{
     Attachment, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, ReadState,
@@ -44,7 +48,7 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::{self, Config, Notifications, Paths, State};
 use crate::keymap::{key_name, parse_key, Action, Keymap};
-use crate::live::{LiveEvent, Ringer};
+use crate::live::{FilmOf, LiveEvent, Ringer};
 use crate::model::{Alert, Consequence, Model};
 use crate::remote::{free_path, NetEvent, RequestId, TransferError};
 use crate::when;
@@ -59,6 +63,7 @@ use net::Link;
 use pictures::{Pictures, Preview, Shown};
 use side::{Members, Sidebar};
 use sound::Trial;
+use stage::Stage;
 
 /// Messages asked for at a time.
 const PAGE: u16 = 50;
@@ -94,6 +99,12 @@ pub enum AppEvent {
     Devices(u64, Result<Devices, String>),
     /// Something happened in this call.
     Live(u64, LiveEvent),
+    /// The cameras or screens there are.
+    Sights(u64, Result<Vec<Device>, String>),
+    /// A film has a new picture to show.
+    Picture,
+    /// This camera or screen cannot be filmed, or not any more.
+    FilmLost(u64, String),
 }
 
 /// Something to be done outside, by whoever runs the application.
@@ -181,6 +192,8 @@ pub struct Setup {
     pub state: State,
     /// Microphones and speakers.
     pub sound: Arc<dyn Sound>,
+    /// Cameras and screens.
+    pub sight: Arc<dyn Sight>,
     /// Where tasks report. Whoever runs the application gives what comes there
     /// to [`App::on_event`].
     pub events: mpsc::Sender<AppEvent>,
@@ -238,12 +251,17 @@ pub struct App {
 
     // Calls.
     sound: Arc<dyn Sound>,
+    sight: Arc<dyn Sight>,
     call: Option<Call>,
     /// The last request to join a call, still unanswered.
     joining: Option<(u64, MessageTarget)>,
     ringing: Option<Ringing>,
     ringer: Option<Ringer>,
+    /// Whether the call is shown in place of the messages.
     show_call: bool,
+    stage: Stage,
+    /// The films on the screen, as last drawn.
+    films_wanted: BTreeSet<FilmOf>,
     /// The user is listening to themselves.
     trial: Option<Trial>,
     /// The last request for the list of devices.
@@ -399,11 +417,14 @@ impl App {
             terminal: TerminalLook::default(),
             pictures: Pictures::default(),
             sound: setup.sound,
+            sight: setup.sight,
             call: None,
             joining: None,
             ringing: None,
             ringer: None,
             show_call: false,
+            stage: Stage::default(),
+            films_wanted: BTreeSet::new(),
             trial: None,
             listing_devices: 0,
             last_request: 0,
@@ -517,6 +538,9 @@ impl App {
             }
             AppEvent::Devices(request, found) => self.devices_listed(request, found),
             AppEvent::Live(id, event) => self.on_live(id, event),
+            AppEvent::Sights(request, found) => self.sights_listed(request, found),
+            AppEvent::Picture => {} // whoever draws takes the latest one
+            AppEvent::FilmLost(id, why) => self.film_lost(id, &why),
         }
         self.settle_down();
     }
@@ -829,7 +853,8 @@ impl App {
         self.current = Some(target);
         self.views.insert(target, ChatView::opened(last_read));
         self.toasts.retain(|t| t.about != Some(target));
-        self.show_call = self.call.as_ref().is_some_and(|c| c.target == target);
+        self.show_call =
+            self.call.as_ref().is_some_and(|c| c.target == target) && self.is_filmed(target);
         if let Some(known) = self.state.servers.first_mut() {
             known.last = Some(target);
             self.state_changed = true;
@@ -1413,6 +1438,7 @@ impl App {
         let used = match self.focus {
             Focus::Sidebar => self.sidebar_key(key),
             Focus::Members => self.members_key(key),
+            Focus::Chat if self.stage_is_shown() => self.stage_key(key),
             Focus::Chat => self.chat_key(key),
             Focus::Composer => self.composer_key(key),
         };
@@ -1599,6 +1625,7 @@ impl App {
         }
         self.focus = focus;
         match focus {
+            Focus::Chat if self.stage_is_shown() => self.enter_stage(),
             Focus::Chat => {
                 self.with_view(|v, l| {
                     if v.selected.is_none() {
@@ -1670,7 +1697,12 @@ impl App {
                     self.open(target);
                     self.show_call = true;
                 }
-                Some(_) => self.show_call = !self.show_call,
+                Some(_) => {
+                    self.show_call = !self.show_call;
+                    if self.focus == Focus::Chat {
+                        self.leave_messages();
+                    }
+                }
                 None => self.say("Vous n'êtes dans aucun appel"),
             },
             Action::ToggleMute => self.toggle_mute(),
@@ -1735,6 +1767,9 @@ impl App {
             }),
             Command::Call(target) => self.toggle_call(target),
             Command::Sound => self.open_sound(),
+            Command::Quality(quality) => self.choose_quality(quality),
+            Command::Zoom { full: false } => self.zoom_in(),
+            Command::Zoom { full: true } => self.zoom_full(),
             Command::Profile(user, server) => self.show_profile(user, server),
             Command::Mention(user) => {
                 if let Some(handle) = self.model.users.get(&user).map(|u| u.handle.clone()) {

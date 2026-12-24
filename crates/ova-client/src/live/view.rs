@@ -1,0 +1,133 @@
+//! What a film shows right now, handed from the thread that makes the pictures to
+//! the one that draws them.
+//!
+//! Only the latest picture counts: if the screen is slow, those in between are never
+//! drawn, and nothing piles up.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ova_media::video::{fitted, mirror, Matrix, YuvView};
+use ova_term::RgbImage;
+use tokio::sync::mpsc;
+
+use super::lock;
+use crate::app::AppEvent;
+
+/// Size of a picture as long as nobody said how large it is shown.
+const AT_FIRST: (u32, u32) = (640, 360);
+
+/// A film, seen from outside.
+#[derive(Debug, Default)]
+pub struct View {
+    /// The size it is shown at, in pixels.
+    wanted: Mutex<Option<(u32, u32)>>,
+    seen: Mutex<Seen>,
+    /// The latest picture was announced and nobody came for it yet.
+    told: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    picture: Option<Arc<RgbImage>>,
+    /// The size of the film itself.
+    natural: (u32, u32),
+    at: Option<Instant>,
+}
+
+impl View {
+    /// The latest picture, if there was one.
+    #[must_use]
+    pub fn picture(&self) -> Option<Arc<RgbImage>> {
+        self.told.store(false, Ordering::Relaxed);
+        lock(&self.seen).picture.clone()
+    }
+
+    /// The film's own size in pixels, once known.
+    #[must_use]
+    pub fn natural(&self) -> Option<(u32, u32)> {
+        let seen = lock(&self.seen);
+        seen.picture.as_ref().map(|_| seen.natural)
+    }
+
+    /// How old the latest picture is.
+    #[must_use]
+    pub fn age(&self) -> Option<Duration> {
+        lock(&self.seen).at.map(|t| t.elapsed())
+    }
+
+    /// Have the next pictures made at this size.
+    pub fn show_at(&self, size: (u32, u32)) {
+        *lock(&self.wanted) = Some(size);
+    }
+
+    /// The size the next picture will be made at, for a film of size `natural`.
+    pub fn target(&self, natural: (u32, u32)) -> (u32, u32) {
+        lock(&self.wanted).unwrap_or_else(|| fitted(natural, AT_FIRST))
+    }
+
+    /// Whether the latest picture is not at the size it is shown at now.
+    pub(super) fn is_stale(&self) -> bool {
+        let seen = lock(&self.seen);
+        let Some(picture) = &seen.picture else {
+            return false;
+        };
+        let size = (picture.width(), picture.height());
+        lock(&self.wanted).is_some_and(|wanted| wanted != size)
+    }
+
+    /// Show a picture, left and right swapped if it is a `mirror`.
+    pub(super) fn put(&self, film: &YuvView<'_>, mirrored: bool, events: &mpsc::Sender<AppEvent>) {
+        let natural = (film.width, film.height);
+        let (w, h) = self.target(natural);
+        let mut rgb = film.to_rgb(w, h, Matrix::Bt601);
+        if mirrored {
+            mirror(&mut rgb, w);
+        }
+        let Some(picture) = RgbImage::from_rgb(w, h, rgb) else {
+            return;
+        };
+        *lock(&self.seen) = Seen {
+            picture: Some(Arc::new(picture)),
+            natural,
+            at: Some(Instant::now()),
+        };
+        let told = self.told.swap(true, Ordering::Relaxed);
+        if !told && events.try_send(AppEvent::Picture).is_err() {
+            self.told.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ova_media::video::Yuv;
+
+    #[tokio::test]
+    async fn only_the_latest_picture_counts() {
+        let (events, mut news) = mpsc::channel(8);
+        let view = View::default();
+        assert!(view.picture().is_none() && view.natural().is_none());
+        let red = Yuv::plain(1280, 720, [200, 20, 20]);
+        let green = Yuv::plain(1280, 720, [20, 200, 20]);
+        view.put(&red.view(), false, &events);
+        view.put(&green.view(), true, &events);
+        assert!(matches!(news.try_recv(), Ok(AppEvent::Picture)));
+        assert!(news.try_recv().is_err(), "one announcement is enough");
+        let picture = view.picture().unwrap();
+        assert_eq!((picture.width(), picture.height()), (640, 360));
+        assert!(picture.pixel(5, 5).g > 150);
+        assert_eq!(view.natural(), Some((1280, 720)));
+
+        view.show_at((100, 40));
+        assert!(view.is_stale());
+        view.put(&red.view(), false, &events);
+        assert!(news.try_recv().is_ok());
+        let picture = view.picture().unwrap();
+        assert_eq!((picture.width(), picture.height()), (100, 40));
+        assert!(!view.is_stale());
+        assert!(view.age().unwrap() < Duration::from_secs(5));
+    }
+}

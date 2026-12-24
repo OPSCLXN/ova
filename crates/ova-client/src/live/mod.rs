@@ -1,11 +1,15 @@
-//! What is live in a call: the user's voice goes out, everyone else's comes in.
+//! What is live in a call: the user's voice goes out, everyone else's comes in, and
+//! so do their films.
 //!
 //! Nothing of it runs on the thread that draws, which only gives orders and takes
 //! in [`LiveEvent`]s. Dropping [`Live`] stops everything: the microphone is let go
 //! at once.
 
 mod chime;
+mod film;
+mod view;
 mod voice;
+mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +19,7 @@ use bytes::Bytes;
 use ova_media::sound::{Heard, Sound, SoundStream, Wanted};
 use ova_media::voice::Mixer;
 use ova_media::{split_sender, MediaPacket, MediaStream};
-use ova_proto::UserId;
+use ova_proto::{UserId, VideoSource};
 use tokio::sync::mpsc;
 
 use crate::app::AppEvent;
@@ -23,10 +27,13 @@ use crate::config::Audio;
 use crate::remote::Remote;
 
 pub use chime::{Chime, Ringer};
+pub use film::{figures, Film};
+pub use view::View;
+use watch::Watching;
 
-/// Received packets that may wait to be dealt with; beyond that they are late
-/// anyway.
-const WAITING: usize = 512;
+/// Received packets that may wait to be dealt with: a large picture comes in
+/// hundreds of them.
+const WAITING: usize = 2048;
 
 /// Something that happened in a call.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +52,9 @@ pub enum LiveEvent {
     /// The user is speaking although their microphone is cut.
     Unheard,
 }
+
+/// Whose film, and which of the two they may have.
+pub type FilmOf = (UserId, VideoSource);
 
 /// Where the user's voice goes.
 #[derive(Debug, Clone)]
@@ -78,6 +88,8 @@ struct Shared {
     /// Who is there: nobody else is listened to.
     people: Mutex<BTreeSet<UserId>>,
     mixer: Mutex<Mixer>,
+    /// The films being watched.
+    watching: Mutex<BTreeMap<FilmOf, Watching>>,
     /// Where time is counted from.
     epoch: Instant,
 }
@@ -95,6 +107,7 @@ pub struct Live {
     pub id: u64,
     shared: Arc<Shared>,
     remote: Option<Remote>,
+    events: mpsc::Sender<AppEvent>,
     reception: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -118,6 +131,7 @@ impl Live {
             }),
             people: Mutex::default(),
             mixer: Mutex::default(),
+            watching: Mutex::default(),
             epoch: Instant::now(),
         });
         let mut remote = None;
@@ -128,11 +142,12 @@ impl Live {
             remote = Some(r.clone());
             reception = Some(tokio::spawn(receive(packets, shared.clone())));
         }
-        voice::Engine::start(id, me, outlet, sound, shared.clone(), events);
+        voice::Engine::start(id, me, outlet, sound, shared.clone(), events.clone());
         Self {
             id,
             shared,
             remote,
+            events,
             reception,
         }
     }
@@ -186,11 +201,42 @@ impl Live {
         lock(&self.shared.people).clone_from(people);
         lock(&self.shared.mixer).retain(|p| people.contains(&p));
     }
+
+    /// Watch these films, and no other.
+    pub fn watch(&self, wanted: &BTreeSet<FilmOf>) {
+        let Some(remote) = &self.remote else { return };
+        let mut watching = lock(&self.shared.watching);
+        watching.retain(|film, _| wanted.contains(film));
+        for film in wanted {
+            watching
+                .entry(*film)
+                .or_insert_with(|| Watching::start(film.0, film.1, remote, self.events.clone()));
+        }
+    }
+
+    /// Ask for all of them again, after a break of the network.
+    pub fn watch_again(&self) {
+        lock(&self.shared.watching).values().for_each(Watching::ask);
+    }
+
+    /// Stop watching the films for which `keep` is false: they are over.
+    pub fn keep_films(&self, keep: impl Fn(FilmOf) -> bool) {
+        lock(&self.shared.watching).retain(|film, _| keep(*film));
+    }
+
+    /// A film being watched.
+    #[must_use]
+    pub fn view(&self, film: FilmOf) -> Option<Arc<View>> {
+        lock(&self.shared.watching)
+            .get(&film)
+            .map(|w| w.view().clone())
+    }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
         self.wish(|w| w.stop = true);
+        lock(&self.shared.watching).clear();
         if let Some(remote) = &self.remote {
             remote.set_media_sink(None);
         }
@@ -212,11 +258,20 @@ async fn receive(mut packets: mpsc::Receiver<Bytes>, shared: Arc<Shared>) {
         let Some(packet) = MediaPacket::decode(packet) else {
             continue;
         };
-        if packet.stream == MediaStream::Audio {
-            let now = shared.epoch.elapsed();
-            if let Err(e) = lock(&shared.mixer).push(sender, packet, now) {
-                tracing::warn!("voix illisible : {e}");
+        let source = match packet.stream {
+            MediaStream::Audio => {
+                let now = shared.epoch.elapsed();
+                if let Err(e) = lock(&shared.mixer).push(sender, packet, now) {
+                    tracing::warn!("voix illisible : {e}");
+                }
+                continue;
             }
+            MediaStream::Camera => VideoSource::Camera,
+            MediaStream::Screen => VideoSource::Screen,
+            MediaStream::Other(_) => continue,
+        };
+        if let Some(film) = lock(&shared.watching).get(&(sender, source)) {
+            film.push(packet);
         }
     }
 }

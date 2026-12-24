@@ -20,7 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ova_net::{
     Client, CloseCode, Connection, ControlReader, ControlWriter, DataReader, Dialed, Fingerprint,
-    NetError, ServerAddr,
+    NetError, ServerAddr, VideoQueue,
 };
 use ova_proto::{
     decode_payload, encode_payload, ClientFrame, ClientMsg, ErrorCode, Secret, ServerFrame,
@@ -117,6 +117,8 @@ struct Shared {
     live: Mutex<Option<Arc<Live>>>,
     token: Mutex<Option<Secret>>,
     media: Mutex<Option<mpsc::Sender<Bytes>>>,
+    /// Video on its way out.
+    video: VideoQueue,
     /// Never used twice, even across connections: an id left over from a lost
     /// connection must not pass for a new one.
     last_id: Arc<AtomicU32>,
@@ -228,10 +230,17 @@ impl Remote {
         *lock(&self.shared.media) = sink;
     }
 
-    /// Send a media datagram, if the network can take it.
-    pub fn send_media(&self, datagram: Bytes) -> bool {
+    /// Send a piece of voice, if the network can take it.
+    pub fn send_voice(&self, datagram: Bytes) -> bool {
         self.live()
             .is_some_and(|l| l.conn.send_datagram(datagram).is_ok())
+    }
+
+    /// Video on its way out, which leaves as the network takes it, behind the
+    /// voices.
+    #[must_use]
+    pub fn video(&self) -> &VideoQueue {
+        &self.shared.video
     }
 
     /// Figures about the connection, if there is one.
@@ -356,6 +365,7 @@ impl Keeper {
         let mut helpers = JoinSet::new();
         helpers.spawn(write_requests(greeted.writer, to_send));
         helpers.spawn(receive_media(conn.clone(), self.shared.clone()));
+        helpers.spawn(send_video(conn.clone(), self.shared.clone()));
         helpers.spawn(receive_files(conn.clone(), Arc::downgrade(&live)));
         let why = self.listen(greeted.reader, &live).await;
         // The server's own words, if it gave any, say more than a read error.
@@ -528,6 +538,12 @@ async fn write_requests(
             Err(e) => tracing::error!("requête impossible à encoder : {e}"),
         }
     }
+}
+
+async fn send_video(conn: Connection, shared: Arc<Shared>) {
+    // What was filmed before the connection was lost is of no use now.
+    shared.video.clear();
+    shared.video.send_on(&conn).await;
 }
 
 async fn receive_media(conn: Connection, shared: Arc<Shared>) {

@@ -299,7 +299,7 @@ impl Engine {
         } = self;
         talker.hear(samples, now, |packet| match outlet {
             Outlet::Call(remote) => {
-                remote.send_media(packet.encode().into());
+                remote.send_voice(packet.encode().into());
             }
             Outlet::Myself => echo.push_back((now + ECHO, packet)),
         });

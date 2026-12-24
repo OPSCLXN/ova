@@ -48,6 +48,8 @@ level = true                # garder votre voix à un niveau égal
 
 [video]
 camera = ""                 # caméra ; vide : la première
+quality = "normale"         # ce que vous montrez : econome, normale, haute
+mirror = true               # vous voir comme dans un miroir (vous seulement)
 
 [keys]
 quit = "ctrl+q"

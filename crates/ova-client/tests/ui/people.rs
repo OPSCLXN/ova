@@ -12,11 +12,15 @@ use ova_client::{Config, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
 use ova_server::{serve, Capacity, Db, LogMailer, Service, Settings};
 use ova_store::BlobStore;
-use ova_term::{CellMetrics, Event, ImageTier, Key, KeyCode, Modifiers, Pixels, Size, Surface};
+use ova_term::{
+    CellMetrics, Event, ImageTier, Key, KeyCode, Modifiers, Pixels, Placement, Rect, Rgb, Size,
+    Surface,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::cinema::Cinema;
 use crate::sound::Studio;
 
 pub const PASSWORD: &str = "un bon mot de passe";
@@ -136,6 +140,7 @@ pub struct Person {
     pub effects: Vec<Effect>,
     pub dir: PathBuf,
     pub studio: Studio,
+    pub cinema: Cinema,
 }
 
 impl Drop for Person {
@@ -157,12 +162,14 @@ impl Person {
         let state = State::load(&paths.state).unwrap();
         let (tx, events) = mpsc::channel(1024);
         let studio = Studio::default();
+        let cinema = Cinema::default();
         let mut p = Self {
             app: App::new(Setup {
                 paths,
                 config,
                 state,
                 sound: Arc::new(studio.clone()),
+                sight: Arc::new(cinema.clone()),
                 events: tx,
             }),
             events,
@@ -170,6 +177,7 @@ impl Person {
             effects: Vec::new(),
             dir,
             studio,
+            cinema,
         };
         p.tier(ImageTier::Kitty);
         p
@@ -318,6 +326,23 @@ impl Person {
 
     pub fn pictures(&self) -> usize {
         self.surface.images().len()
+    }
+
+    /// The colours of the left and right halves of each picture on the screen.
+    pub fn films(&self) -> Vec<(Rgb, Rgb)> {
+        let sides = |p: &Placement| {
+            let (w, h) = (p.image.width(), p.image.height());
+            let at = |x| p.image.pixel(x, h / 2);
+            (at(w / 4), at(w * 3 / 4))
+        };
+        self.surface.images().iter().map(sides).collect()
+    }
+
+    /// Where the largest picture on the screen is.
+    pub fn largest_picture(&self) -> Rect {
+        let all = self.surface.images().iter().map(|p| p.rect);
+        all.max_by_key(|r| u32::from(r.w) * u32::from(r.h))
+            .expect("a picture")
     }
 
     /// Wait for the screen to be as wanted.

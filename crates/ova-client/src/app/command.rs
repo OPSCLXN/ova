@@ -14,6 +14,7 @@ use ova_proto::{
 use super::chat::{describe, Item};
 use super::pictures::{kind_of, FileKind};
 use super::App;
+use crate::config::Quality;
 use crate::keymap::Action;
 use crate::markup;
 
@@ -40,6 +41,13 @@ pub enum Command {
     Call(MessageTarget),
     /// Choose the microphone and the speakers.
     Sound,
+    /// Make what the user shows in a call this good.
+    Quality(Quality),
+    /// Enlarge what is chosen in a call, or no more.
+    Zoom {
+        /// To the whole window.
+        full: bool,
+    },
     /// Everything about someone.
     Profile(UserId, Option<ServerId>),
     /// Write someone's handle in the message.

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use ova_proto::{ChannelKind, MessageTarget};
+use ova_proto::{ChannelKind, MessageTarget, VideoSource};
 use ova_term::text::width;
 use ova_term::{Attrs, ImageTier, Rect, Rgb, Size, Style, Surface};
 use ova_ui::{ellipsis, split_bottom, split_left, split_right, split_top, wrap, Line, Pane};
@@ -74,6 +74,9 @@ impl App {
 
     /// The parts the keyboard can go to, in order.
     pub(super) fn panels(&self) -> Vec<Focus> {
+        if self.stage_is_full() {
+            return vec![Focus::Chat];
+        }
         let mut panels = vec![Focus::Composer];
         if self.current.is_some() {
             panels.push(Focus::Chat);
@@ -89,11 +92,16 @@ impl App {
 
     /// Whether the messages can be seen.
     pub(super) fn chat_in_sight(&self) -> bool {
-        self.layout().chat.is_some()
+        self.layout().chat.is_some() && !self.stage_is_shown()
     }
 
     /// Draw everything.
     pub fn draw(&mut self, surface: &mut Surface) {
+        self.draw_all(surface);
+        self.update_films();
+    }
+
+    fn draw_all(&mut self, surface: &mut Surface) {
         self.size = surface.size();
         let area = surface.area();
         surface.clear();
@@ -116,6 +124,13 @@ impl App {
 
     fn draw_main(&mut self, surface: &mut Surface) {
         let layout = self.layout();
+        if let Some(target) = self.current.filter(|_| self.stage_is_full()) {
+            let (whole, _) = split_bottom(surface.area(), 1);
+            self.draw_stage(surface, whole, target);
+            self.draw_status(&mut Pane::new(surface, layout.status));
+            self.draw_ringing(surface, whole);
+            return;
+        }
         if let Some(r) = layout.sidebar {
             self.draw_sidebar(&mut Pane::new(surface, r));
         }
@@ -161,6 +176,11 @@ impl App {
 
         let writing = self.composer_height(rest, target);
         let (messages, writing) = split_bottom(rest, writing);
+        if self.stage_is_shown() {
+            self.draw_stage(surface, messages, target);
+            self.draw_composer(surface, writing, messages, target);
+            return;
+        }
         let focused = self.focus == Focus::Chat && self.layers.is_empty();
         let older = {
             let look = super::Look {
@@ -222,6 +242,14 @@ impl App {
             let here = self.model.in_call == Some(target);
             let verb = if here { "raccrocher" } else { "rejoindre" };
             right = format!("♪ {} en appel · {key} : {verb} ", people.len());
+            if self.call.as_ref().is_some_and(|c| c.target == target) {
+                let view = self.keymap.key_of(Action::ToggleCallView);
+                let what = if self.show_call { "messages" } else { "appel" };
+                let more = format!("{view} : {what} · {right}");
+                if width(&more) + 10 <= usize::from(w) {
+                    right = more;
+                }
+            }
         }
         let edge = pane.text_right(0, &right, bar.fg(theme.readable(theme.ok, theme.bar_bg)));
         let x = pane.text(1, 0, sign, bar);
@@ -312,8 +340,8 @@ impl App {
         let notes = self.composer_notes(target);
         let mut pane = Pane::new(surface, area);
         pane.clear(base);
-        let hint = self.views.get(&target).map_or("", |v| v.hint);
-        let edge = pane.text_right(0, hint, base.fg(theme.accent));
+        let hint = self.composer_hint(target);
+        let edge = pane.text_right(0, &hint, base.fg(theme.accent));
         let typing = self.typing_text(target);
         let style = base.fg(theme.dim).with(Attrs::ITALIC);
         pane.short(2, 0, edge.saturating_sub(3), &typing, style);
@@ -376,6 +404,19 @@ impl App {
         list.text(1, h - 1, "Tab : compléter", bar);
     }
 
+    /// What there is to read further down, or behind the call.
+    fn composer_hint(&self, target: MessageTarget) -> String {
+        if !self.stage_is_shown() {
+            return self.views.get(&target).map_or("", |v| v.hint).into();
+        }
+        let key = self.keymap.key_of(Action::ToggleCallView);
+        match self.model.unread(target).0 {
+            0 => String::new(),
+            1 => format!("1 nouveau message · {key} : lire"),
+            n => format!("{n} nouveaux messages · {key} : lire"),
+        }
+    }
+
     fn typing_text(&self, target: MessageTarget) -> String {
         let server = self.model.server_of(target);
         let who: Vec<String> = self
@@ -413,8 +454,11 @@ impl App {
             left.push(format!("  ♪ {place} {time} · "), bar);
             left.push(mic.0, on_bar(mic.1).with(Attrs::BOLD));
             // What others see of the user must always be in sight.
-            for (shared, what) in [(call.camera, "caméra"), (call.screen, "écran")] {
-                if shared {
+            for (source, what) in [
+                (VideoSource::Camera, "caméra"),
+                (VideoSource::Screen, "écran"),
+            ] {
+                if call.film(source).is_some() {
                     left.push(" · ", bar);
                     left.push(what, on_bar(theme.warn).with(Attrs::BOLD));
                 }
@@ -478,6 +522,9 @@ impl App {
         match self.focus {
             Focus::Sidebar => "↑ ↓ · Entrée : ouvrir · Espace : actions · Échap".into(),
             Focus::Members => "↑ ↓ · Entrée : actions · Échap".into(),
+            Focus::Chat if self.stage_is_shown() => {
+                "Entrée : agrandir · f : tout l'écran · Espace : actions · Échap".into()
+            }
             Focus::Chat => {
                 let selected = self.current.and_then(|t| self.views.get(&t)?.selected);
                 let items = selected.map(|i| self.item_menu(i)).unwrap_or_default();

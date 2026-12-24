@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use ova_proto::{CallEnd, ClientMsg, MessageTarget, ServerMsg, UserId, VideoSource};
 
 use super::command::{Command, FormKind, Items, MenuItem};
-use super::{App, Effect};
+use super::stage::Stage;
+use super::{App, Effect, Focus};
 use crate::config::Notifications;
-use crate::live::{Chime, Live, Outlet, Ringer};
+use crate::live::{Chime, Film, Live, Outlet, Ringer};
 
 /// How long a call cut off by the network is resumed when it comes back.
 const RESUME: Duration = Duration::from_secs(120);
@@ -30,16 +31,21 @@ pub struct Call {
     pub muted: bool,
     /// Whether the user hears nothing.
     pub deafened: bool,
-    /// Whether the user's camera is shared.
-    pub camera: bool,
-    /// Whether the user's screen is shared.
-    pub screen: bool,
+    /// What the user shows: their camera, a screen.
+    pub films: Vec<Film>,
     /// Since when it is cut off by the network, if it is.
     pub paused: Option<Instant>,
     /// Who can be heard speaking, the user included.
     pub speaking: BTreeSet<UserId>,
     /// The microphone and the speakers, at work as long as this is there.
     pub live: Live,
+}
+
+impl Call {
+    /// The user's camera or screen, if they show it.
+    pub fn film(&self, source: VideoSource) -> Option<&Film> {
+        self.films.iter().find(|f| f.source == source)
+    }
 }
 
 /// Someone is calling.
@@ -108,7 +114,7 @@ impl App {
             // Back after a break of the network: everything is still there.
             Some(call) => {
                 call.paused = None;
-                (call.camera, call.screen) = (false, false);
+                call.live.watch_again();
             }
             None => {
                 // The one before, if any, must be over first.
@@ -126,13 +132,12 @@ impl App {
                     since: Instant::now(),
                     muted,
                     deafened,
-                    camera: false,
-                    screen: false,
+                    films: Vec::new(),
                     paused: None,
                     speaking: BTreeSet::new(),
                     live,
                 });
-                self.show_call = true;
+                self.show_call = self.current == Some(target) && self.is_filmed(target);
             }
         }
         if let Some(call) = &self.call {
@@ -141,6 +146,13 @@ impl App {
         if muted {
             self.quiet(ClientMsg::SetMute { muted });
         }
+        self.announce_films();
+    }
+
+    /// Whether anyone in a call can be seen.
+    pub(super) fn is_filmed(&self, target: MessageTarget) -> bool {
+        let mut people = self.model.calls.get(&target).into_iter().flatten();
+        people.any(|p| p.camera || p.screen)
     }
 
     /// Who is in the call of a conversation.
@@ -160,9 +172,14 @@ impl App {
     /// Stop everything about the call on this device.
     pub(super) fn hang_up_locally(&mut self) {
         self.joining = None;
+        self.close_shares();
         self.call = None;
         self.model.in_call = None;
+        if self.stage_is_shown() && self.focus == Focus::Chat {
+            self.focus = Focus::Composer;
+        }
         self.show_call = false;
+        self.stage = Stage::default();
     }
 
     /// The server says the call is over for this device.
@@ -226,14 +243,6 @@ impl App {
         }
     }
 
-    /// Share the camera or the screen, or stop.
-    pub(super) fn toggle_video(&mut self, source: VideoSource) {
-        let _ = source;
-        if self.call.is_none() {
-            self.say("Vous n'êtes dans aucun appel");
-        }
-    }
-
     /// Whether someone can be heard right now.
     pub(super) fn is_speaking(&self, target: MessageTarget, user: UserId) -> bool {
         self.call
@@ -255,6 +264,7 @@ impl App {
             };
             let act = Command::Act(crate::keymap::Action::ToggleMute);
             items.add(true, 'c', label, act);
+            self.film_items(&mut items);
             items.add(true, 's', "Réglages du son", Command::Sound);
         }
         let volume = format!("Volume ({} %)", self.volume_of(user));
@@ -335,7 +345,10 @@ impl App {
                 participants,
             } if *target == call.target => {
                 let me = self.model.my_id();
-                let before = self.people_in(*target);
+                let before = self.model.calls.get(target).cloned().unwrap_or_default();
+                self.films_changed(&before, participants);
+                let Some(call) = &self.call else { return };
+                let before: BTreeSet<UserId> = before.iter().map(|p| p.user).collect();
                 let now: BTreeSet<UserId> = participants.iter().map(|p| p.user).collect();
                 call.live.set_people(&now);
                 let changed = |a: &BTreeSet<UserId>, b| a.difference(b).any(|p| *p != me);
@@ -344,6 +357,16 @@ impl App {
                     call.live.chime(Chime::Arrival);
                 } else if changed(&before, &now) {
                     call.live.chime(Chime::Departure);
+                }
+            }
+            ServerMsg::KeyframeNeeded { source } => {
+                if let Some(film) = call.film(*source) {
+                    film.want_key();
+                }
+            }
+            ServerMsg::ResendNeeded { source, packets } => {
+                if let Some(film) = call.film(*source) {
+                    film.resend(packets);
                 }
             }
             _ => {}

@@ -84,12 +84,39 @@ impl Default for Audio {
     }
 }
 
-/// Camera settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How good the user's camera and screen look to the others, and what it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// For slow connections.
+    Econome,
+    /// For most.
+    #[default]
+    Normale,
+    /// For fast ones.
+    Haute,
+}
+
+/// Camera and screen settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Video {
-    /// The camera's name; empty for the first one.
+    /// The camera's name; empty for the usual one.
     pub camera: String,
+    /// How good what the user shows looks.
+    pub quality: Quality,
+    /// Whether users see themselves as in a mirror. Others never do.
+    pub mirror: bool,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Self {
+            camera: String::new(),
+            quality: Quality::default(),
+            mirror: true,
+        }
+    }
 }
 
 /// The user's preferences.

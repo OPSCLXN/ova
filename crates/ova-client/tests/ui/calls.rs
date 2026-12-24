@@ -9,7 +9,7 @@ use crate::talk::write_to;
 const HEARD: f32 = 0.35;
 
 /// Let time pass for everyone until `wanted` holds.
-async fn until(
+pub async fn until(
     people: &mut [&mut Person],
     what: &str,
     wanted: impl Fn(&mut [&mut Person]) -> bool,
@@ -27,7 +27,7 @@ async fn until(
 }
 
 /// Alice and Bob, in the same conversation.
-async fn two_people(server: &TestServer) -> (Person, Person) {
+pub async fn two_people(server: &TestServer) -> (Person, Person) {
     let mut alice = server.person("alice", "Alice").await;
     let mut bob = server.person("bob", "Bob").await;
     write_to(&mut alice, "bob", "Bob").await;

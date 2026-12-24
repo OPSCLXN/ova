@@ -2,8 +2,10 @@
 //! screen — against a real server on the loopback interface.
 
 mod calls;
+mod cinema;
 mod entry;
 mod files;
+mod films;
 mod gallery;
 mod link;
 mod people;

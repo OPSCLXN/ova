@@ -10,6 +10,7 @@ use ova_ui::{centered, fuzzy, wrap, Editor, Form, FormEvent, Line, ListState, Pa
 
 use super::command::{BrowseKind, Command, FormKind, MenuItem};
 use super::files::Files;
+use super::share::Share;
 use super::viewer::Viewer;
 use super::App;
 use crate::keymap::Action;
@@ -29,6 +30,8 @@ pub enum Dialog {
     Files(Files),
     /// A picture, or a film.
     Viewer(Viewer),
+    /// A camera or a screen about to be shown to others.
+    Share(Share),
     /// The next key is for this action.
     Key(Action),
 }
@@ -201,6 +204,7 @@ impl App {
             Dialog::Page(page) => self.page_key(page, key),
             Dialog::Files(files) => self.files_key(files, key),
             Dialog::Viewer(viewer) => self.viewer_key(viewer, key),
+            Dialog::Share(share) => self.share_key(share, key),
             Dialog::Key(action) => {
                 let action = *action;
                 self.bind_key(action, key)
@@ -343,6 +347,7 @@ impl App {
                 Dialog::Page(page) => page.draw(surface, area, &self.theme, self.pictures.pixels),
                 Dialog::Files(files) => files.draw(surface, area, &self.theme),
                 Dialog::Viewer(viewer) => self.draw_viewer(viewer, surface, area),
+                Dialog::Share(share) => self.draw_share(share, surface, area),
                 Dialog::Key(action) => draw_key(*action, surface, area, &self.theme),
             }
         }
