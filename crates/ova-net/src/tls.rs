@@ -172,23 +172,14 @@ pub fn self_signed(subject_alt_names: Vec<String>) -> Result<Identity, NetError>
     })
 }
 
-/// So many derived bytes.
-struct Bytes(usize);
-
-impl hkdf::KeyType for Bytes {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
-
 /// Endpoint settings that survive a restart of the server, so that it can tell
 /// the clients of its previous life at once that their connection is gone (a
 /// "stateless reset", RFC 9000 §10.3) instead of leaving them to wait for a
-/// timeout. Both keys come from the private key: there is nothing more to keep,
+/// timeout. The key comes from the private key: there is nothing more to keep,
 /// and nobody else can forge such a notice.
 ///
 /// # Errors
-/// If the keys cannot be derived.
+/// If the key cannot be derived.
 pub(crate) fn lasting_endpoint(id: &Identity) -> Result<quinn::EndpointConfig, NetError> {
     let failed = |_| NetError::Tls("key derivation failed".into());
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"ova endpoint v1");
@@ -197,13 +188,10 @@ pub(crate) fn lasting_endpoint(id: &Identity) -> Result<quinn::EndpointConfig, N
         .expand(&[b"reset tokens"], hmac::HMAC_SHA256)
         .map_err(failed)?;
     let mut config = quinn::EndpointConfig::new(Arc::new(hmac::Key::from(reset)));
-    let mut ids = [0u8; 8];
-    secret
-        .expand(&[b"connection ids"], Bytes(ids.len()))
-        .and_then(|k| k.fill(&mut ids))
-        .map_err(failed)?;
-    let ids = u64::from_le_bytes(ids);
-    config.cid_generator(move || Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(ids)));
+    // The library's usual numbers have 24 random bits. Among thousands of people, one who
+    // proves their address would be given someone else's number now and then, and wait in
+    // vain. These have 64.
+    config.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::default()));
     Ok(config)
 }
 

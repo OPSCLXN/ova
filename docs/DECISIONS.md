@@ -470,9 +470,13 @@ publication et les tests seulement.
   d'état partent avec le premier paquet. Le danger connu du 0-RTT est qu'on rejoue ce
   premier paquet ; ici chaque session TLS ne sert **qu'une fois**, et le serveur l'oublie en
   la reprenant. C'est pour cela qu'il n'y a pas de tickets sans mémoire.
-- **Un serveur relancé est reconnu tout de suite** : les clés dont dépend la fin des
-  connexions viennent de sa clé permanente, si bien qu'il peut dire « je ne vous connais
+- **Un serveur relancé est reconnu tout de suite** : la clé dont dépend la fin des
+  connexions vient de sa clé permanente, si bien qu'il peut dire « je ne vous connais
   plus » au premier paquet reçu. Sans cela, chacun attendait douze secondes.
+- **Les connexions ont des numéros tirés sur 64 bits.** Ceux que `quinn` donne d'habitude
+  n'en ont que 24 au hasard, et il cherche le numéro provisoire d'un nouveau venu parmi ceux
+  de tout le monde : à deux mille personnes, l'une d'elles prenait celui d'une autre presque
+  à chaque fois, et attendait dix secondes pour rien.
 - **La base ne garde que l'empreinte des sessions**, jamais ce qui permet d'en ouvrir une.
 
 ## ADR-0042 — Appels : la voix d'abord, une reprise, et les lents n'arrêtent personne
@@ -523,7 +527,9 @@ abîmer toutes les images suivantes.
   un groupe de connexions, un cache et des écritures groupées ; SQLite n'écrit de toute
   façon qu'une chose à la fois, et ce qui sert tout le temps (permissions, présents, appels)
   n'y est pas lu. À cinq cents personnes, ce n'est pas elle qui limite, mais l'envoi des
-  messages à chacun.
+  messages à chacun. Un réglage compte plus que tout le reste : sans lui, SQLite prépare de
+  nouveau certaines requêtes dès que la valeur cherchée change, et deux mille conversations
+  ouvertes dans la même seconde faisaient attendre jusqu'à 0,8 s, contre 4 ms.
 
 ## ADR-0044 — Terminal : on demande avant de supposer
 
@@ -654,7 +660,8 @@ ne jamais s'afficher ; un appel ou une présence pouvait rester sur un état dé
 - Le client garde ce qu'il entend tant qu'une partie de l'état est attendue, et le rejoue
   par-dessus à son arrivée (`Model::expect`).
 - Le serveur annonce qui est là, qui est dans un appel, qui entre ou sort et ce que devient
-  une conversation l'un après l'autre, tel que c'est à cet instant.
+  une conversation l'un après l'autre, tel que c'est à cet instant. Chaque conversation et
+  chaque serveur a son tour, qui n'attend pas celui des autres (`service/turns.rs`).
 - Un compte de messages non lus dit jusqu'à quel message il a été fait
   (`ReadState::counted_to`) ; le client y ajoute ce qu'il a entendu ensuite. Une mention
   qui apparaît ou disparaît est signalée à ceux qu'elle concerne, s'ils sont dans la

@@ -6,16 +6,13 @@
 //! OVA_CROWD=500 cargo test --release -p ova-server --test crowd -- --nocapture --test-threads=1
 //! ```
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ova_auth::{token, SecretKey};
 use ova_media::video::{Coded, Cutter};
 use ova_media::{split_sender, MediaPacket, MediaStream};
-use ova_net::{
-    tls, Client, Connection, ControlReader, ControlWriter, NetError, Server, ServerAddr,
-};
+use ova_net::{tls, Client, Connection, ControlReader, ControlWriter, Server, ServerAddr};
 use ova_proto::{
     decode_payload, encode_payload, ChannelKind, ClientFrame, ClientMsg, MessageTarget,
     ServerFrame, ServerMsg, VideoSource,
@@ -32,9 +29,6 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The name of the server's threads.
 const SERVER: &str = "ova-serveur";
-
-/// Attempts that went unanswered.
-static AGAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// How long the server has worked, where the system tells.
 fn server_work() -> f32 {
@@ -93,15 +87,7 @@ struct Person {
 impl Person {
     async fn arrive(addr: ServerAddr, id: u64, token: String) -> Self {
         let client = Client::new(addr.fingerprint.unwrap()).unwrap();
-        let conn = loop {
-            match client.connect(&addr).await {
-                Ok(dialed) => break dialed.connection,
-                // Among thousands, two may be given the same number as they prove their
-                // address (quinn draws it from 24 bits). One of them has to come back.
-                Err(NetError::Timeout) => AGAIN.fetch_add(1, Ordering::Relaxed),
-                Err(e) => panic!("{e}"),
-            };
-        };
+        let conn = client.connect(&addr).await.unwrap().connection;
         let (writer, reader) = conn.open_control().await.unwrap().into_split();
         let mut person = Self {
             id,
@@ -219,9 +205,8 @@ impl Crowd {
         let mut people = arriving.join_all().await;
         people.sort_by_key(|p| p.id);
         println!(
-            "{size} personnes arrivées en {:.1?}, {} en s'y reprenant : {:.2} s de travail",
+            "{size} personnes arrivées en {:.1?}, {:.2} s de travail",
             start.elapsed(),
-            AGAIN.swap(0, Ordering::Relaxed),
             server_work()
         );
         Self {
