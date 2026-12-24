@@ -86,19 +86,21 @@ impl Studio {
         let (studio, id, gone) = (self.clone(), id.to_string(), lost.clone());
         std::thread::spawn(move || {
             let mut next = Instant::now();
-            while Weak::strong_count(&used) > 0 {
+            let mut there = true;
+            while there && Weak::strong_count(&used) > 0 {
                 next += Duration::from_millis(10);
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
-                if studio.room().unplugged.contains(&id) {
-                    gone.store(true, Ordering::Relaxed);
-                    break;
+                there = !studio.room().unplugged.contains(&id);
+                if there {
+                    work(&studio);
                 }
-                work(&studio);
             }
             let mut room = studio.room();
             if let Some(i) = room.open.iter().position(|n| *n == id) {
                 room.open.remove(i);
             }
+            // Said last: whoever learns it finds the device no longer at work.
+            gone.store(!there, Ordering::Relaxed);
         });
         Ok(SoundStream::new(in_use, lost))
     }

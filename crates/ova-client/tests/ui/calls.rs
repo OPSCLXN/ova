@@ -36,6 +36,16 @@ pub async fn two_people(server: &TestServer) -> (Person, Person) {
     (alice, bob)
 }
 
+/// Have Alice speak until Bob hears her. His headphones may have been ringing just
+/// before: only her voice shows that she speaks.
+async fn heard_by_bob(alice: &mut Person, bob: &mut Person) {
+    alice.studio.speak(true);
+    until(&mut [alice, bob], "Bob entend Alice", |p| {
+        p[1].studio.hears() > HEARD && p[1].screen().contains("▸ Alice")
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_between_two_people() {
     let server = TestServer::start();
@@ -174,11 +184,7 @@ async fn a_call_survives_a_break_of_the_network() {
     alice.see("Hors ligne").await;
     server.resume();
     alice.press("f5");
-    alice.studio.speak(true);
-    until(&mut [&mut alice, &mut bob], "l'appel a repris", |p| {
-        p[1].studio.hears() > HEARD && p[1].screen().contains("▸ Alice")
-    })
-    .await;
+    heard_by_bob(&mut alice, &mut bob).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,21 +243,20 @@ async fn a_microphone_pulled_out_during_a_call() {
     alice.press("f8");
     bob.see("vous appelle").await;
     bob.press("f8");
-    alice.studio.speak(true);
-    until(&mut [&mut alice, &mut bob], "Bob entend Alice", |p| {
-        p[1].studio.hears() > HEARD
+    heard_by_bob(&mut alice, &mut bob).await;
+    assert_eq!(alice.studio.at_work(), ["casque", "micro-usb"]);
+    // She stops for a moment: what comes next comes from the other microphone.
+    alice.studio.speak(false);
+    until(&mut [&mut alice, &mut bob], "le silence", |p| {
+        p[1].studio.hears() < HEARD && !p[1].screen().contains("▸ Alice")
     })
     .await;
-    assert_eq!(alice.studio.at_work(), ["casque", "micro-usb"]);
     alice.studio.unplug("micro-usb");
     alice
         .see("Micro choisi introuvable : celui du système est utilisé")
         .await;
     assert_eq!(alice.studio.at_work(), ["casque", "micro"]);
-    until(&mut [&mut alice, &mut bob], "Bob l'entend toujours", |p| {
-        p[1].studio.hears() > HEARD
-    })
-    .await;
+    heard_by_bob(&mut alice, &mut bob).await;
     // Then nothing is left to speak with: the call goes on without her voice.
     alice.studio.unplug("micro");
     alice.see("Micro indisponible").await;
@@ -266,11 +271,7 @@ async fn how_loud_someone_is() {
     alice.press("f8");
     bob.see("vous appelle").await;
     bob.press("f8");
-    alice.studio.speak(true);
-    until(&mut [&mut alice, &mut bob], "Bob entend Alice", |p| {
-        p[1].studio.hears() > HEARD
-    })
-    .await;
+    heard_by_bob(&mut alice, &mut bob).await;
     // From the column: the conversation, then the people in its call.
     bob.press("shift+tab down enter");
     bob.see("Volume (100 %)").await;
