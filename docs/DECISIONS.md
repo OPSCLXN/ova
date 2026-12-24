@@ -116,6 +116,7 @@
 - **Justification :** même esprit qu'ADR-0013 — un encodage de présentation n'est pas un codec/crypto interdit. Garde le code typable (codes de secours) et déterministe, sans dépendance supplémentaire (`data-encoding`).
 
 ## ADR-0019 — Transport QUIC : quinn + rustls, provider `ring`, certificat épinglé en dev
+- **Remplacée par l'ADR-0047** pour la bibliothèque de cryptographie, et par l'ADR-0041 pour l'identité du serveur.
 - **Date :** 2026-12-22 · **Milestone :** M2
 - **Contexte :** §8 impose QUIC (TLS 1.3, flux multiplexés, datagrammes) ; il faut du TLS **sans jamais accepter un certificat inconnu aveuglément**, mais sans CA en dev.
 - **Décision :** `ova-net` = `quinn` 0.11 + `rustls` 0.23 avec le provider **`ring`** (pas de toolchain C, contrairement à aws-lc-rs ; `default_provider` est `#[deprecated]` seulement pour l'absence de KEX post-quantique, hors périmètre M2). ALPN `ova/1`. En dev, le serveur génère un certificat auto-signé (`rcgen`) et le client **épingle ce certificat exact** via un `ServerCertVerifier` maison (comparaison DER ; les signatures restent vérifiées par le provider). `ControlStream` délimite les trames `ova-proto` sur un flux QUIC bi-directionnel fiable. Le plan média (datagrammes) viendra en M5.
@@ -432,5 +433,173 @@ autres, sur Alpine : un fichier qui n'a besoin de rien (il lui manque l'écran s
 ADR-0036). Pour Windows, par GitHub avec les outils de Microsoft, la bibliothèque C dedans.
 
 **Bibliothèques.** `ureq`, petit et sans tâches de fond, avec le TLS que nous avions déjà
-(rustls et ring) et les certificats du système ; `minisign` pour signer, dans l'outil de
+(rustls) et les certificats du système ; `minisign` pour signer, dans l'outil de
 publication et les tests seulement.
+
+## ADR-0040 — Protocole v2 : des demandes numérotées, un état complet à l'arrivée
+
+**Contexte.** Le protocole de M2 n'avait pas de numéros (ADR-0022) : un client ne savait pas
+à quelle demande répondait un message, ni ce qu'il avait manqué pendant une coupure.
+
+**Décision.**
+
+- **Toute demande reçoit une réponse et une seule**, qui porte son numéro. Tout le reste est
+  un événement. Le client envoie donc sans attendre, et n'est jamais bloqué par une demande
+  lente. C'est vérifié par un programme qui demande n'importe quoi (ADR-0046).
+- **Après chaque connexion, le serveur dit tout ce qu'il faut pour commencer** (`Synced`) :
+  conversations, serveurs, non-lus, présents, appels. Le client remplace ce qu'il croyait
+  savoir, au lieu de rejouer ce qu'il a manqué.
+- **Un client trop lent est déconnecté** plutôt que laissé avec un trou dans ce qu'il sait :
+  il revient, et reçoit un état complet.
+- **Les fichiers ont leurs propres flux**, ouverts avec un ticket reçu en réponse et moins
+  prioritaires que les messages : un gros envoi ne retarde personne.
+- **La version est annoncée au moment de se connecter.** Un client trop ancien ou trop
+  récent est refusé avec l'explication, et peut se mettre à jour.
+
+## ADR-0041 — Reconnaître un serveur, et y revenir vite
+
+**Contexte.** Chacun tient son serveur : il n'a ni nom de domaine ni certificat reconnu.
+
+**Décision.**
+
+- **Le serveur est son empreinte**, comme avec SSH. Un lien `ova://…#empreinte` la contient,
+  et il n'y a rien à vérifier. Avec une simple adresse, Ova la demande *sans rien envoyer*,
+  la montre, et attend une réponse : aucun mot de passe ne part avant. Une empreinte qui
+  change est refusée, jamais « acceptée quand même ».
+- **Revenir ne coûte aucun aller-retour** (0-RTT) : bonjour, reprise de session et demande
+  d'état partent avec le premier paquet. Le danger connu du 0-RTT est qu'on rejoue ce
+  premier paquet ; ici chaque session TLS ne sert **qu'une fois**, et le serveur l'oublie en
+  la reprenant. C'est pour cela qu'il n'y a pas de tickets sans mémoire.
+- **Un serveur relancé est reconnu tout de suite** : les clés dont dépend la fin des
+  connexions viennent de sa clé permanente, si bien qu'il peut dire « je ne vous connais
+  plus » au premier paquet reçu. Sans cela, chacun attendait douze secondes.
+- **La base ne garde que l'empreinte des sessions**, jamais ce qui permet d'en ouvrir une.
+
+## ADR-0042 — Appels : la voix d'abord, une reprise, et les lents n'arrêtent personne
+
+**Contexte.** Une image compressée fait des centaines de paquets. Donnés d'un coup au
+réseau, ils font la queue, et la voix derrière eux. Et il suffit d'un paquet perdu pour
+abîmer toutes les images suivantes.
+
+**Décision.**
+
+- **La vidéo attend dans notre file, pas dans celle du réseau** : quelques paquets à la
+  fois. Une voix n'en a jamais plus que ceux-là devant elle.
+- **Un paquet de vidéo manquant est redemandé une fois**, au serveur, qui garde les derniers
+  de chaque film : celui qui filme ne le sait même pas. Avec 8 % de pertes, plus de 440
+  images sur 450 sont vues. La voix n'est jamais redemandée : elle arriverait trop tard, et
+  Opus comble.
+- **Pour qui le réseau ne suit pas**, le film s'arrête jusqu'à la prochaine image qui ne
+  dépend d'aucune autre. Il voit moins d'images, sans retard ; les autres ne remarquent rien.
+- **Un seul demandeur suffit** : une image complète est demandée au plus toutes les 0,8 s à
+  celui qui filme, quel que soit le nombre de spectateurs.
+
+## ADR-0043 — Serveur : une base qui évolue, des règles en mémoire, des limites
+
+- **La base se met à jour seule.** Chaque changement est une étape numérotée, dans sa propre
+  transaction ; une copie est faite avant. Une base plus récente que le programme est
+  refusée : revenir en arrière demande de reprendre la copie.
+- **Les permissions sont calculées en un seul endroit** (`access.rs`), par une fonction qui
+  ne lit rien ailleurs, et gardées en mémoire tant que rien ne change. Relayer un paquet de
+  voix ne consulte jamais la base.
+- **Ce qui protège des abus est en mémoire, et borné** : des seaux à jetons pour ce qui est
+  permis mais pas trop vite, des délais qui s'allongent après les échecs, un nombre limité
+  de connexions par réseau, une preuve d'adresse quand il y a foule, et quatre calculs de
+  mot de passe à la fois. Tout oublier au redémarrage est sans conséquence.
+- **Les e-mails** passent par `lettre`, avec le même TLS que le reste et les certificats du
+  système. Sans fournisseur, le serveur marche : les codes vont dans son journal, où la
+  personne qui le tient peut les lire.
+
+## ADR-0044 — Terminal : on demande avant de supposer
+
+**Complète l'ADR-0004 et l'ADR-0005.**
+
+- **Le terminal est interrogé** sur ce qu'il sait faire, et sa réponse l'emporte. Les
+  variables d'environnement passent à travers `ssh` et `tmux`, où les images ne passent pas
+  toujours : elles ne servent que si rien ne répond.
+- **Une case montre un caractère tel qu'on le perçoit**, d'une ou deux cases de large : les
+  accents composés, les drapeaux et les familles d'emojis ne se coupent plus. Les tables
+  viennent d'`unicode-segmentation` et d'`unicode-width`. Les terminaux ne sont pas d'accord
+  sur la largeur de certains emojis : après chacun, le curseur est replacé.
+- **Aucun texte ne commande le terminal.** Les caractères de contrôle et ceux qui inversent
+  le sens de lecture sont retirés à l'affichage, quoi qu'envoie le serveur ; il les refuse
+  aussi de son côté.
+- **L'écriture ne bloque pas.** Un terminal lent reçoit moins d'images, jamais du retard.
+
+## ADR-0045 — Interface : un cœur sans terminal, et ce que le client loue
+
+- **`App` ne connaît pas le terminal.** Elle reçoit des touches et des nouvelles, et dessine
+  dans une grille. Les tests jouent donc de vraies personnes, au clavier, avec un vrai
+  serveur dans le même programme, et lisent l'écran.
+- **Tout ce qu'on peut faire est une commande nommée**, qu'on trouve avec `Ctrl+K`, dans les
+  menus et parfois sur une touche. Une touche n'est jamais le seul chemin ; la souris n'en
+  est pas un.
+- **Louées**, parce qu'elles règlent des problèmes sans rapport avec Ova : `image` (images
+  fixes, décodage seulement), `toml_edit` (les réglages changés dans Ova laissent les
+  commentaires en place), `dirs`, `jiff` (l'heure locale), `qrcode` (double
+  authentification). La recherche approchée, l'éditeur, les formulaires et la mise en forme
+  des messages sont écrits ici.
+- **Les bibliothèques sont optimisées même en développement** : sinon, mots de passe et
+  codecs sont dix à cinquante fois plus lents, et les tests avec eux.
+
+## ADR-0046 — Donner n'importe quoi à Ova
+
+**Contexte.** Tout ce que lit Ova vient de quelqu'un d'autre : terminal, réseau, fichiers,
+serveur, invités. Le brief demande du fuzzing pour la saisie et le protocole.
+
+**Décision.** Neuf programmes (`fuzz/`), avec `cargo-fuzz` et libFuzzer, qui mesurent ce
+qu'un essai fait parcourir au code pour choisir le suivant. Les deux demandés, et sept
+autres : textes des messages, voix et films reçus, sons et vidéos à lire, images, liste des
+versions, un serveur malveillant face au client entier, et trois personnes malveillantes
+face au serveur entier.
+
+- **Ils cherchent plus que des paniques** : une saisie coupée autrement doit donner la même
+  chose, un message compris doit se réécrire pareil, rien ne doit dépasser la largeur, et
+  toute demande doit recevoir une réponse et une seule, jamais « erreur interne ».
+- **OpenH264 est surveillé lui aussi** (AddressSanitizer), car c'est le seul décodeur qui ne
+  soit pas en Rust.
+- **Une bibliothèque a le droit de paniquer** en lisant un son, une vidéo ou une image : le
+  programme s'en remet (ADR-0038). Pas nous.
+- **À part du reste** : autre espace de travail, compilateur « nightly » dans un conteneur
+  daté. Rien de cela n'entre dans Ova ni n'est demandé pour le construire.
+
+**Ce qu'ils ont trouvé.** La fin d'une ligne de code invisible si elle suit l'ouverture du
+bloc ; un film fabriqué qui fait paniquer la bibliothèque lisant les MP4, sans dommage pour
+Ova (gardé parmi les essais). Et, en préparant celui des images, un GIF de 17 Ko qui
+occupait un cœur deux minutes et demie chez tous ceux qui l'auraient reçu : le travail
+total est maintenant borné.
+
+## ADR-0047 — La cryptographie : AWS-LC, et des échanges de clés qui tiendront
+
+**Contexte.** Le TLS est celui de rustls, qui prend ses calculs ailleurs. L'ADR-0019 avait
+choisi `ring`, qui se construit sans rien demander. Trois raisons d'en changer :
+
+- **Ce qui est enregistré aujourd'hui pourra être lu demain** par un ordinateur quantique, si
+  les clés ont été échangées comme avant. `ring` ne sait rien faire d'autre ; c'est pourquoi
+  rustls en déconseille maintenant l'usage.
+- En décembre 2026, Mozilla a pris au sérieux l'annonce d'un progrès contre l'un au moins des
+  systèmes à clé publique courants, et rustls préfère depuis la courbe P-384 aux autres.
+- **Chez `ring`, P-384 est lent** : le serveur passait deux à quatre millisecondes sur chaque
+  arrivée, dans la tâche même qui reçoit les paquets de tout le monde. AWS-LC en demande la
+  moitié, calcul post-quantique compris. Cinq cents personnes qui reviennent ensemble après
+  un redémarrage sont là en une à trois secondes.
+
+**Décision.**
+
+- **`aws-lc-rs`**, que rustls recommande, partout : connexions, certificats, empreintes,
+  mises à jour, e-mails. `ring` n'est plus dans les programmes.
+- **Aucun réglage n'est de nous**, ni les courbes, ni les chiffrements, ni leur ordre. Remettre
+  une courbe plus rapide en tête aurait suffi à aller vite, et c'était précisément ce qu'il
+  ne fallait pas décider ici.
+- **Entre deux Ova, les clés sont échangées par X25519 et ML-KEM-768 à la fois**
+  (`X25519MLKEM768`) : il faudrait défaire les deux. Un test refuse tout autre choix.
+- **Un nouveau serveur reçoit une clé P-384.** Un serveur qui existe garde la sienne, donc
+  son empreinte : la changer demanderait à chacun de la vérifier de nouveau.
+
+**Ce que cela ne fait pas.** Le serveur prouve toujours qui il est par une signature
+ordinaire, et les mises à jour sont signées par Ed25519 (`minisign`) : on ne peut pas
+tricher après coup sur une signature, il faudrait savoir la défaire le jour même. Il faudra y
+revenir quand des outils éprouvés signeront autrement.
+
+**Ce que cela coûte.** Un compilateur C, qu'il fallait déjà pour SQLite et OpenH264, et une
+construction un peu plus longue.

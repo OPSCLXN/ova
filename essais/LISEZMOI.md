@@ -19,8 +19,10 @@ Ce qui est filmé et les journaux restent dans `target/essais`.
   Debian, d'Ubuntu et de Fedora. Sans `/dev/kvm`, comptez une à deux minutes.
 - **Wayland** : le portail de sway est reconstruit sans une exigence qui n'a de sens
   qu'avec une carte graphique (`images/wayland/sans-carte.py`).
-- **Ce que ces essais ne disent pas** : si votre micro et votre caméra marchent. Pour
-  cela, `Ctrl+K` puis « réglages » dans Ova : on s'y entend et on s'y voit.
+- **Ce que ces essais ne disent pas** : si votre micro et votre caméra marchent. Pour le
+  micro, `Ctrl+K`, « réglages du son », puis « Essayer le micro » : on s'entend comme les
+  autres nous entendront. Pour la caméra, `F6` dans un appel : on se voit avant de décider
+  de se montrer.
 
 Pour retirer les images :
 
