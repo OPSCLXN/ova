@@ -1,5 +1,7 @@
 //! Servers: channels, invitations, roles, permissions, moderation.
 
+use ova_proto::Permissions;
+
 use crate::people::{Person, TestServer};
 use crate::talk::say;
 
@@ -157,8 +159,7 @@ async fn roles_and_permissions() {
     alice.see("[ ] Équipe").await;
     alice.press("enter");
     alice.see("[✓] Équipe").await;
-    bob.wait(100).await;
-    bob.calm().await;
+    bob.may(Permissions::MANAGE_CHANNELS).await;
     bob.go("nouveau salon");
     bob.see("Nouveau salon").await;
     bob.write("projets");
@@ -240,7 +241,8 @@ async fn owners_and_nicknames() {
     alice.press("enter");
     alice.see("Transmettre le serveur ?").await;
     alice.press("left enter");
-    bob.wait(200).await;
+    let bobs = server.id("bob").await;
+    bob.learns(|asso| asso.summary.owner == bobs).await;
     bob.go("supprimer le serveur");
     bob.see("Son nom, pour confirmer").await;
     bob.write("Asso !");

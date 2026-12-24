@@ -1,5 +1,6 @@
 //! Cameras and screens in calls: shown to oneself first, then to the others.
 
+use ova_proto::Permissions;
 use ova_term::{ImageTier, Rgb};
 
 use crate::calls::{two_people, until};
@@ -344,7 +345,7 @@ async fn turn_right_over(alice: &mut Person) {
     for _ in 0..20 {
         if alice.screen().contains("Enregistrer") {
             alice.press("enter");
-            alice.wait(30).await;
+            alice.calm().await;
         }
     }
     assert!(
@@ -382,7 +383,7 @@ async fn whoever_may_not_show_anything() {
     assert!(bob.cinema.at_work().is_empty());
 
     turn_right_over(&mut alice).await;
-    bob.wait(200).await;
+    bob.may(Permissions::VIDEO).await;
     bob.press("f6");
     until(&mut [&mut bob], "il se voit", |p| {
         sees(p[0], WEBCAM.2, true)
@@ -444,7 +445,7 @@ async fn gallery() {
     alice.press("enter right enter enter");
     alice.calm().await;
     for p in [&mut alice, &mut bob, &mut carole] {
-        p.wait(100).await;
+        p.see("papote").await;
         p.go("papote");
         p.press("f8");
         p.see("micro ouvert").await;

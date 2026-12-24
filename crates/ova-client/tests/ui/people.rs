@@ -9,9 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ova_auth::{token, SecretKey};
 use ova_client::app::{App, AppEvent, Effect, Renewal, Setup};
 use ova_client::keymap::parse_key;
+use ova_client::model::Guild;
 use ova_client::{Config, KnownServer, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
-use ova_proto::{MessageTarget, Secret};
+use ova_proto::{MessageTarget, Permissions, Secret};
 use ova_server::db::CreateUser;
 use ova_server::limits::Limits;
 use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
@@ -532,6 +533,21 @@ impl Person {
                 self.app.on_event(event);
             }
         }
+    }
+
+    /// Wait for news of their only server that nothing on the screen tells.
+    pub async fn learns(&mut self, wanted: impl Fn(&Guild) -> bool) {
+        let end = Instant::now() + SOON;
+        while !self.app.known().guilds.first().is_some_and(&wanted) {
+            assert!(Instant::now() < end, "{}", self.screen());
+            self.wait(10).await;
+        }
+    }
+
+    /// Wait until they may do something there.
+    pub async fn may(&mut self, what: Permissions) {
+        let allows = |g: &Guild| g.details.as_ref().map(|d| d.permissions.allows(what));
+        self.learns(|g| allows(g) == Some(true)).await;
     }
 
     pub fn files(&self) -> Paths {
