@@ -5,6 +5,9 @@
 > texte/vocaux, rôles & permissions, **appels vocaux 1-1 et de groupe**, **partage caméra**,
 > **partage d'écran**, envoi de fichiers/images/vidéos avec **déduplication par contenu**.
 > Client TUI + serveur maison **optimisé**. Langage : **Rust**.
+>
+> *C'est le plan de départ, gardé tel quel. Ce qui a été fait autrement, et pourquoi, est
+> résumé dans [V1.md](V1.md).*
 
 ---
 

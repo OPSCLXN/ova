@@ -506,9 +506,19 @@ abîmer toutes les images suivantes.
   permis mais pas trop vite, des délais qui s'allongent après les échecs, un nombre limité
   de connexions par réseau, une preuve d'adresse quand il y a foule, et quatre calculs de
   mot de passe à la fois. Tout oublier au redémarrage est sans conséquence.
+- **La prise du serveur est vidée par un fil d'exécution qui ne fait que cela**, dans une
+  file d'au plus 16 Mo (`socket.rs`). Linux ne garde que 208 Ko, et quinn ne lit qu'entre
+  deux accueils, qui demandent chacun du calcul. Quand mille personnes revenaient ensemble
+  après un redémarrage, trois mille paquets se perdaient, et le retour prenait sept à dix
+  secondes ; il en prend 0,6. Ceux qui étaient déjà en appel n'y perdent plus rien non plus.
 - **Les e-mails** passent par `lettre`, avec le même TLS que le reste et les certificats du
   système. Sans fournisseur, le serveur marche : les codes vont dans son journal, où la
   personne qui le tient peut les lire.
+- **Une seule connexion à la base**, avec ses requêtes préparées gardées. Le brief imaginait
+  un groupe de connexions, un cache et des écritures groupées ; SQLite n'écrit de toute
+  façon qu'une chose à la fois, et ce qui sert tout le temps (permissions, présents, appels)
+  n'y est pas lu. À cinq cents personnes, ce n'est pas elle qui limite, mais l'envoi des
+  messages à chacun.
 
 ## ADR-0044 — Terminal : on demande avant de supposer
 
@@ -541,6 +551,19 @@ abîmer toutes les images suivantes.
   des messages sont écrits ici.
 - **Les bibliothèques sont optimisées même en développement** : sinon, mots de passe et
   codecs sont dix à cinquante fois plus lents, et les tests avec eux.
+- **`image` plutôt que `zune-image`**, que nomme le brief : elle lit les images animées (GIF,
+  WebP), et borne la mémoire qu'un fichier peut demander. Ses JPEG passent d'ailleurs par
+  `zune-jpeg`.
+- **Tout est redessiné à chaque touche, donc rien ne doit dépendre du nombre de gens.** Les
+  membres se retrouvent par leur numéro, et leur ordre est gardé tant que personne n'arrive,
+  ne part ni ne change de nom ou de rôle. Avant cela, chaque touche prenait 32 ms dans un
+  serveur de 3000 membres ; il en faut maintenant 0,2. Un essai à mille membres l'impose
+  (`tests/quick.rs`).
+- **`Entrée` choisit ce qui est affiché** dans une liste, même si un message vient de la
+  changer sans avoir encore été montré.
+- **Aucune touche n'attend le disque.** Ce que le client retient d'une fois sur l'autre
+  s'écrit à côté, et seule la dernière version compte ; on ne l'attend qu'en quittant. Le
+  serveur fait de même pour les fichiers joints, afin que les voix n'attendent pas non plus.
 
 ## ADR-0046 — Donner n'importe quoi à Ova
 
@@ -570,6 +593,10 @@ occupait un cœur deux minutes et demie chez tous ceux qui l'auraient reçu : le
 total est maintenant borné.
 
 ## ADR-0047 — La cryptographie : AWS-LC, et des échanges de clés qui tiendront
+
+**Qui a décidé.** Le brief nomme `ring`, et ne laisse aucune liberté sur la cryptographie. Le
+choix a donc été présenté à la personne qui tient le projet, qui a demandé, le 24 décembre
+2026, de prendre le meilleur.
 
 **Contexte.** Le TLS est celui de rustls, qui prend ses calculs ailleurs. L'ADR-0019 avait
 choisi `ring`, qui se construit sans rien demander. Trois raisons d'en changer :
@@ -603,3 +630,31 @@ revenir quand des outils éprouvés signeront autrement.
 
 **Ce que cela coûte.** Un compilateur C, qu'il fallait déjà pour SQLite et OpenH264, et une
 construction un peu plus longue.
+
+## ADR-0048 — On écrit aussi dans un salon vocal
+
+**Contexte.** Le plan ne parlait, pour un salon vocal, que de voix, de caméra et d'écran. Le
+serveur y refusait donc les messages, alors que le client proposait d'en écrire.
+
+**Décision.** Un salon vocal reçoit des messages comme un salon écrit : mêmes droits, mêmes
+non-lus, même historique. C'est là qu'on colle un lien, ou qu'écrit celui qui n'a pas de
+micro. Qui peut l'interdire à un rôle le fait comme ailleurs, avec les droits du salon.
+
+## ADR-0049 — Le dernier état entendu est le bon, même quand tout change à la fois
+
+**Contexte.** Un message envoyé pendant qu'une page d'historique était en route pouvait
+ne jamais s'afficher ; un appel ou une présence pouvait rester sur un état dépassé.
+
+**Décision.**
+- Le client garde ce qu'il entend tant qu'une partie de l'état est attendue, et le rejoue
+  par-dessus à son arrivée (`Model::expect`).
+- Le serveur annonce qui est là, qui est dans un appel et ce que devient une conversation
+  l'un après l'autre, tel que c'est à cet instant.
+- Un compte de messages non lus dit jusqu'à quel message il a été fait
+  (`ReadState::counted_to`) ; le client y ajoute ce qu'il a entendu ensuite. Une mention
+  qui apparaît ou disparaît est signalée à ceux qu'elle concerne, s'ils sont dans la
+  conversation.
+
+**Conséquence.** Le protocole change avant toute publication : client et serveur d'avant et
+d'après cette décision ne vont pas ensemble. L'essai `tests/ui/storm.rs` fait arriver des
+appareils en pleine tempête et vérifie qu'ils finissent tous par savoir la même chose.
