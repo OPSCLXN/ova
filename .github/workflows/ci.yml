@@ -24,7 +24,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Honors rust-toolchain.toml (pinned version + rustfmt/clippy components).
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -39,7 +39,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
@@ -60,26 +60,17 @@ jobs:
       - name: test
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast 2>&1 | tee essais.txt
-      # Why, where it is seen at once: no need to look for it in the log.
       - name: ce qui a échoué
         if: failure()
         shell: bash
-        run: |
-          [ -f essais.txt ] || exit 0
-          awk '
-            function dire() { if (nom) print "::error title=" nom "::" texte; nom = "" }
-            { sub(/\r$/, ""); gsub(/%/, "%25") }
-            /^---- .* stdout ----$/ { dire(); nom = $2; gsub(/:/, "%3A", nom); texte = ""; next }
-            /^failures:$/ { dire() }
-            nom && length(texte) < 3000 { texte = texte $0 "%0A" }
-            END { dire() }' essais.txt
+        run: .github/echecs.sh essais.txt
 
   # From a key to the screen in less than 8 ms, in the program as it is published.
   delay:
     name: délai des touches
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
@@ -90,20 +81,23 @@ jobs:
     name: couverture
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
       - run: rustup component add llvm-tools
       - run: essais/couverture.sh | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash # stops at the first failure, even before a pipe
+      - name: ce qui a échoué
+        if: failure()
+        run: .github/echecs.sh target/couverture/essais.txt
 
   # The programs as they are published, and that they start on other systems.
   paquets:
     name: paquets Linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dist/paquets.sh glibc statique
       - run: dist/essaie-paquets.sh
 
@@ -111,7 +105,7 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check

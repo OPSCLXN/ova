@@ -15,7 +15,7 @@ jobs:
     name: numéro de version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: L'étiquette est la version du programme
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
@@ -27,10 +27,10 @@ jobs:
     needs: verifier
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: dist/paquets.sh glibc statique
       - run: dist/essaie-paquets.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: target/paquets/*
@@ -40,7 +40,7 @@ jobs:
     needs: verifier
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
@@ -57,7 +57,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           paquets\ova-server-windows-x86_64.exe version
           if ($LASTEXITCODE) { exit 1 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: paquets/*
@@ -69,8 +69,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: paquets
           merge-multiple: true
