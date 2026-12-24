@@ -249,7 +249,8 @@ CREATE INDEX idx_assignments_role ON role_assignments(role_id);
 
 /// A number once given is never given again, even when what bore it is gone: a device
 /// that missed the deletion would take the new one for the old. And each person has a
-/// conversation in their list from the moment they open it, or someone writes in it.
+/// conversation in their list from the moment they open it, or someone writes or calls
+/// there.
 ///
 /// `AUTOINCREMENT` cannot be added to a table, so each is made again, the way SQLite
 /// recommends: <https://www.sqlite.org/lang_altertable.html#otheralter>.

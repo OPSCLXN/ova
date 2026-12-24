@@ -121,7 +121,21 @@ async fn live(data: &[u8]) {
         return;
     };
     let sync = matches!(sync, ServerMsg::Synced { .. }).then(|| Box::new(sync));
-    say(&mut app, NetEvent::Connected { info, sync });
+    // What it said before this answer.
+    let mut meanwhile = Vec::new();
+    while let Some((250.., after)) = rest.split_first() {
+        let Ok((msg, after)) = take_from_bytes(after) else {
+            break;
+        };
+        meanwhile.push(msg);
+        rest = after;
+    }
+    let arrival = NetEvent::Connected {
+        info,
+        sync,
+        meanwhile,
+    };
+    say(&mut app, arrival);
     app.draw(&mut surface);
     for _ in 0..200 {
         let Some((what, after)) = rest.split_first() else {

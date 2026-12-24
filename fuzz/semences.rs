@@ -177,7 +177,7 @@ async fn main() {
 
     // The day, as asked for, then as Alice saw it.
     let mut scene = Scene::new().await;
-    let (mut asked, mut seen) = (Vec::new(), Vec::new());
+    let (mut asked, mut seen, mut arrival) = (Vec::new(), Vec::new(), 0);
     for (i, (who, msg)) in day().into_iter().enumerate() {
         asked.push(who as u8);
         asked.extend(to_allocvec(&msg).unwrap());
@@ -193,9 +193,14 @@ async fn main() {
             if is_sync {
                 // What was told before it is in it.
                 seen = bytes;
+                arrival = seen.len();
                 // Then the keys that open the first conversation: Ctrl+N.
                 seen.extend([100 + 24 + 23, 250]);
             } else if !seen.is_empty() {
+                // The same, but heard before the state: it may well have been in it.
+                let (state, rest) = seen.split_at(arrival);
+                let early = [state, &[250], &bytes, rest].concat();
+                write("client", &format!("tot-{i}-{j}"), &early);
                 seen.push(0);
                 seen.extend(bytes);
                 seen.push([100, 104, 107, 105, 116][i % 5]);
