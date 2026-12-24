@@ -573,11 +573,9 @@ impl Service {
             for (channel, _) in access.visible_channels(me.user) {
                 channel_servers.push((channel.id, server.id));
                 let target = MessageTarget::Channel(channel.id);
-                match channel.kind {
-                    ChannelKind::Text => readable.push(target),
-                    ChannelKind::Voice => {
-                        callable.insert(target);
-                    }
+                readable.push(target);
+                if channel.kind == ChannelKind::Voice {
+                    callable.insert(target);
                 }
             }
         }

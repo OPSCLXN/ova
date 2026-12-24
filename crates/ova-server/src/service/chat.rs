@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ova_proto::{
-    mentions, Attachment, Channel, ChannelKind, ChatMessage, DmId, DmSummary, ErrorCode, MessageId,
+    mentions, Attachment, Channel, ChatMessage, DmId, DmSummary, ErrorCode, MessageId,
     MessageTarget, Permissions, ServerMsg, UserId,
 };
 
@@ -298,11 +298,6 @@ impl Service {
             Permissions::SEND_MESSAGES,
             "vous ne pouvez pas écrire dans ce salon",
         )?;
-        if let Place::Channel { channel, .. } = &place {
-            if channel.kind != ChannelKind::Text {
-                return Err(fail(ErrorCode::Invalid, "c'est un salon vocal"));
-            }
-        }
         if !attachments.is_empty() {
             place.require(
                 Permissions::ATTACH_FILES,

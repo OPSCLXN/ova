@@ -59,6 +59,32 @@ async fn voice_server(h: &Harness) -> (Conn, Conn, Conn, ServerId, MessageTarget
 }
 
 #[tokio::test]
+async fn people_write_in_a_voice_channel_too() {
+    let h = Harness::new().await;
+    let (mut a, mut b, _, _, room) = voice_server(&h).await;
+    a.ask(join(room)).await;
+    let link = ClientMsg::SendMessage {
+        target: room,
+        body: "https://exemple.fr".into(),
+        attachments: vec![],
+        reply_to: None,
+    };
+    let ServerMsg::Message { msg } = a.ask(link).await else {
+        panic!("not sent");
+    };
+    assert!(b
+        .events()
+        .contains(&ServerMsg::Message { msg: msg.clone() }));
+    // Whoever comes later finds it, not yet read.
+    let ServerMsg::Synced { reads, calls, .. } = b.ask(ClientMsg::Sync).await else {
+        panic!("no state");
+    };
+    let read = reads.iter().find(|r| r.target == room).unwrap();
+    assert_eq!((read.unread, read.last_read), (1, 0));
+    assert_eq!(calls.len(), 1);
+}
+
+#[tokio::test]
 async fn people_meet_in_a_voice_channel() {
     let h = Harness::new().await;
     let (mut a, mut b, mut c, s, room) = voice_server(&h).await;
