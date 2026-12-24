@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Toute branche envoyée, pour savoir avant de la fusionner.
   push:
-    branches: [main, master]
+    branches: ["**"]
   pull_request:
   # Avant de publier une version (publier.yml).
   workflow_call:
