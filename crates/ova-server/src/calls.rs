@@ -9,21 +9,44 @@
 //! as long as someone is in it. A user is in at most one call, on one device:
 //! joining elsewhere moves them. What each participant may do is resolved when
 //! they join and whenever permissions change, so relaying a packet is a map
-//! lookup, never a database query. Video goes only to those who watch it.
+//! lookup, never a database query.
+//!
+//! # Video
+//!
+//! Video goes only to those who watch it. The last packets of each film are kept
+//! for a while, so that a viewer who missed some gets them from here, and the
+//! publisher is only asked for those that never came. A viewer whose network does
+//! not keep up is not made to wait ever longer: the film is held back until the
+//! next picture that depends on no other, and they see fewer pictures.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ova_media::video::{glance, Glance, Recent};
 use ova_media::{stamp_sender, MediaPacket, MediaStream, MAX_MEDIA_PACKET};
-use ova_proto::{MessageTarget, UserId, VideoSource, VoiceParticipant};
+use ova_net::VideoQueue;
+use ova_proto::{MessageTarget, ServerMsg, UserId, VideoSource, VoiceParticipant};
 
 use crate::hub::{ConnId, Link};
 
 /// A publisher is asked for at most one keyframe per source in this interval,
 /// however many viewers need one.
-const KEYFRAME_INTERVAL: Duration = Duration::from_millis(400);
+const KEYFRAME_INTERVAL: Duration = Duration::from_millis(800);
+
+/// One viewer cannot have more keyframes made than that.
+const KEYFRAME_PER_VIEWER: Duration = Duration::from_millis(1500);
+
+/// A viewer whose video is so late cannot keep up.
+const LATE: Duration = Duration::from_millis(500);
+
+/// A viewer with no more packets than that waiting has caught up.
+const CAUGHT_UP: usize = 16;
+
+/// A packet that never came is asked for at most this often, however many viewers
+/// miss it.
+const RESEND_INTERVAL: Duration = Duration::from_millis(60);
 
 /// Bytes a participant may send ahead of their average rate: a large keyframe.
 const BURST_BYTES: f64 = 1_500_000.0;
@@ -46,6 +69,62 @@ pub struct Displaced {
     pub other_device: Option<(Link, MessageTarget)>,
 }
 
+/// A film somebody watches.
+#[derive(Debug, Default)]
+struct Viewing {
+    /// Whether it is held back until the next keyframe.
+    held: bool,
+    /// When a keyframe was last asked for on their account.
+    asked: Option<Instant>,
+}
+
+impl Viewing {
+    /// Whether to pass on a packet, now that so much is waiting in `queue`.
+    fn passes(&mut self, look: Glance, queue: &VideoQueue) -> bool {
+        if self.held {
+            self.held = !(look.begins && look.key && queue.len() <= CAUGHT_UP);
+        } else if look.begins && queue.lag() > LATE {
+            self.held = true;
+        }
+        !self.held
+    }
+
+    /// Whether a keyframe may be asked for on their account; counts as doing so.
+    fn may_ask(&mut self) -> bool {
+        let may = self
+            .asked
+            .is_none_or(|t| t.elapsed() >= KEYFRAME_PER_VIEWER);
+        if may {
+            self.asked = Some(Instant::now());
+        }
+        may
+    }
+}
+
+/// A film being published.
+#[derive(Debug, Default)]
+struct Film {
+    recent: Recent<Bytes>,
+    /// When a keyframe was last asked for.
+    asked: Option<Instant>,
+    /// Whether another one is wanted since.
+    wanted: bool,
+    /// Packets that never came, and when they were asked for.
+    missing: Vec<(u16, Instant)>,
+}
+
+impl Film {
+    /// Whether to ask the publisher for a keyframe now, if one is wanted.
+    fn is_due(&mut self) -> bool {
+        let due = self.wanted && self.asked.is_none_or(|t| t.elapsed() >= KEYFRAME_INTERVAL);
+        if due {
+            self.wanted = false;
+            self.asked = Some(Instant::now());
+        }
+        due
+    }
+}
+
 /// One participant.
 #[derive(Debug)]
 struct Seat {
@@ -57,9 +136,9 @@ struct Seat {
     camera: bool,
     screen: bool,
     /// Whose video they asked for.
-    watching: HashSet<(UserId, VideoSource)>,
-    /// When a keyframe of each source was last requested.
-    keyframes: [Option<Instant>; 2],
+    watching: HashMap<(UserId, VideoSource), Viewing>,
+    /// What they publish, by source.
+    films: [Option<Film>; 2],
     /// Bytes they may still send, and when that was computed.
     budget: (f64, Instant),
 }
@@ -170,8 +249,8 @@ impl Calls {
                 muted: false,
                 camera: false,
                 screen: false,
-                watching: HashSet::new(),
-                keyframes: [None; 2],
+                watching: HashMap::new(),
+                films: [None, None],
                 budget: (BURST_BYTES, Instant::now()),
             },
         );
@@ -211,6 +290,7 @@ impl Calls {
                 if !now.video && (seat.camera || seat.screen) {
                     seat.camera = false;
                     seat.screen = false;
+                    seat.films = [None, None];
                     changed = true;
                 }
             } else {
@@ -242,6 +322,7 @@ impl Calls {
         let allowed = seat.rights.video || !on;
         if allowed {
             *seat.source_mut(source) = on;
+            seat.films[source as usize] = on.then(Film::default);
         }
         let (user, target) = (seat.user, seat.target);
         if allowed && !on {
@@ -271,28 +352,60 @@ impl Calls {
             return true;
         }
         if published {
-            seat.watching.insert((user, source));
+            seat.watching.insert((user, source), Viewing::default());
         }
         published
     }
 
-    /// The link to ask for a keyframe of `user`'s `source`, unless they were
-    /// asked very recently or the caller is not watching it.
+    /// The link to ask for a keyframe of `user`'s `source`, unless the caller is
+    /// not watching it. If one was asked for very recently, the next one waits a
+    /// little, and [`Calls::relay`] sees to it.
     pub fn keyframe_from(&self, conn: ConnId, user: UserId, source: VideoSource) -> Option<Link> {
         let mut g = self.lock();
-        let seat = g.seats.get(&conn)?;
-        if !seat.watching.contains(&(user, source)) {
-            return None;
-        }
+        let seat = g.seats.get_mut(&conn)?;
         let target = seat.target;
-        let publisher = g.seat_of(target, user)?;
-        let last = &mut publisher.keyframes[source as usize];
-        let now = Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < KEYFRAME_INTERVAL) {
+        let viewing = seat.watching.get_mut(&(user, source))?;
+        // Those held back get one as soon as they can take it.
+        if viewing.held || !viewing.may_ask() {
             return None;
         }
-        *last = Some(now);
-        Some(publisher.link.clone())
+        let publisher = g.seat_of(target, user)?;
+        let film = publisher.films[source as usize].as_mut()?;
+        film.wanted = true;
+        film.is_due().then(|| publisher.link.clone())
+    }
+
+    /// Send again to `conn` packets of `user`'s video that did not reach it.
+    /// Returns whom to ask for those that never came here, and which.
+    pub fn resend(
+        &self,
+        conn: ConnId,
+        user: UserId,
+        source: VideoSource,
+        packets: &[u16],
+    ) -> Option<(Link, Vec<u16>)> {
+        let mut g = self.lock();
+        let seat = g.seats.get(&conn)?;
+        let viewing = seat.watching.get(&(user, source))?;
+        // They may just not have left yet.
+        if viewing.held || seat.link.video().len() > CAUGHT_UP {
+            return None;
+        }
+        let (target, viewer) = (seat.target, seat.link.clone());
+        let publisher = g.seat_of(target, user)?;
+        let film = publisher.films[source as usize].as_mut()?;
+        film.missing
+            .retain(|(_, asked)| asked.elapsed() < RESEND_INTERVAL);
+        let mut lost = Vec::new();
+        for number in packets {
+            if let Some(packet) = film.recent.get(*number) {
+                viewer.video().push(packet.clone());
+            } else if film.missing.iter().all(|(n, _)| n != number) {
+                film.missing.push((*number, Instant::now()));
+                lost.push(*number);
+            }
+        }
+        (!lost.is_empty()).then(|| (publisher.link.clone(), lost))
     }
 
     /// The call a connection is in.
@@ -349,15 +462,46 @@ impl Calls {
         }
         let (user, target) = (seat.user, seat.target);
         let stamped = Bytes::from(stamp_sender(user, datagram));
-        for other in g.rooms.get(&target).into_iter().flatten() {
-            if *other == conn {
+        let film = source.zip(glance(datagram));
+        if source.is_some() && film.is_none() {
+            return;
+        }
+        let Inner { seats, rooms } = &mut *g;
+        let others = rooms.get(&target).into_iter().flatten();
+        let mut caught_up = false;
+        for other in others.filter(|other| **other != conn) {
+            let Some(seat) = seats.get_mut(other) else {
                 continue;
+            };
+            let Some((source, look)) = film else {
+                seat.link.send_voice(stamped.clone());
+                continue;
+            };
+            let Some(viewing) = seat.watching.get_mut(&(user, source)) else {
+                continue;
+            };
+            let queue = seat.link.video();
+            if viewing.passes(look, queue) {
+                viewing.held = !queue.push(stamped.clone());
+            } else if queue.len() <= CAUGHT_UP {
+                caught_up |= viewing.may_ask();
             }
-            if let Some(seat) = g.seats.get(other) {
-                if source.is_none_or(|s| seat.watching.contains(&(user, s))) {
-                    seat.link.send_media(stamped.clone());
-                }
-            }
+        }
+        let Some((source, look)) = film else { return };
+        let Some(seat) = seats.get_mut(&conn) else {
+            return;
+        };
+        let Some(film) = &mut seat.films[source as usize] else {
+            return;
+        };
+        film.recent.keep(look.number, stamped);
+        if look.begins && look.key {
+            film.wanted = false;
+        }
+        film.wanted |= caught_up;
+        if film.is_due() {
+            seat.link
+                .push(&Arc::new(ServerMsg::KeyframeNeeded { source }));
         }
     }
 }
@@ -367,6 +511,7 @@ mod tests {
     use super::*;
     use crate::hub::LinkEnd;
     use ova_media::split_sender;
+    use ova_media::video::{Coded, Cutter};
 
     const ALL: Rights = Rights {
         speak: true,
@@ -394,7 +539,9 @@ mod tests {
     }
 
     fn heard(end: &mut LinkEnd) -> Vec<UserId> {
-        std::iter::from_fn(|| end.media.try_recv().ok())
+        let voice = std::iter::from_fn(|| end.voice.try_recv().ok());
+        voice
+            .chain(std::iter::from_fn(|| end.video.pop()))
             .map(|d| split_sender(&d).unwrap().0)
             .collect()
     }
@@ -546,6 +693,122 @@ mod tests {
         calls.watch(3, 10, VideoSource::Camera, true);
         assert_eq!(ask(2).unwrap().id(), 1);
         assert!(ask(3).is_none(), "one is already on its way");
+        assert!(ask(2).is_none(), "and nobody may insist");
+    }
+
+    /// Someone who films, and those who watch.
+    struct Cinema {
+        calls: Calls,
+        cutter: Cutter,
+        publisher: LinkEnd,
+        viewers: Vec<LinkEnd>,
+    }
+
+    impl Cinema {
+        fn new(viewers: u64) -> Self {
+            let calls = Calls::new(100_000);
+            let (_, publisher) = seat(&calls, 1, 1, ROOM);
+            calls.set_video(1, VideoSource::Screen, true);
+            let viewers = (2..2 + viewers).map(|n| {
+                let end = seat(&calls, n, n, ROOM).1;
+                assert!(calls.watch(n, 1, VideoSource::Screen, true));
+                end
+            });
+            Self {
+                viewers: viewers.collect(),
+                cutter: Cutter::new(MediaStream::Screen, 100),
+                publisher,
+                calls,
+            }
+        }
+
+        /// Film a picture taking so many packets; those in `lost` do not get here.
+        fn film(&mut self, packets: usize, key: bool, lost: &[u16]) {
+            let data = vec![1; packets * 1080];
+            for (number, packet) in self.cutter.cut(&Coded { data, key }, 0) {
+                if !lost.contains(&number) {
+                    self.calls.relay(1, &packet);
+                }
+            }
+        }
+
+        /// Numbers of the packets on their way to a viewer.
+        fn seen(&self, viewer: usize) -> Vec<u16> {
+            std::iter::from_fn(|| self.viewers[viewer].video.pop())
+                .map(|d| glance(split_sender(&d).unwrap().1).unwrap().number)
+                .collect()
+        }
+
+        fn keyframes_asked(&mut self) -> usize {
+            std::iter::from_fn(|| self.publisher.messages.try_recv().ok())
+                .filter(|m| matches!(*m.msg, ServerMsg::KeyframeNeeded { .. }))
+                .count()
+        }
+    }
+
+    #[test]
+    fn what_a_viewer_missed_is_sent_again_from_here() {
+        let mut c = Cinema::new(2);
+        c.film(10, true, &[103, 104]);
+        assert_eq!(c.seen(0).len(), 8);
+        c.seen(1);
+        let resend = |c: &Cinema, viewer, packets: &[u16]| {
+            c.calls.resend(viewer, 1, VideoSource::Screen, packets)
+        };
+        assert!(resend(&c, 2, &[107, 109]).is_none());
+        assert_eq!(c.seen(0), [107, 109]);
+        assert!(c.seen(1).is_empty(), "the others have them");
+        // Those that never came are asked for once, whoever misses them.
+        let (publisher, lost) = resend(&c, 2, &[103, 104, 105]).unwrap();
+        assert_eq!((publisher.id(), lost), (1, vec![103, 104]));
+        assert!(resend(&c, 3, &[103, 104]).is_none());
+        std::thread::sleep(RESEND_INTERVAL);
+        assert_eq!(resend(&c, 3, &[104]).unwrap().1, [104]);
+        // Nothing for those who do not watch.
+        c.calls.watch(3, 1, VideoSource::Screen, false);
+        assert!(resend(&c, 3, &[104]).is_none());
+        assert!(resend(&c, 9, &[104]).is_none());
+    }
+
+    #[test]
+    fn whoever_cannot_keep_up_sees_fewer_pictures_and_delays_nobody() {
+        let mut c = Cinema::new(2);
+        c.film(40, true, &[]);
+        c.seen(1);
+        std::thread::sleep(LATE);
+        for _ in 0..5 {
+            c.film(3, false, &[]);
+        }
+        // Nothing is added to what the first one still has to receive…
+        assert_eq!(c.viewers[0].video.len(), 40);
+        assert_eq!(c.seen(1).len(), 15);
+        assert_eq!(c.keyframes_asked(), 0);
+        let again = |c: &Cinema| c.calls.resend(2, 1, VideoSource::Screen, &[140]);
+        assert!(again(&c).is_none() && c.viewers[0].video.len() == 40);
+        // … until all of it has left.
+        c.seen(0);
+        c.film(3, false, &[]);
+        c.film(3, false, &[]);
+        assert!(c.seen(0).is_empty());
+        assert_eq!(c.keyframes_asked(), 1);
+        c.film(8, true, &[]);
+        c.film(3, false, &[]);
+        assert_eq!(c.seen(0).len(), 11);
+    }
+
+    #[test]
+    fn a_keyframe_wanted_too_soon_comes_a_little_later() {
+        let mut c = Cinema::new(2);
+        let ask = |c: &Cinema, viewer| c.calls.keyframe_from(viewer, 1, VideoSource::Screen);
+        assert!(ask(&c, 2).is_some());
+        c.film(2, true, &[]);
+        assert!(ask(&c, 3).is_none());
+        c.film(2, false, &[]);
+        assert_eq!(c.keyframes_asked(), 0);
+        std::thread::sleep(KEYFRAME_INTERVAL);
+        c.film(2, false, &[]);
+        c.film(2, false, &[]);
+        assert_eq!(c.keyframes_asked(), 1);
     }
 
     #[test]

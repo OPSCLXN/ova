@@ -475,6 +475,8 @@ pub struct ServerInfo {
     pub email_available: bool,
     /// Largest accepted attachment, in bytes.
     pub max_attachment_bytes: u64,
+    /// Kilobits per second accepted from each participant in a call.
+    pub max_stream_kbps: u32,
 }
 
 /// A granted session: the opaque token plus who it belongs to.

@@ -16,6 +16,7 @@ mod address;
 mod connection;
 mod endpoint;
 pub mod tls;
+mod video;
 
 pub use address::{ServerAddr, DEFAULT_PORT};
 pub use connection::{
@@ -23,6 +24,7 @@ pub use connection::{
 };
 pub use endpoint::{Client, Dialed, EarlyData, Handshake, Incoming, Server};
 pub use tls::{Fingerprint, Identity, ALPN};
+pub use video::VideoQueue;
 
 /// TLS alert `no_application_protocol`, as QUIC reports it (RFC 9001 §4.8).
 const NO_COMMON_PROTOCOL: u64 = 0x100 + 120;

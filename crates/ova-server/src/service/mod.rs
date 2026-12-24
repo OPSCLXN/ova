@@ -566,6 +566,11 @@ impl Service {
             M::RequestKeyframe { user, source } => {
                 self.request_keyframe(st.caller()?, user, source)
             }
+            M::ResendVideo {
+                user,
+                source,
+                packets,
+            } => self.resend_video(st.caller()?, user, source, &packets),
         }
     }
 
@@ -577,6 +582,7 @@ impl Service {
             email_verification: self.settings.require_email,
             email_available: self.mailer.delivers(),
             max_attachment_bytes: self.settings.max_attachment_bytes,
+            max_stream_kbps: self.settings.max_stream_kbps,
         }
     }
 

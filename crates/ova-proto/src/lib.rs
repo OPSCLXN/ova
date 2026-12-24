@@ -27,7 +27,7 @@ pub use frame::{FrameDecoder, FrameKind, MAX_FRAME_LEN, PROTOCOL_VERSION};
 pub use mention::{mention_ranges, mentions};
 pub use message::{
     CallEnd, ClientFrame, ClientMsg, ErrorCode, RemovalReason, Secret, ServerFrame, ServerFrameRef,
-    ServerMsg, MAX_INLINE_ATTACHMENT,
+    ServerMsg, MAX_INLINE_ATTACHMENT, MAX_RESEND,
 };
 pub use types::{
     Attachment, BanInfo, CallInfo, Channel, ChannelId, ChannelKind, ChannelOverride, ChatMessage,

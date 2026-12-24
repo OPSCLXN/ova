@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ova_net::CloseCode;
+use ova_net::{CloseCode, VideoQueue};
 use ova_proto::{ServerMsg, SessionId, Ticket, UserId};
 use tokio::sync::{mpsc, watch};
 
@@ -24,8 +24,8 @@ pub type ConnId = u64;
 /// Messages queued towards one client before it is considered stuck.
 const OUTBOX_CAPACITY: usize = 1024;
 
-/// Media datagrams queued towards one client.
-const MEDIA_CAPACITY: usize = 256;
+/// Voice packets queued towards one client.
+const VOICE_CAPACITY: usize = 256;
 
 /// File downloads queued towards one client.
 const DOWNLOAD_CAPACITY: usize = 16;
@@ -57,7 +57,8 @@ pub struct Download {
 pub struct Link {
     id: ConnId,
     messages: mpsc::Sender<Outgoing>,
-    media: mpsc::Sender<Bytes>,
+    voice: mpsc::Sender<Bytes>,
+    video: Arc<VideoQueue>,
     downloads: mpsc::Sender<Download>,
     close: Arc<watch::Sender<Option<CloseCode>>>,
 }
@@ -67,8 +68,10 @@ pub struct Link {
 pub struct LinkEnd {
     /// Messages to send, in order.
     pub messages: mpsc::Receiver<Outgoing>,
-    /// Media datagrams to send.
-    pub media: mpsc::Receiver<Bytes>,
+    /// Voices to send, at once.
+    pub voice: mpsc::Receiver<Bytes>,
+    /// Video to send, as the network takes it.
+    pub video: Arc<VideoQueue>,
     /// Files to stream.
     pub downloads: mpsc::Receiver<Download>,
     /// Set when the connection must be closed.
@@ -80,20 +83,23 @@ impl Link {
     #[must_use]
     pub fn new(id: ConnId) -> (Self, LinkEnd) {
         let (messages, messages_rx) = mpsc::channel(OUTBOX_CAPACITY);
-        let (media, media_rx) = mpsc::channel(MEDIA_CAPACITY);
+        let (voice, voice_rx) = mpsc::channel(VOICE_CAPACITY);
+        let video = Arc::new(VideoQueue::default());
         let (downloads, downloads_rx) = mpsc::channel(DOWNLOAD_CAPACITY);
         let (close, close_rx) = watch::channel(None);
         (
             Self {
                 id,
                 messages,
-                media,
+                voice,
+                video: video.clone(),
                 downloads,
                 close: Arc::new(close),
             },
             LinkEnd {
                 messages: messages_rx,
-                media: media_rx,
+                voice: voice_rx,
+                video,
                 downloads: downloads_rx,
                 close: close_rx,
             },
@@ -132,9 +138,15 @@ impl Link {
         }
     }
 
-    /// Forward a media datagram, or drop it if the client is behind.
-    pub fn send_media(&self, datagram: Bytes) -> bool {
-        self.media.try_send(datagram).is_ok()
+    /// Forward a piece of voice, or drop it if the client is behind.
+    pub fn send_voice(&self, datagram: Bytes) -> bool {
+        self.voice.try_send(datagram).is_ok()
+    }
+
+    /// Video on its way to the client.
+    #[must_use]
+    pub fn video(&self) -> &VideoQueue {
+        &self.video
     }
 
     /// Queue a file; `false` if too many are waiting already.

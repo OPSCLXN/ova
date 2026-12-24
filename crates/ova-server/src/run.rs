@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ova_net::{CloseCode, Connection, ControlReader, ControlWriter, Handshake, Incoming, Server};
+use ova_net::{
+    CloseCode, Connection, ControlReader, ControlWriter, Handshake, Incoming, Server, VideoQueue,
+};
 use ova_proto::{decode_payload, encode_payload, ClientFrame, ServerFrameRef};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
@@ -227,7 +229,8 @@ async fn serve_connection(incoming: Incoming, service: Service, _place: Place) {
     let mut state = service.connect(link.clone(), conn.remote_address().ip());
     let mut helpers = JoinSet::new();
     let writing = tokio::spawn(write_messages(writer, end.messages));
-    helpers.spawn(write_media(conn.clone(), end.media));
+    helpers.spawn(write_voice(conn.clone(), end.voice));
+    helpers.spawn(write_video(conn.clone(), end.video));
     helpers.spawn(send_files(conn.clone(), service.clone(), end.downloads));
 
     let code = Requests {
@@ -358,11 +361,15 @@ async fn write_messages(mut writer: ControlWriter, mut messages: mpsc::Receiver<
     writer.flush().await;
 }
 
-async fn write_media(conn: Connection, mut media: mpsc::Receiver<Bytes>) {
-    while let Some(datagram) = media.recv().await {
+async fn write_voice(conn: Connection, mut voice: mpsc::Receiver<Bytes>) {
+    while let Some(datagram) = voice.recv().await {
         // Best effort: what the network cannot take now is worthless later.
         let _ = conn.send_datagram(datagram);
     }
+}
+
+async fn write_video(conn: Connection, video: Arc<VideoQueue>) {
+    video.send_on(&conn).await;
 }
 
 async fn read_media(conn: Connection, service: Service, id: u64) {

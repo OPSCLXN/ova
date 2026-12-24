@@ -68,3 +68,42 @@ async fn an_oversized_datagram_is_rejected_not_fragmented() {
     let err = client_conn.send_datagram(Bytes::from(vec![0u8; max + 1]));
     assert!(err.is_err(), "oversized datagram rejected");
 }
+
+/// A picture of several hundred packets is on its way: a voice sent meanwhile
+/// passes in front of what is left of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn voices_overtake_waiting_video() {
+    let (server_conn, client_conn, _client) = loopback().await;
+    const PICTURE: usize = 1500;
+    let queue = std::sync::Arc::new(ova_net::VideoQueue::default());
+    for _ in 0..PICTURE {
+        assert!(queue.push(Bytes::from(vec![0; 1100])));
+    }
+    let (sender, video) = (client_conn.clone(), queue.clone());
+    let sending = tokio::spawn(async move { video.send_on(&sender).await });
+    let voices = tokio::spawn(async move {
+        for n in 1..=10u8 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            client_conn.send_datagram(Bytes::from(vec![n; 80])).unwrap();
+        }
+        client_conn
+    });
+    let (mut pictures, mut heard) = (0, Vec::new());
+    while pictures < PICTURE * 9 / 10 {
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server_conn.recv_datagram(),
+        );
+        let datagram = next.await.expect("the video keeps coming").unwrap();
+        if datagram.len() == 1100 {
+            pictures += 1;
+        } else {
+            heard.push((datagram[0], pictures));
+        }
+    }
+    let _conn = voices.await.unwrap();
+    assert_eq!(heard.len(), 10, "{heard:?}");
+    assert!(heard[0].1 < PICTURE / 2, "{heard:?}");
+    assert!(queue.lag() < std::time::Duration::from_secs(5));
+    sending.abort();
+}

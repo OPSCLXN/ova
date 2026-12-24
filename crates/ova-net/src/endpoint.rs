@@ -32,9 +32,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Head start given to each address before also trying the next one.
 const STAGGER: Duration = Duration::from_millis(300);
 
-/// Unread datagrams kept per connection. Real-time media older than this is
-/// worthless, so the oldest are dropped.
-const DATAGRAM_BUFFER: usize = 512 * 1024;
+/// Datagrams kept per connection, waiting to leave or to be read. Real-time media
+/// older than this is worthless, so the oldest are dropped.
+pub(crate) const DATAGRAM_BUFFER: usize = 512 * 1024;
 
 /// How much unread stream data a peer may have in flight towards us.
 const STREAM_WINDOW: u32 = 1024 * 1024;

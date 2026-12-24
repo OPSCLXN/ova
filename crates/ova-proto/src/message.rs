@@ -34,6 +34,9 @@ use crate::types::{
 /// instead of opening a data stream.
 pub const MAX_INLINE_ATTACHMENT: usize = 128 * 1024;
 
+/// Most packets one [`ClientMsg::ResendVideo`] may ask for.
+pub const MAX_RESEND: usize = 64;
+
 /// A password or one-time code in transit. Behaves like a string but never
 /// prints itself, so a stray `{:?}` in a log line cannot leak it.
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -664,13 +667,24 @@ pub enum ClientMsg {
         /// Whether to receive it.
         on: bool,
     },
-    /// Ask a publisher for a self-contained frame, after loss.
-    /// → [`ServerMsg::Done`]
+    /// Ask a publisher for a self-contained frame, when what was lost cannot be
+    /// recovered. → [`ServerMsg::Done`]
     RequestKeyframe {
         /// Whose video.
         user: UserId,
         /// Which source.
         source: VideoSource,
+    },
+    /// Ask for video packets that did not arrive, by number. The server sends
+    /// again those it saw, and asks the publisher for the others.
+    /// → [`ServerMsg::Done`]
+    ResendVideo {
+        /// Whose video.
+        user: UserId,
+        /// Which source.
+        source: VideoSource,
+        /// The missing packets, at most [`MAX_RESEND`].
+        packets: Vec<u16>,
     },
 
     /// Liveness/keepalive. → [`ServerMsg::Pong`]
@@ -1048,6 +1062,14 @@ pub enum ServerMsg {
     KeyframeNeeded {
         /// Which of the publisher's sources.
         source: VideoSource,
+    },
+    /// Video packets never reached the server: the publisher should send them
+    /// again, if it still has them.
+    ResendNeeded {
+        /// Which of the publisher's sources.
+        source: VideoSource,
+        /// Their numbers.
+        packets: Vec<u16>,
     },
 }
 

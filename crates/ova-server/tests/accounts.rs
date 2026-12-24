@@ -602,6 +602,11 @@ async fn nothing_works_before_login() {
             user: 1,
             source: V::Camera,
         },
+        ClientMsg::ResendVideo {
+            user: 1,
+            source: V::Camera,
+            packets: vec![1],
+        },
     ] {
         c.refused(msg, ErrorCode::NotAuthenticated).await;
     }

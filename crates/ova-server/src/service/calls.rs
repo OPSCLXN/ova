@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ova_net::CloseCode;
 use ova_proto::{
     CallEnd, ChannelKind, ErrorCode, MessageTarget, Permissions, ServerId, ServerMsg, UserId,
-    VideoSource,
+    VideoSource, MAX_RESEND,
 };
 
 use super::chat::Place;
@@ -171,6 +171,22 @@ impl Service {
 
     pub(super) fn request_keyframe(&self, me: Caller, user: UserId, source: VideoSource) -> Reply {
         self.ask_keyframe(me, user, source);
+        Ok(ServerMsg::Done)
+    }
+
+    pub(super) fn resend_video(
+        &self,
+        me: Caller,
+        user: UserId,
+        source: VideoSource,
+        packets: &[u16],
+    ) -> Reply {
+        if packets.len() > MAX_RESEND {
+            return Err(fail(ErrorCode::Invalid, "trop de paquets demandés"));
+        }
+        if let Some((publisher, packets)) = self.calls.resend(me.conn, user, source, packets) {
+            publisher.push(&Arc::new(ServerMsg::ResendNeeded { source, packets }));
+        }
         Ok(ServerMsg::Done)
     }
 

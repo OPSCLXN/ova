@@ -28,7 +28,7 @@ fn audio() -> Vec<u8> {
 }
 
 fn heard(c: &mut Conn) -> Vec<u64> {
-    std::iter::from_fn(|| c.end.media.try_recv().ok())
+    std::iter::from_fn(|| c.end.voice.try_recv().ok())
         .map(|d| split_sender(&d).unwrap().0)
         .collect()
 }
@@ -196,6 +196,17 @@ async fn video_is_watched_on_request() {
         [ServerMsg::KeyframeNeeded { source }],
         "a newcomer needs a complete picture"
     );
+    // What got lost on the way here is asked for further up.
+    let user = a.id;
+    let resend = |packets| ClientMsg::ResendVideo {
+        user,
+        source,
+        packets,
+    };
+    b.done(resend(vec![5, 6])).await;
+    let packets = vec![5, 6];
+    assert_eq!(a.events(), [ServerMsg::ResendNeeded { source, packets }]);
+    b.refused(resend(vec![0; 65]), ErrorCode::Invalid).await;
     let r = a.ask(ClientMsg::SetVideo { source, on: false }).await;
     assert_eq!(r, ServerMsg::Done);
     b.refused(watch(a.id, true), ErrorCode::NotFound).await;

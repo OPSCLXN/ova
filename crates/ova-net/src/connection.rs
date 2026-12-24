@@ -17,6 +17,7 @@ use ova_proto::frame::{self, FrameDecoder, FrameKind};
 use ova_proto::Ticket;
 use quinn::VarInt;
 
+use crate::endpoint::DATAGRAM_BUFFER;
 use crate::NetError;
 
 /// Read chunk size when pulling from a recv stream.
@@ -144,6 +145,12 @@ impl Connection {
         self.0
             .send_datagram(payload)
             .map_err(|e| NetError::Datagram(e.to_string()))
+    }
+
+    /// Bytes of datagrams handed over that have not left yet.
+    #[must_use]
+    pub fn datagrams_waiting(&self) -> usize {
+        DATAGRAM_BUFFER.saturating_sub(self.0.datagram_send_buffer_space())
     }
 
     /// Receive the next media datagram from the peer.
