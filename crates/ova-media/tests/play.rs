@@ -143,12 +143,16 @@ fn play(name: &str) -> Trial {
 }
 
 fn play_through(name: &str, output: &str) -> Trial {
+    play_file(file(name), output)
+}
+
+fn play_file(path: PathBuf, output: &str) -> Trial {
     let (speakers, wall) = (Arc::new(Speakers::default()), Wall::default());
     let (shown, again) = (wall.shown.clone(), wall.again.clone());
     let news = Arc::new(AtomicUsize::new(0));
     let told = news.clone();
     let playback = Playback::start(
-        file(name),
+        path,
         speakers.clone(),
         output.into(),
         1.0,
@@ -373,6 +377,33 @@ fn another_program_helps_or_is_missed() {
     let count = t.shown.lock().unwrap().len();
     t.wait_until("montrée", |t| t.shown.lock().unwrap().len() > count);
     assert!(t.shown.lock().unwrap().last().unwrap().1, "white at 1.02 s");
+}
+
+/// Found by a fuzzer: what this file says of its first sample makes the library that reads
+/// it look for something it did not keep, and panic. Anyone could send such a file.
+#[test]
+fn a_trap_is_only_a_damaged_file() {
+    let t = play("piege.mp4");
+    let is_over = |t: &Trial| matches!(t.playback.state(), State::Ended | State::Failed { .. });
+    t.wait_until("fini", is_over);
+
+    // The same trap in a film that is whole: it is played, by what we wrote ourselves.
+    let mut data = std::fs::read(file("morceaux.mp4")).unwrap();
+    let runs: Vec<usize> = (0..data.len() - 20)
+        .filter(|&i| data[i..].starts_with(b"trun\x00\x00\x0a\x05"))
+        .collect();
+    assert!(!runs.is_empty());
+    for run in runs {
+        data[run + 19] |= 4;
+    }
+    let path = std::env::temp_dir().join(format!("ova-piege-{}.mp4", std::process::id()));
+    std::fs::write(&path, data).unwrap();
+    let t = play_file(path.clone(), "");
+    t.wait_until("fini", is_over);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(t.playback.state(), State::Ended);
+    assert_eq!(t.playback.about().missing, None);
+    assert!(!t.shown.lock().unwrap().is_empty());
 }
 
 #[test]

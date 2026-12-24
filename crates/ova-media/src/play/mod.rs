@@ -80,6 +80,40 @@ pub struct Tags {
     pub cover: Option<Vec<u8>>,
 }
 
+/// Read a file as playing it would, jumps included, whatever it holds and without telling
+/// anything of it: for tests and fuzzers.
+#[cfg(any(test, feature = "testing"))]
+pub fn read_through(path: &std::path::Path) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let movie = mp4::Movie::read(&mut file, len).unwrap_or_default();
+    if let Some(Ok(mut film)) = movie.film.map(|track| film::Film::open(file, track)) {
+        for _ in 0..500 {
+            if !matches!(film.next(Duration::ZERO), Ok(Some(_))) {
+                break;
+            }
+        }
+        let _ = film.seek(Duration::from_millis(900));
+        let _ = film.next(Duration::from_millis(900));
+    }
+    let Ok(contents) = music::Contents::read(path, movie.sound) else {
+        return;
+    };
+    if let Ok(Some(mut tune)) = contents.tune {
+        let mut sound = Vec::new();
+        for _ in 0..500 {
+            sound.clear();
+            if !tune.next(&mut sound).unwrap_or(false) {
+                break;
+            }
+        }
+        let _ = tune.seek(Duration::from_millis(700));
+        let _ = tune.next(&mut sound);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::film::Film;
@@ -366,33 +400,6 @@ mod tests {
     /// Whatever a file holds, it is read or refused: no panic, no endless loop.
     #[test]
     fn damaged_files_do_no_harm() {
-        fn play(path: &Path) {
-            let Ok(mut file) = File::open(path) else {
-                return;
-            };
-            let len = file.metadata().unwrap().len();
-            let movie = Movie::read(&mut file, len).unwrap_or_default();
-            if let Some(Ok(mut film)) = movie.film.map(|track| Film::open(file, track)) {
-                while let Ok(Some(_)) = film.next(Duration::ZERO) {}
-                let _ = film.seek(Duration::from_millis(900));
-                let _ = film.next(Duration::from_millis(900));
-            }
-            let Ok(contents) = Contents::read(path, movie.sound) else {
-                return;
-            };
-            if let Ok(Some(mut tune)) = contents.tune {
-                let mut sound = Vec::new();
-                for _ in 0..500 {
-                    sound.clear();
-                    if !tune.next(&mut sound).unwrap_or(false) {
-                        break;
-                    }
-                }
-                let _ = tune.seek(Duration::from_millis(700));
-                let _ = tune.next(&mut sound);
-            }
-        }
-
         let folder = std::env::temp_dir().join(format!("ova-abimes-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -428,7 +435,7 @@ mod tests {
                 }
                 let path = folder.join(name);
                 std::fs::write(&path, &data).unwrap();
-                play(&path);
+                read_through(&path);
             }
         }
         std::fs::remove_dir_all(&folder).unwrap();

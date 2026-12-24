@@ -5,6 +5,8 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::time::Duration;
 
+use ova_core::panics::contain;
+
 use super::film::Film;
 use super::mp4::Movie;
 use super::music::Contents;
@@ -104,7 +106,10 @@ pub fn open(path: &Path, leash: &Leash) -> Result<Opened, MediaError> {
             }
         }
     }
-    match Contents::read(path, known) {
+    // Others wrote what reads all the rest. If this file makes it panic, there may still be
+    // a film to see.
+    let contents = contain(|| Contents::read(path, known));
+    match contents.unwrap_or_else(|why| Err(MediaError::Decode(why))) {
         Ok(contents) => {
             opened.tags = contents.tags;
             if let (Part::Absent, Some(codec)) = (&film, contents.film) {
