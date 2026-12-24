@@ -20,6 +20,7 @@ ffmpeg = []
 [dependencies]
 thiserror.workspace = true
 gif.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 # The DoD integration test encodes a GIF in-memory to feed the real decoder.

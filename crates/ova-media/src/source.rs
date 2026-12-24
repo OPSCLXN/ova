@@ -14,13 +14,13 @@ use crate::Frame;
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
     /// The container or stream is malformed or unsupported.
-    #[error("decode error: {0}")]
+    #[error("{0}")]
     Decode(String),
     /// Underlying I/O failure.
-    #[error("io: {0}")]
+    #[error("lecture impossible : {0}")]
     Io(#[from] std::io::Error),
     /// The operation (e.g. a precise seek) is not supported by this backend.
-    #[error("unsupported: {0}")]
+    #[error("non pris en charge : {0}")]
     Unsupported(&'static str),
 }
 

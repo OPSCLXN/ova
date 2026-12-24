@@ -33,6 +33,7 @@ mod frame;
 mod gifsrc;
 mod jitter;
 mod packet;
+mod picture;
 mod player;
 mod source;
 mod video;
@@ -50,6 +51,7 @@ pub use packet::{
     split_sender, stamp_sender, MediaPacket, MediaStream, MAX_MEDIA_PACKET, MEDIA_HEADER_LEN,
     SENDER_LEN,
 };
+pub use picture::{Picture, Still};
 pub use player::{Player, PlayerStats};
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
 pub use video::{RawVideoCodec, VideoCodec};
