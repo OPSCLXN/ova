@@ -122,10 +122,10 @@ impl App {
                 .collect(),
             BrowseKind::KnownServers => self.known_servers(),
             BrowseKind::Members(s) => self.members_of(s, |app, user| {
-                Command::Menu(
+                Some(Command::Menu(
                     app.model.name_of(user, Some(s)),
                     app.member_menu(user, Some(s)),
-                )
+                ))
             }),
             BrowseKind::Successor(s) => self.successors(s),
             BrowseKind::MemberRoles(s, u) => self.roles_of(s, u),
@@ -325,7 +325,12 @@ impl App {
         all
     }
 
-    fn members_of(&self, s: ServerId, command: impl Fn(&Self, UserId) -> Command) -> Vec<Entry> {
+    /// The members there is something to do with.
+    fn members_of(
+        &self,
+        s: ServerId,
+        command: impl Fn(&Self, UserId) -> Option<Command>,
+    ) -> Vec<Entry> {
         let Some(d) = self.model.details(s) else {
             return Vec::new();
         };
@@ -358,7 +363,7 @@ impl App {
                 ..entry(
                     format!("{dot} {}", self.model.name_of(user, Some(s))),
                     detail,
-                    command(self, user),
+                    command(self, user)?,
                 )
             })
         };
@@ -367,10 +372,12 @@ impl App {
     }
 
     fn successors(&self, s: ServerId) -> Vec<Entry> {
-        let me = self.model.my_id();
-        let mut all = self.members_of(s, |app, user| {
+        self.members_of(s, |app, user| {
+            if app.model.my_id() == user {
+                return None;
+            }
             let name = app.model.name_of(user, Some(s));
-            Command::order(
+            let transfer = Command::order(
                 ClientMsg::TransferServer { server: s, to: user },
                 format!("Le serveur appartient maintenant à {name}"),
             )
@@ -378,14 +385,9 @@ impl App {
                 "Transmettre le serveur ?",
                 format!("{name} en deviendra propriétaire. Vous resterez membre, sans pouvoir revenir en arrière."),
                 "Transmettre",
-            )
-        });
-        let mine = format!(
-            "@{}",
-            self.model.me.as_ref().map_or("", |u| u.handle.as_str())
-        );
-        all.retain(|e| self.model.my_id() == me && !e.detail.ends_with(&mine));
-        all
+            );
+            Some(transfer)
+        })
     }
 
     fn roles_of(&self, s: ServerId, user: UserId) -> Vec<Entry> {
@@ -600,12 +602,12 @@ impl App {
             return Vec::new();
         };
         self.members_of(s, |_, user| {
-            Command::Form(FormKind::Override(
+            Some(Command::Form(FormKind::Override(
                 channel,
                 OverrideTarget::Member(user),
                 Permissions::empty(),
                 Permissions::empty(),
-            ))
+            )))
         })
     }
 

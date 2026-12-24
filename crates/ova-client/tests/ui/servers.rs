@@ -61,6 +61,11 @@ async fn a_server_and_its_channels() {
     alice.press("alt+down");
     alice.see("les crêpes").await;
     alice.not_see("@1").await;
+    // Round and round.
+    alice.press("alt+up");
+    alice.see("Écrire dans general").await;
+    alice.press("alt+up");
+    alice.see("Écrire dans cuisine").await;
 
     // Channels are renamed and moved from their menu.
     alice.press("shift+tab space");
