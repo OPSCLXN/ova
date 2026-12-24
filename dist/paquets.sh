@@ -32,6 +32,7 @@ construit() {
   for programme in ova ova-server; do
     install -m 755 "$dehors/$cible/release/$programme$exe" "$sortie/$programme-$fin$exe"
   done
+  rm -rf "$dehors" # près d'un gigaoctet, pour une chose rare
 }
 
 glibc() {

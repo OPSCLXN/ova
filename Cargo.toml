@@ -246,8 +246,15 @@ codegen-units = 1
 # Dependencies are optimised even in dev builds: password hashing, codecs and
 # compression are otherwise 10 to 50 times slower, and the tests with them. They
 # are only compiled once.
+# Les traces d'erreur disent la ligne, sans plus : chaque programme d'essai emporterait sinon
+# sa copie de tout le reste, et une construction pèserait 11 Go au lieu de 3. Pour se servir
+# d'un débogueur : CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 # So is what handles sound and pictures sample by sample: a call must keep up in
 # a dev build too.

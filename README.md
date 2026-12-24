@@ -106,6 +106,9 @@ rapides.
     cargo test --workspace
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+Tout cela prend environ 5 Go, dans `target`. `cargo clean --profile dev` en rend
+l'essentiel ; `cargo clean` effacerait aussi les programmes de `target/paquets`.
+
 `dist/paquets.sh` construit les programmes à distribuer, et
 [docs/PUBLIER.md](docs/PUBLIER.md) explique comment publier une version.
 

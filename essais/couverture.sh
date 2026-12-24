@@ -2,8 +2,8 @@
 # Mesure la part du code que les essais automatiques parcourent.
 #
 #   essais/couverture.sh              par crate, puis les fichiers les moins parcourus
-#   essais/couverture.sh <fichier>…   les lignes que rien n'a exécutées dans ces fichiers,
-#                                     d'après la dernière mesure
+#   essais/couverture.sh <fichier>…   les lignes que rien n'a exécutées dans ces fichiers
+#                                     (la fin de leur nom suffit), d'après la dernière mesure
 #
 # Demande les outils de LLVM : rustup component add llvm-tools
 set -euo pipefail
@@ -14,6 +14,14 @@ if [ "${OVA_COUVERTURE:-}" = 1 ]; then exec "$@" -Cinstrument-coverage; fi
 moi=$(realpath "$0")
 cd "$(dirname "$moi")/.."
 dossier=$PWD/target/couverture
+if [ $# -gt 0 ]; then
+  [ -f "$dossier/oubliees.txt" ] || { echo "Rien n'est mesuré : essais/couverture.sh" >&2; exit 1; }
+  for fichier in "$@"; do
+    awk -v fin="${fichier#./}:" '/^\//{oui = substr($0, length($0) - length(fin) + 1) == fin} oui' "$dossier/oubliees.txt"
+  done
+  exit
+fi
+
 outils=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin
 PATH=$outils:$PATH
 command -v llvm-cov llvm-profdata > /dev/null || {
@@ -26,13 +34,6 @@ cov() {
   { read -r premier; mapfile -t autres; } < "$dossier/programmes.txt"
   llvm-cov "$quoi" --instr-profile="$dossier/mesure.profdata" "$premier" "${autres[@]/#/--object=}" "$@"
 }
-
-if [ $# -gt 0 ]; then
-  [ -f "$dossier/mesure.profdata" ] || { echo "Rien n'est mesuré : essais/couverture.sh" >&2; exit 1; }
-  cov show --show-instantiations=false "$@" |
-    awk -F'|' '/^\//{print; next} $2 ~ /^ *0$/{if ($1+0 != dernier+1) print "    …"; print; dernier=$1+0}'
-  exit
-fi
 
 export CARGO_TARGET_DIR=$dossier CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 export RUSTC_WORKSPACE_WRAPPER=$moi OVA_COUVERTURE=1
@@ -48,7 +49,11 @@ cargo test --workspace --locked > "$dossier/essais.txt" 2>&1 || {
 find "$profils" -name '*.profraw' > "$dossier/profils.txt"
 llvm-profdata merge --sparse --input-files="$dossier/profils.txt" -o "$dossier/mesure.profdata"
 
-cov report --ignore-filename-regex='/\.cargo/|/rustc/|/target/|/tests/|/benches/' > "$dossier/rapport.txt"
+ailleurs='/\.cargo/|/rustc/|/target/|/tests/|/benches/'
+cov report --ignore-filename-regex="$ailleurs" > "$dossier/rapport.txt"
+cov show --show-instantiations=false --ignore-filename-regex="$ailleurs" |
+  awk -F'|' '/^\//{print; next} $2 ~ /^ *0$/{if ($1+0 != dernier+1) print "    …"; print; dernier=$1+0}' > "$dossier/oubliees.txt"
+rm -r "$dossier/debug" "$dossier/mesure.profdata" # plus d'un gigaoctet, dont tout est tiré
 awk '
   function part(vues, toutes) { return sprintf("%.1f %%", toutes ? 100 * vues / toutes : 100) }
   $1 ~ /\.rs$/ { split($1, p, "/"); lignes[p[1]] += $8; vides[p[1]] += $9 }

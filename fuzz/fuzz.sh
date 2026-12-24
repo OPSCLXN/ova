@@ -64,4 +64,6 @@ for cible in "$@"; do
   done
   echo "$cible : $total essais"
 done
+# Près de trois gigaoctets, qui ne servent plus s'il n'y a rien à rejouer.
+[ $rate = 1 ] || rm -rf "$dehors/construit"
 exit $rate
