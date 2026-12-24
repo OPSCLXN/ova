@@ -1,0 +1,146 @@
+# Programmes qui donnent à Ova n'importe quoi, jusqu'à trouver ce qui le ferait planter.
+# À part du reste : rien d'ici n'entre dans Ova. Voir LISEZMOI.md.
+[package]
+name = "ova-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+minisign = "0.11"
+minisign-verify = "0.3.2"
+postcard = { version = "1", features = ["use-std"] }
+serde = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+ova-auth = { path = "../crates/ova-auth" }
+ova-client = { path = "../crates/ova-client" }
+ova-core = { path = "../crates/ova-core" }
+ova-media = { path = "../crates/ova-media", features = ["testing"] }
+ova-net = { path = "../crates/ova-net" }
+ova-proto = { path = "../crates/ova-proto" }
+ova-server = { path = "../crates/ova-server" }
+ova-store = { path = "../crates/ova-store" }
+ova-term = { path = "../crates/ova-term" }
+ova-ui = { path = "../crates/ova-ui" }
+
+[lib]
+test = false
+doctest = false
+doc = false
+
+[profile.release]
+debug = 1
+
+# Comme dans le vrai programme, un calcul trop grand chez les autres ne l'arrête pas…
+[profile.release.package."*"]
+overflow-checks = false
+
+# … mais chez nous, c'est une erreur.
+[profile.release.package.ova-core]
+overflow-checks = true
+
+[profile.release.package.ova-term]
+overflow-checks = true
+
+[profile.release.package.ova-ui]
+overflow-checks = true
+
+[profile.release.package.ova-media]
+overflow-checks = true
+
+[profile.release.package.ova-proto]
+overflow-checks = true
+
+[profile.release.package.ova-net]
+overflow-checks = true
+
+[profile.release.package.ova-auth]
+overflow-checks = true
+
+[profile.release.package.ova-store]
+overflow-checks = true
+
+[profile.release.package.ova-server]
+overflow-checks = true
+
+[profile.release.package.ova-client]
+overflow-checks = true
+
+[[bin]]
+name = "semences"
+path = "semences.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "saisie"
+path = "cibles/saisie.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "protocole"
+path = "cibles/protocole.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "texte"
+path = "cibles/texte.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "appel"
+path = "cibles/appel.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "fichier"
+path = "cibles/fichier.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "image"
+path = "cibles/image.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "versions"
+path = "cibles/versions.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "client"
+path = "cibles/client.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "serveur"
+path = "cibles/serveur.rs"
+test = false
+bench = false
+doc = false
