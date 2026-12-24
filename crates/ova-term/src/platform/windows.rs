@@ -166,18 +166,14 @@ static DECODER: Mutex<Decoder> = Mutex::new(Decoder {
 impl Decoder {
     fn push(&mut self, unit: u16) {
         let units = [self.high.take(), Some(unit)];
-        for c in char::decode_utf16(units.into_iter().flatten()) {
-            match c {
-                Ok(c) => {
-                    let mut utf8 = [0; 4];
-                    self.ready.extend(c.encode_utf8(&mut utf8).bytes());
-                }
-                // Wait for the second half; drop anything else.
-                Err(e) if (0xD800..0xDC00).contains(&e.unpaired_surrogate()) => {
-                    self.high = Some(e.unpaired_surrogate());
-                }
-                Err(_) => {}
-            }
+        if (0xD800..0xDC00).contains(&unit) {
+            self.high = Some(unit); // wait for the second half
+            return;
+        }
+        // A half without the other one is dropped.
+        for c in char::decode_utf16(units.into_iter().flatten()).flatten() {
+            let mut utf8 = [0; 4];
+            self.ready.extend(c.encode_utf8(&mut utf8).bytes());
         }
     }
 

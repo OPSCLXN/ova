@@ -101,7 +101,9 @@ async fn what_cannot_be_sent_is_explained() {
     alice.paste(&small.display().to_string());
     alice.press("c");
     alice.see("petit.bin").await;
-    assert!(alice.screen().contains("› /"), "{}", alice.screen());
+    let start: String = small.display().to_string().chars().take(8).collect();
+    let written = alice.screen().contains(&format!("› {start}"));
+    assert!(written, "{}", alice.screen());
 }
 
 #[tokio::test(flavor = "multi_thread")]
