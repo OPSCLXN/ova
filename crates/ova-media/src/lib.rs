@@ -27,22 +27,21 @@
 #![deny(unsafe_code)]
 
 mod clock;
-mod fragment;
+mod device;
 mod frame;
 mod gifsrc;
 mod packet;
 mod picture;
 mod player;
 mod resample;
+pub mod sight;
 pub mod sound;
 mod source;
-mod video;
+pub mod video;
 pub mod voice;
 
 pub use clock::{AudioClock, PlaybackClock};
-pub use fragment::{
-    CompletedFrame, ReassemblyStats, VideoPacketizer, VideoReassembler, MAX_FRAGMENTS,
-};
+pub use device::Device;
 pub use frame::Frame;
 pub use gifsrc::GifSource;
 pub use packet::{
@@ -53,4 +52,3 @@ pub use picture::{Picture, Still};
 pub use player::{Player, PlayerStats};
 pub use resample::Resampler;
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
-pub use video::{RawVideoCodec, VideoCodec};

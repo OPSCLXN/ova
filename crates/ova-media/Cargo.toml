@@ -21,6 +21,9 @@ image.workspace = true
 opus-pure.workspace = true
 sonora.workspace = true
 nnnoiseless.workspace = true
+openh264.workspace = true
+openh264-sys2.workspace = true
+tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-executor.workspace = true

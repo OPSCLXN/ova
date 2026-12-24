@@ -94,6 +94,22 @@ impl Pixels {
         Size::new(cells(width, cell_w, max.w), cells(height, cell_h, max.h))
     }
 
+    /// The same, but as large as fits even if the picture is small: for films.
+    #[must_use]
+    pub fn fill(self, width: u32, height: u32, max: Size) -> Size {
+        if width == 0 || height == 0 {
+            return Size::ZERO;
+        }
+        let (w, h) = self.metrics.box_pixels(max.w.max(1), max.h.max(1));
+        // Large enough for nature not to be the limit.
+        let times = (w.div_ceil(width)).max(h.div_ceil(height)).max(1);
+        self.fit(
+            width.saturating_mul(times),
+            height.saturating_mul(times),
+            max,
+        )
+    }
+
     /// The number of pixels actually visible in a box of this size: more is a
     /// waste of time.
     #[must_use]

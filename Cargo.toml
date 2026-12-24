@@ -104,6 +104,10 @@ opus-pure = "0.2.7"
 # noise.
 sonora = "0.3"
 nnnoiseless = { version = "0.5", default-features = false }
+# Video — rented (§0): Cisco's H.264, compiled in. The one codec here that needs a
+# C++ compiler (ADR-0035).
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+openh264-sys2 = { version = "0.9.10", default-features = false }
 # Microphones and speakers — rented (§0): the native protocol of PulseAudio, which
 # PipeWire speaks too, and WASAPI. No C library either.
 pulseaudio = "0.3"

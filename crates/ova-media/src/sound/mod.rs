@@ -16,6 +16,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub use crate::Device;
 use crate::MediaError;
 
 #[cfg(target_os = "linux")]
@@ -30,15 +31,6 @@ pub type Heard = Box<dyn FnMut(&[f32]) + Send>;
 
 /// Fills samples for the speakers, channels interleaved.
 pub type Wanted = Box<dyn FnMut(&mut [f32]) + Send>;
-
-/// A microphone, or something to hear with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Device {
-    /// What the system calls it.
-    pub id: String,
-    /// What a person calls it.
-    pub name: String,
-}
 
 /// What there is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

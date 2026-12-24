@@ -45,6 +45,26 @@ impl Line {
         self.0.iter().map(|s| width(&s.text)).sum()
     }
 
+    /// Its beginning, if it does not fit in `max` cells.
+    #[must_use]
+    pub fn cut(self, max: u16) -> Self {
+        let mut left = usize::from(max);
+        if self.width() <= left {
+            return self;
+        }
+        let mut line = Self::new();
+        for span in self.0 {
+            let short = ellipsis(&span.text, left);
+            let cut = short != span.text;
+            left -= width(&short);
+            line.push(short, span.style);
+            if cut {
+                break;
+            }
+        }
+        line
+    }
+
     /// Its text, without styles.
     #[must_use]
     pub fn plain(&self) -> String {

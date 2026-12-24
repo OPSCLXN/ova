@@ -129,6 +129,11 @@ impl MediaPacket {
         (bytes.len() >= MEDIA_HEADER_LEN).then(|| MediaStream::from_byte(bytes[0]))
     }
 
+    /// Whether the `marker` is set in a header.
+    pub(crate) fn has_marker(header: &[u8; MEDIA_HEADER_LEN]) -> bool {
+        header[1] & FLAG_MARKER != 0
+    }
+
     /// Parse from bytes. Returns `None` if the header is truncated.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
