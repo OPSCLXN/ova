@@ -140,6 +140,34 @@ async fn a_call_in_a_conversation_reaches_the_other_person() {
 }
 
 #[tokio::test]
+async fn a_call_shows_the_conversation_to_whom_it_reaches() {
+    let h = Harness::new().await;
+    let (mut a, mut b) = (h.user("alice").await, h.user("bob").await);
+    let dm = a.dm(b.id).await;
+    let target = MessageTarget::Dm(dm);
+    a.ask(join(target)).await;
+    let got = b.events();
+    let place = |wanted: &dyn Fn(&ServerMsg) -> bool| got.iter().position(wanted);
+    let shown = place(&|e| matches!(e, ServerMsg::DmOpened { dm: d } if d.id == dm));
+    let rings = place(&|e| matches!(e, ServerMsg::VoiceState { .. }));
+    assert!(shown.is_some() && shown < rings, "{got:?}");
+    assert_eq!(roster(&got, target), Some(vec![a.id]));
+    // It stays there, whether or not Bob answers.
+    a.ask(ClientMsg::LeaveVoice).await;
+    let ServerMsg::Synced { dms, .. } = b.ask(ClientMsg::Sync).await else {
+        panic!();
+    };
+    assert_eq!(dms.len(), 1);
+
+    // Nobody can make it ring without end.
+    for _ in 0..19 {
+        a.ask(join(target)).await;
+        a.ask(ClientMsg::LeaveVoice).await;
+    }
+    a.refused(join(target), ErrorCode::RateLimited).await;
+}
+
+#[tokio::test]
 async fn a_call_follows_the_user_to_their_other_device() {
     let h = Harness::new().await;
     let (mut a, mut b, _c, _s, room) = voice_server(&h).await;

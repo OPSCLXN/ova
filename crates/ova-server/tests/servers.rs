@@ -593,6 +593,10 @@ async fn a_server_always_has_an_owner() {
         .await;
     a.done(ClientMsg::LeaveServer { server: s }).await;
     quiet([&mut a, &mut b, &mut c]);
+    // Were it to change hands as someone leaves, the database would hold to it.
+    assert!(!h.db.remove_member(s, b.id, None, 0).await.unwrap());
+    assert!(!h.db.transfer_server(s, a.id).await.unwrap());
+    assert_eq!(b.open(s).await.members.len(), 2);
 
     let ch = b.open(s).await.channels[0].id;
     b.done(ClientMsg::DeleteServer { server: s }).await;

@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{quiet, say, Harness};
+use std::time::{Duration, Instant};
+
+use common::{quiet, say, Harness, PASSWORD};
 use ova_proto::{ClientMsg, DmSummary, ErrorCode, MessageTarget, Presence, ReadState, ServerMsg};
 
 fn dm_ids(dms: &[DmSummary]) -> Vec<u64> {
@@ -73,6 +75,40 @@ async fn two_people_talk() {
         .await;
     a.refused(ClientMsg::OpenDm { user: 9999 }, ErrorCode::NotFound)
         .await;
+}
+
+#[tokio::test]
+async fn an_empty_conversation_is_only_there_for_whoever_opened_it() {
+    let h = Harness::new().await;
+    let (mut a, mut b) = (h.user("alice").await, h.user("bob").await);
+    let dm = a.dm(b.id).await;
+    let target = MessageTarget::Dm(dm);
+    let rename = |name: &str| ClientMsg::UpdateProfile {
+        display_name: name.into(),
+    };
+    // Bob knows nothing of it, nor that Alice comes, goes, changes her name or hesitates.
+    a.ask(rename("Alice A.")).await;
+    a.done(ClientMsg::Typing { target }).await;
+    let id = a.id;
+    a.hang_up().await;
+    let mut a = h.connect();
+    a.login("alice", PASSWORD).await;
+    assert_eq!(a.id, id);
+    assert!(b.events().is_empty());
+    assert!(sync(&mut b).await.0.is_empty());
+    assert_eq!(dm_ids(&sync(&mut a).await.0), [dm]);
+
+    // He opens it too: it stays there for both, still empty.
+    assert_eq!(b.dm(a.id).await, dm);
+    assert_eq!(dm_ids(&sync(&mut b).await.0), [dm]);
+    assert_eq!(dm_ids(&sync(&mut a).await.0), [dm]);
+    quiet([&mut a, &mut b]);
+    // So that whoever writes first, nobody has anything to discover.
+    let msg = b.say(target, "bonjour").await;
+    assert_eq!(a.events(), [ServerMsg::Message { msg: msg.clone() }]);
+    // What was written there may go, the conversation does not.
+    b.ask(ClientMsg::DeleteMessage { message: msg.id }).await;
+    assert_eq!(dm_ids(&sync(&mut a).await.0), [dm]);
 }
 
 #[tokio::test]
@@ -426,9 +462,17 @@ async fn typing_shows_to_the_others_only() {
     let (mut a, mut b) = (h.user("alice").await, h.user("bob").await);
     let mut a2 = h.device_of(&a).await;
     let target = MessageTarget::Dm(a.dm(b.id).await);
+    a.say(target, "bonjour").await;
     quiet([&mut a, &mut a2, &mut b]);
     a.done(ClientMsg::Typing { target }).await;
     let expected = ServerMsg::UserTyping { target, user: a.id };
     assert_eq!(b.events(), [expected]);
     assert!(a2.events().is_empty());
+
+    // Nobody can drown the others with it: beyond what fingers can do, it waits.
+    let begun = Instant::now();
+    for _ in 0..62 {
+        a.done(ClientMsg::Typing { target }).await;
+    }
+    assert!(begun.elapsed() > Duration::from_millis(400));
 }

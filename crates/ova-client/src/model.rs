@@ -840,6 +840,7 @@ impl Model {
             }
             ServerMsg::DmRemoved { dm } => {
                 self.dms.retain(|d| d.id != dm);
+                self.reads.remove(&MessageTarget::Dm(dm));
                 self.forget_lost_chats(&mut out);
             }
 
@@ -1150,21 +1151,17 @@ impl Model {
 
     /// Drop everything about conversations that are no longer accessible.
     fn forget_lost_chats(&mut self, out: &mut Vec<Consequence>) {
-        // A channel may be heard of before its server is described: what there is to
-        // read in it is kept, until it is known to be gone.
-        let read = self.reads.keys();
-        let read = read.filter(|t| matches!(t, MessageTarget::Dm(_)));
+        // What there is to read is kept: a message may be heard of just before the
+        // conversation it is in.
         let lost: Vec<MessageTarget> = self
             .chats
             .keys()
             .chain(self.calls.keys())
-            .chain(read)
             .copied()
             .filter(|t| !self.knows(*t))
             .collect();
         for target in lost {
             self.calls.remove(&target);
-            self.reads.remove(&target);
             if self.chats.remove(&target).is_some() {
                 out.push(Consequence::Gone(target));
             }
@@ -1638,6 +1635,24 @@ mod tests {
         assert_eq!(m.unread(DM), (1, 1), "whom it was for is not known");
         apply(&mut m, gone(6));
         assert_eq!(m.unread(DM), (0, 0));
+
+        // A message may come just before the conversation it is in.
+        let new = MessageTarget::Dm(77);
+        let first = msg(9, new, 2, "bonjour");
+        apply(&mut m, ServerMsg::Message { msg: first });
+        let left = ServerMsg::ServerRemoved {
+            server: 5,
+            reason: RemovalReason::Left,
+        };
+        apply(&mut m, left);
+        let dm = DmSummary {
+            id: 77,
+            ..m.dm(1).unwrap().clone()
+        };
+        apply(&mut m, ServerMsg::DmOpened { dm });
+        assert_eq!(m.unread(new), (1, 0));
+        apply(&mut m, ServerMsg::DmRemoved { dm: 77 });
+        assert_eq!(m.unread(new), (0, 0));
 
         // The same where the messages are known.
         apply(&mut m, synced());

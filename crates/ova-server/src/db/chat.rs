@@ -46,7 +46,8 @@ const MESSAGE_COLUMNS: &str =
     "id, target_kind, target_id, author_id, body, created_ms, edited_ms, reply_to";
 
 impl Db {
-    /// Find the 1-1 DM between two users, creating it if absent.
+    /// Find the 1-1 DM between two users, creating it if absent, and put it in the list
+    /// of `me`.
     ///
     /// # Errors
     /// On a database failure.
@@ -62,28 +63,36 @@ impl Db {
                 params![sql_id(me), sql_id(other)],
                 |r| id_col(r, 0),
             )?;
-            if let Some(dm) = existing {
-                return Ok(dm);
-            }
-            let dm = insert(
+            let dm = match existing {
+                Some(dm) => dm,
+                None => {
+                    let dm = insert(&tx, "INSERT INTO dms (is_group) VALUES (0)", [])?;
+                    add_participants(&tx, dm, &[me, other])?;
+                    exec(
+                        &tx,
+                        "UPDATE dm_participants SET shown = 0 WHERE dm_id = ?1",
+                        [sql_id(dm)],
+                    )?;
+                    dm
+                }
+            };
+            exec(
                 &tx,
-                "INSERT INTO dms (is_group, name, created_by) VALUES (0, NULL, ?1)",
-                [sql_id(me)],
+                "UPDATE dm_participants SET shown = 1 WHERE dm_id = ?1 AND user_id = ?2",
+                params![sql_id(dm), sql_id(me)],
             )?;
-            add_participants(&tx, dm, &[me, other])?;
             tx.commit()?;
             Ok(dm)
         })
         .await
     }
 
-    /// Create a group with the given participants (the creator included).
+    /// Create a group with the given participants.
     ///
     /// # Errors
     /// On a database failure.
     pub async fn create_group_dm(
         &self,
-        creator: UserId,
         name: Option<String>,
         participants: Vec<UserId>,
     ) -> Result<DmId, DbError> {
@@ -91,8 +100,8 @@ impl Db {
             let tx = c.transaction()?;
             let dm = insert(
                 &tx,
-                "INSERT INTO dms (is_group, name, created_by) VALUES (1, ?1, ?2)",
-                params![name, sql_id(creator)],
+                "INSERT INTO dms (is_group, name) VALUES (1, ?1)",
+                [name],
             )?;
             add_participants(&tx, dm, &participants)?;
             tx.commit()?;
@@ -220,8 +229,33 @@ impl Db {
         .await
     }
 
-    /// `user`'s conversations, most recent first. A 1-1 conversation nobody has
-    /// written in yet is only listed for whoever opened it.
+    /// The participants of a DM who have it in their list.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn dm_audience(&self, dm: DmId) -> Result<Vec<UserId>, DbError> {
+        self.call(move |c| {
+            Ok(many(
+                c,
+                "SELECT user_id FROM dm_participants WHERE dm_id = ?1 AND shown",
+                [sql_id(dm)],
+                |r| id_col(r, 0),
+            )?)
+        })
+        .await
+    }
+
+    /// Put a DM in the list of all its participants. Returns those who did not have it
+    /// there.
+    ///
+    /// # Errors
+    /// On a database failure.
+    pub async fn show_dm_to_all(&self, dm: DmId) -> Result<Vec<UserId>, DbError> {
+        self.call(move |c| Ok(show_to_all(c, dm)?)).await
+    }
+
+    /// `user`'s conversations, most recent first. A 1-1 conversation where nothing ever
+    /// happened is only listed for whoever opened it.
     ///
     /// # Errors
     /// On a database failure.
@@ -229,15 +263,13 @@ impl Db {
         self.call(move |c| {
             let rows = many(
                 c,
-                "SELECT id, is_group, name, last FROM (
-                     SELECT d.id, d.is_group, d.name, d.created_by,
-                            COALESCE((SELECT created_ms FROM messages
-                                WHERE target_kind = 0 AND target_id = d.id
-                                ORDER BY id DESC LIMIT 1), 0) AS last
-                     FROM dms d JOIN dm_participants p ON p.dm_id = d.id
-                     WHERE p.user_id = ?1)
-                 WHERE is_group = 1 OR last > 0 OR created_by = ?1
-                 ORDER BY last DESC, id DESC",
+                "SELECT d.id, d.is_group, d.name,
+                        COALESCE((SELECT created_ms FROM messages
+                            WHERE target_kind = 0 AND target_id = d.id
+                            ORDER BY id DESC LIMIT 1), 0) AS last
+                 FROM dms d JOIN dm_participants p ON p.dm_id = d.id
+                 WHERE p.user_id = ?1 AND p.shown
+                 ORDER BY last DESC, d.id DESC",
                 [sql_id(user)],
                 dm_row,
             )?;
@@ -246,7 +278,7 @@ impl Db {
         .await
     }
 
-    /// Distinct other users who share at least one DM with `user`.
+    /// Distinct other users who have a DM with `user` in their list.
     ///
     /// # Errors
     /// On a database failure.
@@ -256,7 +288,7 @@ impl Db {
                 c,
                 "SELECT DISTINCT p2.user_id FROM dm_participants p1
                  JOIN dm_participants p2 ON p1.dm_id = p2.dm_id
-                 WHERE p1.user_id = ?1 AND p2.user_id != ?1",
+                 WHERE p1.user_id = ?1 AND p2.user_id != ?1 AND p2.shown",
                 [sql_id(user)],
                 |r| id_col(r, 0),
             )?)
@@ -268,7 +300,8 @@ impl Db {
 
     /// Store a message with everything attached to it, and mark it read for its
     /// author. An answer to a message that is not in the same conversation loses
-    /// its reference.
+    /// its reference. Returns it with those who did not have the conversation in their
+    /// list, and now do.
     ///
     /// # Errors
     /// On a database failure.
@@ -276,7 +309,7 @@ impl Db {
         &self,
         new: NewMessage,
         now_ms: i64,
-    ) -> Result<ChatMessage, DbError> {
+    ) -> Result<(ChatMessage, Vec<UserId>), DbError> {
         self.call(move |c| {
             let (kind, tid) = target_cols(new.target);
             let tx = c.transaction()?;
@@ -310,8 +343,12 @@ impl Db {
             }
             put_mentions(&tx, id, new.author, &new.mentions)?;
             put_read_mark(&tx, new.author, new.target, id)?;
+            let newcomers = match new.target {
+                MessageTarget::Dm(dm) => show_to_all(&tx, dm)?,
+                MessageTarget::Channel(_) => Vec::new(),
+            };
             tx.commit()?;
-            Ok(ChatMessage {
+            let msg = ChatMessage {
                 id,
                 target: new.target,
                 author: new.author,
@@ -320,7 +357,8 @@ impl Db {
                 created_unix_ms: now_ms as u64,
                 edited_unix_ms: None,
                 reply_to,
-            })
+            };
+            Ok((msg, newcomers))
         })
         .await
     }
@@ -664,6 +702,16 @@ fn add_participants(c: &Connection, dm: DmId, users: &[UserId]) -> rusqlite::Res
         )?;
     }
     Ok(())
+}
+
+fn show_to_all(c: &Connection, dm: DmId) -> rusqlite::Result<Vec<UserId>> {
+    many(
+        c,
+        "UPDATE dm_participants SET shown = 1 WHERE dm_id = ?1 AND NOT shown
+         RETURNING user_id",
+        [sql_id(dm)],
+        |r| id_col(r, 0),
+    )
 }
 
 fn participants_of(c: &Connection, dm: DmId) -> rusqlite::Result<Vec<UserProfile>> {

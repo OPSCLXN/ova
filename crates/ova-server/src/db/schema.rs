@@ -248,11 +248,18 @@ CREATE INDEX idx_assignments_role ON role_assignments(role_id);
 ";
 
 /// A number once given is never given again, even when what bore it is gone: a device
-/// that missed the deletion would take the new one for the old.
+/// that missed the deletion would take the new one for the old. And each person has a
+/// conversation in their list from the moment they open it, or someone writes in it.
 ///
 /// `AUTOINCREMENT` cannot be added to a table, so each is made again, the way SQLite
 /// recommends: <https://www.sqlite.org/lang_altertable.html#otheralter>.
 const V3_LASTING_NUMBERS: &str = "
+ALTER TABLE dm_participants ADD COLUMN shown INTEGER NOT NULL DEFAULT 1;
+UPDATE dm_participants SET shown = 0
+    WHERE EXISTS (SELECT 1 FROM dms WHERE id = dm_id AND is_group = 0
+                      AND created_by IS NOT user_id)
+      AND NOT EXISTS (SELECT 1 FROM messages WHERE target_kind = 0 AND target_id = dm_id);
+
 CREATE TABLE new_users (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     handle         TEXT NOT NULL UNIQUE,
@@ -281,12 +288,11 @@ ALTER TABLE new_sessions RENAME TO sessions;
 CREATE INDEX idx_sessions_user ON sessions(user_id);
 
 CREATE TABLE new_dms (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    is_group   INTEGER NOT NULL DEFAULT 0,
-    name       TEXT,
-    created_by INTEGER
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    is_group INTEGER NOT NULL DEFAULT 0,
+    name     TEXT
 );
-INSERT INTO new_dms SELECT id, is_group, name, created_by FROM dms;
+INSERT INTO new_dms SELECT id, is_group, name FROM dms;
 DROP TABLE dms;
 ALTER TABLE new_dms RENAME TO dms;
 
@@ -337,14 +343,15 @@ mod tests {
         INSERT INTO users VALUES (9, 'lina', 'Lina', 'lina@example.com', 6, 0);
         INSERT INTO credentials VALUES (7, 'phc');
         INSERT INTO sessions VALUES (3, 7, 'vif', 'pc', 1, 2);
-        INSERT INTO dms VALUES (4, 1, 'Trio', 7);
-        INSERT INTO dm_participants VALUES (4, 7), (4, 9);
+        INSERT INTO dms VALUES (1, 0, NULL, 7), (2, 0, NULL, 9), (4, 1, 'Trio', 7);
+        INSERT INTO dm_participants VALUES (1, 7), (1, 9), (2, 7), (2, 9), (4, 7), (4, 9);
         INSERT INTO servers VALUES (5, 7, 'Atelier', 8);
         INSERT INTO members VALUES (5, 7, NULL, 8), (5, 9, 'Li', 8);
         INSERT INTO channels VALUES (6, 5, 1, 'vocal', 'au calme', 2);
         INSERT INTO roles VALUES (2, 5, 'Admin', 255, 1, 3);
         INSERT INTO role_assignments VALUES (5, 9, 2);
         INSERT INTO channel_overrides VALUES (6, 0, 2, 1, 0);
+        INSERT INTO messages VALUES (19, 0, 2, 9, 'salut', 8, NULL, NULL);
         INSERT INTO messages VALUES (20, 1, 6, 9, 'coucou', 9, NULL, NULL);
         INSERT INTO mentions VALUES (7, 20);
         INSERT INTO read_marks VALUES (9, 1, 6, 20);";
@@ -382,7 +389,8 @@ mod tests {
         let tables = names(&c, "table");
         let indexes = names(&c, "index");
         let content = |c: &Connection| -> Vec<_> {
-            let tables = tables.iter().filter(|t| *t != "sqlite_sequence");
+            let changed = ["sqlite_sequence", "dms", "dm_participants"];
+            let tables = tables.iter().filter(|t| !changed.contains(&t.as_str()));
             tables.map(|t| (t.clone(), rows(c, t))).collect()
         };
         let before = content(&c);
@@ -397,6 +405,12 @@ mod tests {
         assert_eq!(content(&c), before);
         assert_eq!(names(&c, "table"), tables);
         assert_eq!(names(&c, "index"), indexes);
+        let lists = "(SELECT dm_id, user_id FROM dm_participants WHERE shown)";
+        let shown = rows(&c, lists).join(" ").replace("Integer", "");
+        assert_eq!(
+            shown, "(1), (7) (2), (7) (2), (9) (4), (7) (4), (9)",
+            "all but the empty one for whom it was opened with"
+        );
 
         // Everything still refers to what it did.
         c.pragma_update(None, "foreign_keys", "ON").unwrap();

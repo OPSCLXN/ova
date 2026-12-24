@@ -115,6 +115,13 @@ impl GuildAccess {
             .is_some_and(|p| p.allows(Permissions::VIEW_CHANNEL))
     }
 
+    /// Everyone who may see `channel`.
+    #[must_use]
+    pub fn viewers(&self, channel: ChannelId) -> Vec<UserId> {
+        let members = self.members.keys().copied();
+        members.filter(|u| self.can_view(channel, *u)).collect()
+    }
+
     /// The channels `user` may see, by position.
     #[must_use]
     pub fn visible_channels(&self, user: UserId) -> Vec<(Channel, Permissions)> {

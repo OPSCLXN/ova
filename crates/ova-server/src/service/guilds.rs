@@ -227,11 +227,11 @@ impl Service {
         if !access.is_owner(me.user) {
             return Err(forbidden());
         }
-        self.db.delete_server(server).await?;
+        let members = self.db.delete_server(server).await?;
         self.access.invalidate(server);
         self.end_calls(access.channels.keys().copied());
         self.hub.push(
-            access.members.keys().copied(),
+            members,
             None,
             ServerMsg::ServerRemoved {
                 server,
@@ -246,10 +246,9 @@ impl Service {
         if !access.is_owner(me.user) {
             return Err(forbidden());
         }
-        if !access.is_member(to) {
+        if !self.db.transfer_server(server, to).await? {
             return Err(unknown("cette personne n'est pas membre du serveur"));
         }
-        self.db.transfer_server(server, to).await?;
         self.changed(server).await?;
         Ok(ServerMsg::Done)
     }
@@ -283,19 +282,18 @@ impl Service {
         self.access.invalidate(server);
         self.refresh_calls(server).await; // hang up on them if need be
         let _turn = self.describing.lock().await;
-        if self.db.member(server, user).await?.is_some() {
-            return Ok(()); // they are back already
-        }
-        let others = access.members.keys().copied().filter(|m| *m != user);
-        self.hub.push(
-            others,
-            None,
-            ServerMsg::MemberLeft {
+        // None if the server was deleted at the same moment.
+        if let Some(now) = self.access(server).await? {
+            if now.is_member(user) {
+                return Ok(()); // they are back already
+            }
+            let left = ServerMsg::MemberLeft {
                 server,
                 user,
                 reason,
-            },
-        );
+            };
+            self.hub.push(now.members.keys().copied(), None, left);
+        }
         self.hub
             .push([user], None, ServerMsg::ServerRemoved { server, reason });
         Ok(())

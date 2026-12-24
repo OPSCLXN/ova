@@ -506,6 +506,11 @@ abîmer toutes les images suivantes.
   permis mais pas trop vite, des délais qui s'allongent après les échecs, un nombre limité
   de connexions par réseau, une preuve d'adresse quand il y a foule, et quatre calculs de
   mot de passe à la fois. Tout oublier au redémarrage est sans conséquence.
+- **Personne ne peut noyer les autres.** Ce qui leur est relayé aussitôt (« écrit… », micro
+  coupé, noms, gestion d'un serveur) et ce qui demande de la lecture au serveur suit un
+  rythme qu'on n'atteint pas à la main. Au-delà, la demande attend son tour au lieu d'être
+  refusée : rien ne se perd, et seul celui qui exagère ralentit. Sonner chez quelqu'un est
+  limité à part.
 - **La prise du serveur est vidée par un fil d'exécution qui ne fait que cela**, dans une
   file d'au plus 16 Mo (`socket.rs`). Linux ne garde que 208 Ko, et quinn ne lit qu'entre
   deux accueils, qui demandent chacun du calcul. Quand mille personnes revenaient ensemble
@@ -661,7 +666,7 @@ ne jamais s'afficher ; un appel ou une présence pouvait rester sur un état dé
 d'après cette décision ne vont pas ensemble. L'essai `tests/ui/storm.rs` fait arriver des
 appareils en pleine tempête et vérifie qu'ils finissent tous par savoir la même chose.
 
-## ADR-0050 — Un numéro ne sert qu'une fois
+## ADR-0050 — Un numéro ne sert qu'une fois, et chacun a sa liste de conversations
 
 **Contexte.** SQLite redonne le numéro de la dernière ligne supprimée. Un salon créé juste
 après la suppression d'un autre pouvait donc porter le même numéro : un appareil qui avait
@@ -672,3 +677,8 @@ Seuls les messages y échappaient.
 numéros qui ne reviennent jamais (`AUTOINCREMENT`). La base passe pour cela en version 3 :
 les tables concernées sont refaites à l'identique, après la copie de sauvegarde qui précède
 toute mise à niveau.
+
+La même version note, personne par personne, si une conversation à deux est dans sa liste :
+elle y entre quand on l'ouvre, ou quand l'autre y écrit ou appelle, et n'en sort plus. Avant,
+seul le premier à l'ouvrir la gardait tant qu'elle était vide, et appeler quelqu'un à qui
+l'on n'avait jamais écrit ne lui montrait rien.

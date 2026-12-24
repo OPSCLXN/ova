@@ -234,27 +234,28 @@ impl Db {
         .await
     }
 
-    /// Give a server to another member.
+    /// Give a server to another member. `false` if they are not one.
     ///
     /// # Errors
     /// On a database failure.
-    pub async fn transfer_server(&self, server: ServerId, to: UserId) -> Result<(), DbError> {
+    pub async fn transfer_server(&self, server: ServerId, to: UserId) -> Result<bool, DbError> {
         self.call(move |c| {
-            exec(
+            let given = exec(
                 c,
-                "UPDATE servers SET owner_id = ?2 WHERE id = ?1",
+                "UPDATE servers SET owner_id = ?2 WHERE id = ?1
+                 AND EXISTS (SELECT 1 FROM members WHERE server_id = ?1 AND user_id = ?2)",
                 params![sql_id(server), sql_id(to)],
             )?;
-            Ok(())
+            Ok(given == 1)
         })
         .await
     }
 
-    /// Delete a server and everything in it.
+    /// Delete a server and everything in it. Returns who was in it.
     ///
     /// # Errors
     /// On a database failure.
-    pub async fn delete_server(&self, server: ServerId) -> Result<(), DbError> {
+    pub async fn delete_server(&self, server: ServerId) -> Result<Vec<UserId>, DbError> {
         self.call(move |c| {
             let tx = c.transaction()?;
             let id = sql_id(server);
@@ -267,16 +268,22 @@ impl Db {
             for ch in channels {
                 delete_channel(&tx, ch)?;
             }
-            for table in ["role_assignments", "roles", "members", "invites", "bans"] {
+            for table in ["role_assignments", "roles", "invites", "bans"] {
                 exec(
                     &tx,
                     &format!("DELETE FROM {table} WHERE server_id = ?1"),
                     [id],
                 )?;
             }
+            let members = many(
+                &tx,
+                "DELETE FROM members WHERE server_id = ?1 RETURNING user_id",
+                [id],
+                |r| id_col(r, 0),
+            )?;
             exec(&tx, "DELETE FROM servers WHERE id = ?1", [id])?;
             tx.commit()?;
-            Ok(())
+            Ok(members)
         })
         .await
     }
@@ -626,7 +633,8 @@ impl Db {
     }
 
     /// Remove a member, and ban them if `ban` gives `(reason, by)`. A ban works
-    /// on non-members too. Returns whether they were a member.
+    /// on non-members too. Returns whether they were a member. The owner stays: a server
+    /// always has one.
     ///
     /// # Errors
     /// On a database failure.
@@ -640,6 +648,13 @@ impl Db {
         self.call(move |c| {
             let tx = c.transaction()?;
             let key = params![sql_id(server), sql_id(user)];
+            if exists(
+                &tx,
+                "SELECT 1 FROM servers WHERE id = ?1 AND owner_id = ?2",
+                key,
+            )? {
+                return Ok(false);
+            }
             exec(
                 &tx,
                 "DELETE FROM role_assignments WHERE server_id = ?1 AND user_id = ?2",

@@ -1,7 +1,8 @@
 //! Protection against abuse: how often things may happen.
 //!
 //! - [`Buckets`]: token buckets for legitimate actions that must not be done too
-//!   fast (messages, searches, registrations, e-mails).
+//!   fast (messages, searches, registrations, e-mails). What is refused beyond that, or
+//!   made to wait, depends on whether anyone could get there by hand.
 //! - [`Lockouts`]: growing delays after failures (wrong passwords, wrong codes).
 //!
 //! Everything is in memory and bounded: forgetting it all on restart is harmless,
@@ -55,6 +56,13 @@ impl<K: Hash + Eq + Clone> Buckets<K> {
     /// The time to wait, if the key has none left.
     pub fn take(&self, key: &K) -> Result<(), Duration> {
         self.take_at(key, Instant::now())
+    }
+
+    /// Spend one action of `key`, waiting for it if there are none left.
+    pub async fn wait(&self, key: &K) {
+        while let Err(left) = self.take(key) {
+            tokio::time::sleep(left).await;
+        }
     }
 
     fn take_at(&self, key: &K, now: Instant) -> Result<(), Duration> {
@@ -233,6 +241,13 @@ pub struct Limits {
     pub creations: Buckets<u64>,
     /// Attachments offered, per user.
     pub uploads: Buckets<u64>,
+    /// Calls joined, per user: each may ring at someone's.
+    pub calls: Buckets<u64>,
+    /// Everything else that others are told of at once, per user: typing, muting,
+    /// renaming, managing a server… It waits rather than being refused.
+    pub signals: Buckets<u64>,
+    /// Descriptions, lists and pages of history asked for, per user. The same.
+    pub readings: Buckets<u64>,
 }
 
 impl Default for Limits {
@@ -252,6 +267,9 @@ impl Default for Limits {
             invites: Buckets::new(10, secs(30)),
             creations: Buckets::new(10, secs(120)),
             uploads: Buckets::new(40, secs(3)),
+            calls: Buckets::new(20, secs(3)),
+            signals: Buckets::new(60, Duration::from_millis(250)),
+            readings: Buckets::new(300, Duration::from_millis(50)),
         }
     }
 }
@@ -259,6 +277,16 @@ impl Default for Limits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn whoever_asks_for_too_much_waits() {
+        let b = Buckets::new(2, Duration::from_millis(30));
+        let begun = Instant::now();
+        for _ in 0..4 {
+            b.wait(&"a").await;
+        }
+        assert!(begun.elapsed() >= Duration::from_millis(58));
+    }
 
     #[test]
     fn a_bucket_allows_a_burst_then_a_steady_pace() {

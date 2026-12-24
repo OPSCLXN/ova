@@ -380,6 +380,9 @@ async fn devices_that_arrive_in_the_middle_of_everything_know_the_same_in_the_en
             messages: plenty(),
             searches: plenty(),
             invites: plenty(),
+            calls: plenty(),
+            signals: plenty(),
+            readings: plenty(),
             ..Limits::default()
         },
     );

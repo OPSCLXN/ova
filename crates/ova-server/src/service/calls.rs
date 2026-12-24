@@ -13,7 +13,7 @@ use ova_proto::{
 };
 
 use super::chat::Place;
-use super::{fail, Caller, Fail, Reply, Service};
+use super::{fail, limited, Caller, Fail, Reply, Service};
 use crate::access::GuildAccess;
 use crate::calls::Rights;
 use crate::hub::Link;
@@ -51,18 +51,13 @@ impl Service {
 
     async fn announce_call_except(&self, target: MessageTarget, except: Option<u64>) {
         let audience = match target {
-            MessageTarget::Dm(dm) => self.db.dm_participants(dm).await.unwrap_or_default(),
+            MessageTarget::Dm(dm) => self.db.dm_audience(dm).await.unwrap_or_default(),
             MessageTarget::Channel(channel) => {
                 let Ok(Some(server)) = self.db.server_of_channel(channel).await else {
                     return;
                 };
                 match self.access(server).await {
-                    Ok(Some(access)) => access
-                        .members
-                        .keys()
-                        .copied()
-                        .filter(|u| access.can_view(channel, *u))
-                        .collect(),
+                    Ok(Some(access)) => access.viewers(channel),
                     _ => return,
                 }
             }
@@ -100,6 +95,12 @@ impl Service {
         let present = self.calls.participants(target);
         if present.len() >= MAX_IN_CALL && !present.iter().any(|p| p.user == me.user) {
             return Err(fail(ErrorCode::Invalid, "cet appel est complet"));
+        }
+        limited(self.limits.calls.take(&me.user))?;
+        if let Place::Dm(dm) = place {
+            // Calling someone shows them the conversation, as writing to them does.
+            let newcomers = self.db.show_dm_to_all(dm).await?;
+            self.present(dm, &newcomers).await;
         }
         let displaced = self.calls.join(link, me.user, target, rights);
         if let Some(old) = displaced.left {

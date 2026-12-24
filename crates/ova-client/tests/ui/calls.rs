@@ -118,6 +118,24 @@ async fn a_call_between_two_people() {
     .await;
 }
 
+/// Calling is a way to start a conversation, just as writing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_before_any_message() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    alice.press("f8");
+    bob.see("♪ Alice vous appelle").await;
+    bob.press("f8");
+    until(&mut [&mut alice, &mut bob], "ils se parlent", |p| {
+        p.iter_mut().all(|p| p.screen().contains("2 en appel"))
+    })
+    .await;
+    // The conversation is there for both, with the other's name.
+    bob.see("Écrire à Alice").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_nobody_answers() {
     let server = TestServer::start();

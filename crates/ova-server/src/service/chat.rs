@@ -1,7 +1,6 @@
 //! People, direct conversations and messages.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use ova_proto::{
     mentions, Attachment, Channel, ChatMessage, DmId, DmSummary, ErrorCode, MessageId,
@@ -9,7 +8,6 @@ use ova_proto::{
 };
 
 use super::{fail, limited, Caller, ConnFiles, Fail, Reply, Service};
-use crate::access::GuildAccess;
 use crate::db::{AddToGroup, NewMessage};
 use crate::hub::ConnId;
 use crate::now_ms;
@@ -33,32 +31,16 @@ const MAX_GROUP_NAME: usize = 60;
 /// A conversation, seen by someone allowed to read it.
 #[derive(Debug)]
 pub(super) enum Place {
-    /// A direct conversation and its participants.
-    Dm(Vec<UserId>),
+    /// A direct conversation.
+    Dm(DmId),
     /// A channel, and what the caller may do there.
     Channel {
-        access: Arc<GuildAccess>,
         channel: Channel,
         permissions: Permissions,
     },
 }
 
 impl Place {
-    /// Everyone who may read this conversation.
-    pub(super) fn audience(&self) -> Vec<UserId> {
-        match self {
-            Place::Dm(participants) => participants.clone(),
-            Place::Channel {
-                access, channel, ..
-            } => access
-                .members
-                .keys()
-                .copied()
-                .filter(|u| access.can_view(channel.id, *u))
-                .collect(),
-        }
-    }
-
     /// Refuse unless the caller holds `needed` here. Anything goes in a direct
     /// conversation.
     pub(super) fn require(&self, needed: Permissions, what: &'static str) -> Result<(), Fail> {
@@ -84,7 +66,7 @@ impl Service {
             MessageTarget::Dm(dm) => {
                 let participants = self.db.dm_participants(dm).await?;
                 if participants.contains(&user) {
-                    Ok(Place::Dm(participants))
+                    Ok(Place::Dm(dm))
                 } else {
                     Err(unknown())
                 }
@@ -98,12 +80,24 @@ impl Service {
                     .ok_or_else(unknown)?;
                 let channel = access.channels[&id].0.clone();
                 Ok(Place::Channel {
-                    access,
                     channel,
                     permissions,
                 })
             }
         }
+    }
+
+    /// Everyone who knows of a conversation and may read it, now. To be looked up once
+    /// what they will be told has happened: whoever comes later finds it there.
+    async fn audience(&self, place: &Place) -> Vec<UserId> {
+        let found = match place {
+            Place::Dm(dm) => self.db.dm_audience(*dm).await.map_err(Fail::from),
+            Place::Channel { channel, .. } => self
+                .access(channel.server)
+                .await
+                .map(|access| access.map_or_else(Vec::new, |a| a.viewers(channel.id))),
+        };
+        found.unwrap_or_default() // the failure is in the log
     }
 
     // --- People ----------------------------------------------------------
@@ -180,10 +174,7 @@ impl Service {
             self.profile(*user).await?;
         }
         let people: Vec<UserId> = everyone.into_iter().collect();
-        let dm = self
-            .db
-            .create_group_dm(me.user, name, people.clone())
-            .await?;
+        let dm = self.db.create_group_dm(name, people.clone()).await?;
         let reply = self.show_dm(dm, |_| true, Some(me.conn)).await;
         for user in &people {
             self.tell_who_is_online(*user, &people);
@@ -308,7 +299,7 @@ impl Service {
             accepted.push(self.accept_attachment(files, a).await?);
         }
 
-        let msg = self
+        let (msg, newcomers) = self
             .db
             .insert_message(
                 NewMessage {
@@ -322,24 +313,26 @@ impl Service {
                 now_ms(),
             )
             .await?;
-        if let MessageTarget::Dm(dm) = target {
-            self.present_new_dm(me, dm, msg.id).await?;
+        if let Place::Dm(dm) = place {
+            self.present(dm, &newcomers).await;
         }
         let msg = ServerMsg::Message { msg };
-        self.hub.push(place.audience(), Some(me.conn), msg.clone());
+        self.hub
+            .push(self.audience(&place).await, Some(me.conn), msg.clone());
         Ok(msg)
     }
 
-    /// If `first` opens the conversation, show it to the other participants
-    /// before the message arrives.
-    async fn present_new_dm(&self, me: Caller, dm: DmId, first: MessageId) -> Result<(), Fail> {
-        let target = MessageTarget::Dm(dm);
-        let (earlier, _, _) = self.db.history(target, Some(first), 1).await?;
-        if earlier.is_empty() {
-            self.show_dm(dm, |u| u != me.user, None).await?;
-            self.introduce(me.user, &self.db.dm_participants(dm).await?);
+    /// `newcomers` discover a conversation, because of what they are about to be told:
+    /// show it to them, and who is there.
+    pub(super) async fn present(&self, dm: DmId, newcomers: &[UserId]) {
+        if newcomers.is_empty() {
+            return;
         }
-        Ok(())
+        let _ = self.show_dm(dm, |u| newcomers.contains(&u), None).await;
+        let everyone = self.db.dm_participants(dm).await.unwrap_or_default();
+        for user in newcomers {
+            self.introduce(*user, &everyone);
+        }
     }
 
     /// Check that an attachment was really received or proven, and describe it
@@ -429,9 +422,12 @@ impl Service {
             .edit_message(message, body, mentions, now_ms())
             .await?
             .ok_or_else(unknown_message)?;
+        let audience = self.audience(&place).await;
         let msg = ServerMsg::MessageEdited { msg };
-        self.hub.push(place.audience(), Some(me.conn), msg.clone());
-        self.recount(old.target, message, &place, concerned).await;
+        self.hub
+            .push(audience.iter().copied(), Some(me.conn), msg.clone());
+        self.recount(old.target, message, &audience, concerned)
+            .await;
         Ok(msg)
     }
 
@@ -442,15 +438,11 @@ impl Service {
         &self,
         target: MessageTarget,
         message: MessageId,
-        place: &Place,
+        audience: &[UserId],
         concerned: Vec<UserId>,
     ) {
-        if concerned.is_empty() {
-            return;
-        }
         // One may mention people who are not there: they must not hear of it.
-        let there = place.audience();
-        let concerned = concerned.into_iter().filter(|u| there.contains(u));
+        let concerned = concerned.into_iter().filter(|u| audience.contains(u));
         for user in self.hub.online_among(concerned) {
             self.tell_unread(user, target, message).await;
         }
@@ -482,12 +474,15 @@ impl Service {
         }
         let deleted = self.db.delete_message(message).await?;
         let mentioned = deleted.ok_or_else(unknown_message)?;
+        let audience = self.audience(&place).await;
         let msg = ServerMsg::MessageDeleted {
             target: old.target,
             message,
         };
-        self.hub.push(place.audience(), Some(me.conn), msg.clone());
-        self.recount(old.target, message, &place, mentioned).await;
+        self.hub
+            .push(audience.iter().copied(), Some(me.conn), msg.clone());
+        self.recount(old.target, message, &audience, mentioned)
+            .await;
         Ok(msg)
     }
 
@@ -529,7 +524,8 @@ impl Service {
             Permissions::SEND_MESSAGES,
             "vous ne pouvez pas écrire dans ce salon",
         )?;
-        let others = place.audience().into_iter().filter(|u| *u != me.user);
+        let audience = self.audience(&place).await;
+        let others = audience.into_iter().filter(|u| *u != me.user);
         let msg = ServerMsg::UserTyping {
             target,
             user: me.user,

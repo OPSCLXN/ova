@@ -414,8 +414,59 @@ impl Service {
         report("fichiers orphelins", self.sweep_blobs(ORPHAN_GRACE).await);
     }
 
+    /// Nobody can ask for this much by hand. Whoever does waits: otherwise they would
+    /// drown the others, or take the server from them.
+    async fn slow_down(&self, user: UserId, msg: &ClientMsg) {
+        use ClientMsg as M;
+        let pace = match msg {
+            // What others are told of, unless it is limited elsewhere.
+            M::UpdateProfile { .. }
+            | M::RenameGroup { .. }
+            | M::AddToGroup { .. }
+            | M::LeaveGroup { .. }
+            | M::DeleteMessage { .. }
+            | M::Typing { .. }
+            | M::RenameServer { .. }
+            | M::LeaveServer { .. }
+            | M::TransferServer { .. }
+            | M::CreateChannel { .. }
+            | M::UpdateChannel { .. }
+            | M::DeleteChannel { .. }
+            | M::CreateRole { .. }
+            | M::UpdateRole { .. }
+            | M::DeleteRole { .. }
+            | M::AssignRole { .. }
+            | M::UnassignRole { .. }
+            | M::SetNickname { .. }
+            | M::KickMember { .. }
+            | M::BanMember { .. }
+            | M::SetChannelPermissions { .. }
+            | M::ClearChannelPermissions { .. }
+            | M::LeaveVoice
+            | M::SetMute { .. }
+            | M::SetVideo { .. } => &self.limits.signals,
+            // What takes the server some reading.
+            M::Sync
+            | M::OpenServer { .. }
+            | M::History { .. }
+            | M::ListSessions
+            | M::ListServers
+            | M::ListChannels { .. }
+            | M::ListChannelPermissions { .. }
+            | M::ListRoles { .. }
+            | M::ListMembers { .. }
+            | M::ListInvites { .. }
+            | M::ListBans { .. } => &self.limits.readings,
+            _ => return,
+        };
+        pace.wait(&user).await;
+    }
+
     async fn dispatch(&self, st: &mut ConnState, msg: ClientMsg) -> Reply {
         use ClientMsg as M;
+        if let Ok(me) = st.caller() {
+            self.slow_down(me.user, &msg).await;
+        }
         match msg {
             // --- Before login
             M::Ping => Ok(ServerMsg::Pong),
