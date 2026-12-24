@@ -9,7 +9,9 @@
 //! Conversations already loaded are kept but marked stale: they are completed,
 //! or replaced if too much happened meanwhile, when next looked at.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ova_proto::{
@@ -70,8 +72,9 @@ pub struct Details {
     pub permissions: Permissions,
     /// Roles, lowest first; the first is everyone's.
     pub roles: Vec<Role>,
-    /// Members.
-    pub members: Vec<Member>,
+    /// Members, by user: there may be thousands, and each name on the screen is looked
+    /// for here.
+    pub members: BTreeMap<UserId, Member>,
 }
 
 impl Details {
@@ -84,7 +87,7 @@ impl Details {
     /// A member by user id.
     #[must_use]
     pub fn member(&self, id: UserId) -> Option<&Member> {
-        self.members.iter().find(|m| m.user.id == id)
+        self.members.get(&id)
     }
 
     /// A member's highest role, `@everyone` aside.
@@ -233,6 +236,24 @@ pub struct Model {
     reads: HashMap<MessageTarget, ReadState>,
     typing: HashMap<MessageTarget, Vec<(UserId, Instant)>>,
     last_key: u64,
+    /// The members of servers in order, once that was asked. Forgotten as soon as
+    /// something else is said of people.
+    order: RefCell<HashMap<ServerId, Arc<[UserId]>>>,
+}
+
+/// Whether this is said all the time, and nothing new of people: their names, their
+/// roles, where they belong, who is there.
+fn is_chatter(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::Message { .. }
+            | ServerMsg::MessageEdited { .. }
+            | ServerMsg::MessageDeleted { .. }
+            | ServerMsg::ReadUpdated { .. }
+            | ServerMsg::UserTyping { .. }
+            | ServerMsg::VoiceState { .. }
+            | ServerMsg::VoiceLeft { .. }
+    )
 }
 
 impl Model {
@@ -314,6 +335,28 @@ impl Model {
         nickname
             .or_else(|| self.users.get(&user).map(|u| u.display_name.clone()))
             .unwrap_or_else(|| "quelqu'un".into())
+    }
+
+    /// The members of a server, those online first, then the highest, then by name.
+    #[must_use]
+    pub fn ordered_members(&self, server: ServerId) -> Arc<[UserId]> {
+        let Some(details) = self.details(server) else {
+            return Arc::default();
+        };
+        let mut known = self.order.borrow_mut();
+        let sorted = known.entry(server).or_insert_with(|| {
+            let mut members: Vec<UserId> = details.members.keys().copied().collect();
+            members.sort_by_cached_key(|id| {
+                let top = details.member(*id).and_then(|m| details.top_role(m));
+                (
+                    !self.online.contains(id),
+                    std::cmp::Reverse(top.map_or(0, |r| r.position)),
+                    self.name_of(*id, Some(server)).to_lowercase(),
+                )
+            });
+            members.into()
+        });
+        sorted.clone()
     }
 
     /// The people in a direct conversation besides the user.
@@ -449,6 +492,9 @@ impl Model {
 
     /// Take in one message from the server.
     pub fn apply(&mut self, msg: ServerMsg, now: Instant) -> Vec<Consequence> {
+        if !is_chatter(&msg) {
+            self.order.get_mut().clear();
+        }
         let mut out = Vec::new();
         match msg {
             ServerMsg::Synced {
@@ -606,13 +652,12 @@ impl Model {
             ServerMsg::MemberJoined { server, member } => {
                 self.users.insert(member.user.id, member.user.clone());
                 if let Some(d) = self.guild_mut(server).and_then(|g| g.details.as_mut()) {
-                    d.members.retain(|m| m.user.id != member.user.id);
-                    d.members.push(member);
+                    d.members.insert(member.user.id, member);
                 }
             }
             ServerMsg::MemberLeft { server, user, .. } => {
                 if let Some(d) = self.guild_mut(server).and_then(|g| g.details.as_mut()) {
-                    d.members.retain(|m| m.user.id != user);
+                    d.members.remove(&user);
                 }
             }
 
@@ -715,7 +760,7 @@ impl Model {
             channels: s.channels,
             permissions: s.permissions,
             roles: s.roles,
-            members: s.members,
+            members: s.members.into_iter().map(|m| (m.user.id, m)).collect(),
         };
         match self.guild_mut(id) {
             Some(g) => {
@@ -761,13 +806,10 @@ impl Model {
         for p in in_dms.filter(|p| p.id == user.id) {
             *p = user.clone();
         }
-        let in_guilds = self
-            .guilds
-            .iter_mut()
-            .filter_map(|g| g.details.as_mut())
-            .flat_map(|d| &mut d.members);
-        for m in in_guilds.filter(|m| m.user.id == user.id) {
-            m.user = user.clone();
+        for d in self.guilds.iter_mut().filter_map(|g| g.details.as_mut()) {
+            if let Some(m) = d.members.get_mut(&user.id) {
+                m.user = user.clone();
+            }
         }
     }
 
@@ -1196,6 +1238,83 @@ mod tests {
         bob.display_name = "Robert".into();
         apply(&mut m, ServerMsg::UserUpdated { user: bob });
         assert_eq!(m.title(DM), "Robert");
-        assert_eq!(m.details(5).unwrap().members[0].user.display_name, "Robert");
+        let known = m.details(5).unwrap().member(2).unwrap();
+        assert_eq!(known.user.display_name, "Robert");
+    }
+
+    #[test]
+    fn members_stay_in_order_whatever_happens() {
+        let mut m = model();
+        let member = |id, handle: &str, roles: Vec<u64>| Member {
+            user: user(id, handle),
+            nickname: None,
+            roles,
+        };
+        let role = |id, position| Role {
+            id,
+            server: 5,
+            name: format!("rôle {id}"),
+            color: 0,
+            position,
+            permissions: Permissions::empty(),
+        };
+        let mut s = snapshot();
+        s.roles = vec![role(1, 0), role(2, 1), role(3, 2)];
+        s.members = vec![
+            member(4, "denis", vec![]),
+            member(2, "bob", vec![]),
+            member(3, "carole", vec![2]),
+        ];
+        apply(&mut m, state(s.clone()));
+        let order = |m: &Model| m.ordered_members(5).to_vec();
+        assert_eq!(order(&m), [3, 2, 4], "the highest, then by name");
+        let online = |user, presence| ServerMsg::Presence { user, presence };
+        apply(&mut m, online(4, Presence::Online));
+        assert_eq!(order(&m), [4, 3, 2], "those online first");
+        apply(
+            &mut m,
+            ServerMsg::Message {
+                msg: msg(9, CHANNEL, 2, "salut"),
+            },
+        );
+        assert_eq!(order(&m), [4, 3, 2], "talking changes nothing");
+        apply(&mut m, online(2, Presence::Online));
+        assert_eq!(order(&m), [2, 4, 3]);
+        let user = UserProfile {
+            display_name: "Zoé".into(),
+            ..user(2, "bob")
+        };
+        apply(&mut m, ServerMsg::UserUpdated { user });
+        assert_eq!(order(&m), [4, 2, 3], "under another name");
+        s.members[0].roles = vec![2];
+        s.members[1].roles = vec![2, 3];
+        s.online = vec![2, 4];
+        apply(&mut m, state(s));
+        assert_eq!(order(&m), [2, 4, 3], "with other roles");
+        apply(
+            &mut m,
+            ServerMsg::MemberJoined {
+                server: 5,
+                member: member(6, "alain", vec![]),
+            },
+        );
+        assert_eq!(order(&m), [2, 4, 3, 6]);
+        apply(
+            &mut m,
+            ServerMsg::MemberLeft {
+                server: 5,
+                user: 4,
+                reason: RemovalReason::Left,
+            },
+        );
+        assert_eq!(order(&m), [2, 3, 6]);
+        apply(
+            &mut m,
+            ServerMsg::ServerRemoved {
+                server: 5,
+                reason: RemovalReason::Left,
+            },
+        );
+        assert!(m.ordered_members(5).is_empty());
     }
 }

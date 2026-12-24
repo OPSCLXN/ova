@@ -1056,7 +1056,9 @@ impl App {
                 let dm = self.model.dm(d);
                 dm.map_or_else(Vec::new, |d| d.participants.iter().map(|p| p.id).collect())
             }
-            MessageTarget::Channel(_) => server.map_or_else(Vec::new, |s| self.ordered_members(s)),
+            MessageTarget::Channel(_) => {
+                server.map_or_else(Vec::new, |s| self.model.ordered_members(s).to_vec())
+            }
         };
         ids.into_iter()
             .filter(|id| *id != me)
@@ -1071,8 +1073,16 @@ impl App {
 
     /// The text being written changed.
     fn composed(&mut self) {
-        let people = self.mentionable();
         let Some(target) = self.current else { return };
+        let naming = self
+            .composers
+            .get(&target)
+            .is_some_and(Composer::names_someone);
+        let people = if naming {
+            self.mentionable()
+        } else {
+            Vec::new()
+        };
         let composer = self.composers.entry(target).or_default();
         composer.suggest(&people);
         let now = Instant::now();

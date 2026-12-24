@@ -81,6 +81,38 @@ async fn a_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_is_chosen_is_what_was_seen() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    let _carole = server.person("carole", "Carole").await;
+    write_to(&mut bob, "alice", "Alice").await;
+    say(&mut bob, "Salut").await;
+    alice.see("Bob : Salut").await;
+    alice.press("ctrl+n");
+    alice.unread(0).await;
+    write_to(&mut alice, "carole", "Carole").await;
+    alice.go("# bob");
+    alice.see("Écrire à Bob").await;
+
+    // Carole comes first, until Bob writes, just as Alice presses Enter.
+    alice.press("ctrl+k");
+    let list = alice.screen();
+    let at = |name: &str| list.find(name).unwrap();
+    assert!(at("@ Carole") < at("@ Bob"), "{list}");
+    alice.look(false);
+    say(&mut bob, "Tu viens ?").await;
+    alice.blink(300).await;
+    alice.press("enter");
+    alice.see("Écrire à Carole").await;
+    // It was not too soon: that is what comes first now.
+    alice.press("ctrl+k");
+    let list = alice.screen();
+    let at = |name: &str| list.find(name).unwrap();
+    assert!(at("@ Bob") < at("@ Carole"), "{list}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unread_until_looked_at() {
     let server = TestServer::start();
     let mut alice = server.person("alice", "Alice").await;

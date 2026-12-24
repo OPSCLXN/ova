@@ -83,6 +83,9 @@ pub struct Browse {
     pub list: ListState,
     /// What was asked to the server for it.
     pub data: Data,
+    /// The lines found, as last drawn: what is chosen is what was seen, whatever arrived
+    /// since. Nothing once something else is searched.
+    shown: Option<Vec<Entry>>,
 }
 
 /// A line of a [`Browse`].
@@ -124,18 +127,17 @@ impl Browse {
             query: Editor::line(60),
             list: ListState::default(),
             data: Data::None,
+            shown: None,
         }
     }
 
     /// The lines that match what is searched, best first.
-    #[must_use]
-    pub fn matching<'a>(&self, entries: &'a [Entry]) -> Vec<&'a Entry> {
-        let query = self.query.text();
+    fn matching(&self, entries: Vec<Entry>) -> Vec<Entry> {
         let texts = entries.iter().map(|e| format!("{} {}", e.text, e.detail));
-        fuzzy::rank(query, texts)
-            .into_iter()
-            .map(|i| &entries[i])
-            .collect()
+        let order = fuzzy::rank(self.query.text(), texts);
+        let mut entries: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
+        let found = order.into_iter().filter_map(|i| entries[i].take());
+        found.collect()
     }
 }
 
@@ -224,7 +226,10 @@ impl App {
         match self.layers.last_mut().map(|l| &mut l.dialog) {
             None => return false,
             Some(Dialog::Form(_, form)) => form.paste(text),
-            Some(Dialog::Browse(browse)) => browse.query.insert(text.trim()),
+            Some(Dialog::Browse(browse)) => {
+                browse.query.insert(text.trim());
+                browse.searched();
+            }
             Some(Dialog::Files(files)) => files.query.insert(text.trim()),
             Some(_) => {}
         }
@@ -253,44 +258,54 @@ impl App {
     }
 
     fn browse_key(&mut self, browse: &mut Browse, key: Key) -> bool {
-        let entries = self.entries(browse);
-        let found = browse.matching(&entries);
-        let page = self.size.h.saturating_sub(8);
-        // Home and End are for the text being typed, if any.
-        let edges = matches!(key.code, KeyCode::Home | KeyCode::End);
-        if !(edges && !browse.query.is_empty()) && browse.list.key(key, found.len(), page) {
-            return true;
-        }
         match key.code {
             // Nowhere to go back to from there.
             KeyCode::Esc if browse.kind == BrowseKind::KnownServers && !self.signed_in => {
                 self.ask_to_quit("");
-                true
+                return true;
             }
-            KeyCode::Esc => false,
-            KeyCode::Tab => true,
-            KeyCode::Enter if key.mods.is_empty() => {
-                let chosen = found.get(browse.list.selected);
-                let Some(command) = chosen.and_then(|e| e.command.clone()) else {
+            KeyCode::Esc => return false,
+            KeyCode::Tab => return true,
+            // These are for the text being typed, if any.
+            KeyCode::Home | KeyCode::End if !browse.query.is_empty() => {}
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Enter => {
+                let shown = browse.shown.take();
+                let shown = shown.unwrap_or_else(|| browse.matching(self.entries(browse)));
+                let page = self.size.h.saturating_sub(8);
+                let moved = browse.list.key(key, shown.len(), page);
+                let chosen = shown.get(browse.list.selected);
+                let command = chosen.and_then(|e| e.command.clone());
+                browse.shown = Some(shown);
+                if moved {
                     return true;
-                };
-                self.run(command);
-                // The others stay open: there may be more to do there.
-                !matches!(
-                    browse.kind,
-                    BrowseKind::Palette
-                        | BrowseKind::Emojis
-                        | BrowseKind::Successor(_)
-                        | BrowseKind::OverrideFor(_)
-                )
-            }
-            _ => {
-                if browse.query.key(key) {
-                    browse.list = ListState::default();
                 }
-                true
+                if key.code == KeyCode::Enter && key.mods.is_empty() {
+                    let Some(command) = command else {
+                        return true;
+                    };
+                    self.run(command);
+                    // The others stay open: there may be more to do there.
+                    return !matches!(
+                        browse.kind,
+                        BrowseKind::Palette
+                            | BrowseKind::Emojis
+                            | BrowseKind::Successor(_)
+                            | BrowseKind::OverrideFor(_)
+                    );
+                }
             }
+            _ => {}
         }
+        if browse.query.key(key) {
+            browse.searched();
+        }
+        true
     }
 
     fn page_key(&mut self, page: &mut Page, key: Key) -> bool {
@@ -342,7 +357,7 @@ impl App {
                     let close = if first { "quitter" } else { "fermer" };
                     let hint = format!("↑ ↓ : choisir · Entrée : ouvrir · Échap : {close}");
                     let words = (title.as_str(), empty, hint.as_str());
-                    browse.draw(surface, area, &self.theme, words, &entries);
+                    browse.draw(surface, area, &self.theme, words, entries);
                 }
                 Dialog::Page(page) => page.draw(surface, area, &self.theme, self.pictures.pixels),
                 Dialog::Files(files) => files.draw(surface, area, &self.theme),
@@ -386,14 +401,21 @@ impl Menu {
 }
 
 impl Browse {
+    /// Something else is searched.
+    fn searched(&mut self) {
+        self.list = ListState::default();
+        self.shown = None;
+    }
+
     fn draw(
         &mut self,
         surface: &mut Surface,
         area: Rect,
         theme: &Theme,
         (title, empty, hint): (&str, &str, &str),
-        entries: &[Entry],
+        entries: Vec<Entry>,
     ) {
+        let nothing = entries.is_empty();
         let found = self.matching(entries);
         let rows = (found.len().max(1) as u16).clamp(8, 20);
         let size = Size::new(area.w.min(76), (rows + 6).min(area.h));
@@ -413,15 +435,11 @@ impl Browse {
         let room = h.saturating_sub(3);
         let window = self.list.window(found.len(), room);
         if found.is_empty() {
-            let text = if entries.is_empty() {
-                empty
-            } else {
-                "Rien de ce nom."
-            };
+            let text = if nothing { empty } else { "Rien de ce nom." };
             inside.text(0, 2, text, base.fg(theme.dim));
         }
         for (y, i) in window.enumerate() {
-            let entry = found[i];
+            let entry = &found[i];
             let y = y as u16 + 2;
             let detail = ova_term::text::width(&entry.detail) as u16;
             let detail = detail.min(w / 2);
@@ -445,6 +463,7 @@ impl Browse {
         if usize::from(w) > hint.chars().count() + place.len() + 2 {
             inside.text_right(h.saturating_sub(1), &place, base.fg(theme.dim));
         }
+        self.shown = Some(found);
     }
 }
 

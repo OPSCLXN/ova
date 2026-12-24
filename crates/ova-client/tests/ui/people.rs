@@ -135,7 +135,7 @@ pub fn temporary(what: &str) -> PathBuf {
 pub struct Person {
     pub app: App,
     events: mpsc::Receiver<AppEvent>,
-    surface: Surface,
+    pub surface: Surface,
     /// What was asked of the terminal so far.
     pub effects: Vec<Effect>,
     pub dir: PathBuf,
@@ -444,6 +444,16 @@ impl Person {
             }
         }
         self.screen();
+    }
+
+    /// The same, but nothing of it is on the screen yet.
+    pub async fn blink(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            if let Ok(Some(event)) = timeout(Duration::from_millis(20), self.events.recv()).await {
+                self.app.on_event(event);
+            }
+        }
     }
 
     pub fn files(&self) -> Paths {

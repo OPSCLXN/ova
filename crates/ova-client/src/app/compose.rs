@@ -218,18 +218,30 @@ impl Composer {
         true
     }
 
-    /// Look for suggestions for the word before the cursor.
-    pub fn suggest(&mut self, people: &[Person]) {
-        self.completion = None;
+    /// The word before the cursor, and where it is.
+    fn word(&self) -> (Range<usize>, &str) {
         let before = &self.editor.text()[..self.editor.position()];
         let start = before.rfind(|c: char| c.is_whitespace()).map_or(0, |i| {
             i + before[i..].chars().next().map_or(1, char::len_utf8)
         });
-        let word = &before[start..];
-        if self.refused == Some(start) && !word.is_empty() {
+        (start..before.len(), &before[start..])
+    }
+
+    /// Whether the word before the cursor is about someone: only then is it worth
+    /// going through everyone.
+    #[must_use]
+    pub fn names_someone(&self) -> bool {
+        self.word().1.starts_with('@')
+    }
+
+    /// Look for suggestions for the word before the cursor, among these people if it is
+    /// about someone.
+    pub fn suggest(&mut self, people: &[Person]) {
+        self.completion = None;
+        let (range, word) = self.word();
+        if self.refused == Some(range.start) && !word.is_empty() {
             return;
         }
-        self.refused = None;
         let choices: Vec<Choice> = if let Some(name) = word.strip_prefix('@') {
             let texts = people.iter().map(|p| format!("{} {}", p.handle, p.name));
             fuzzy::rank(name, texts)
@@ -251,13 +263,14 @@ impl Composer {
                 })
                 .collect()
         } else {
-            return;
+            Vec::new()
         };
         // Once written in full there is nothing left to complete.
         let done = choices.first().is_some_and(|c| c.insert == word);
+        self.refused = None;
         if !choices.is_empty() && !done {
             self.completion = Some(Completion {
-                range: start..before.len(),
+                range,
                 choices,
                 selected: 0,
             });

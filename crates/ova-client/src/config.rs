@@ -731,6 +731,6 @@ mod tests {
             short_path(&home.join("x")),
             Path::new("~").join("x").display().to_string()
         );
-        assert_eq!(short_path(Path::new("/tmp/x")), "/tmp/x");
+        assert_eq!(short_path(Path::new("/ailleurs/x")), "/ailleurs/x");
     }
 }

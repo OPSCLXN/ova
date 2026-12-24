@@ -1,6 +1,8 @@
 //! The two columns beside the messages: conversations on the left, people on the
 //! right.
 
+use std::sync::Arc;
+
 use ova_proto::{ChannelId, ChannelKind, DmId, MessageTarget, ServerId, UserId};
 use ova_term::{Attrs, Key, KeyCode, Style};
 use ova_ui::{ListState, Pane};
@@ -335,7 +337,7 @@ impl App {
     // --- People ----------------------------------------------------------
 
     /// The people of the current conversation, if it is worth listing them.
-    pub(super) fn people_here(&self) -> Vec<UserId> {
+    pub(super) fn people_here(&self) -> Arc<[UserId]> {
         match self.current {
             Some(MessageTarget::Dm(d)) => match self.model.dm(d) {
                 Some(dm) if dm.is_group => {
@@ -344,15 +346,15 @@ impl App {
                         let online = self.model.online.contains(p);
                         (!online, self.model.name_of(*p, None).to_lowercase())
                     });
-                    people
+                    people.into()
                 }
-                _ => Vec::new(),
+                _ => Arc::default(),
             },
             Some(target) => match self.model.server_of(target) {
-                Some(server) => self.ordered_members(server),
-                None => Vec::new(),
+                Some(server) => self.model.ordered_members(server),
+                None => Arc::default(),
             },
-            None => Vec::new(),
+            None => Arc::default(),
         }
     }
 

@@ -6,7 +6,8 @@
 
 use ova_net::update::Version;
 use ova_proto::{
-    ChannelKind, ClientMsg, MessageTarget, OverrideTarget, Permissions, ServerId, ServerMsg, UserId,
+    ChannelKind, ClientMsg, Member, MessageTarget, OverrideTarget, Permissions, ServerId,
+    ServerMsg, UserId,
 };
 
 use super::command::{permission_name, BrowseKind, Command, FormKind};
@@ -238,7 +239,7 @@ impl App {
         if kind.is_none_or(|k| k == '@') {
             let me = self.model.my_id();
             let mut people: Vec<_> = self.model.users.values().filter(|u| u.id != me).collect();
-            people.sort_by_key(|u| {
+            people.sort_by_cached_key(|u| {
                 (
                     !self.model.online.contains(&u.id),
                     u.display_name.to_lowercase(),
@@ -323,20 +324,6 @@ impl App {
         all
     }
 
-    /// Members, the highest first, then by name.
-    pub(super) fn ordered_members(&self, server: ServerId) -> Vec<UserId> {
-        let Some(d) = self.model.details(server) else {
-            return Vec::new();
-        };
-        let mut members: Vec<_> = d.members.iter().collect();
-        members.sort_by_cached_key(|m| {
-            let position = d.top_role(m).map_or(0, |r| r.position);
-            let name = self.model.name_of(m.user.id, Some(server)).to_lowercase();
-            (!self.model.online.contains(&m.user.id), -position, name)
-        });
-        members.into_iter().map(|m| m.user.id).collect()
-    }
-
     fn members_of(&self, s: ServerId, command: impl Fn(&Self, UserId) -> Command) -> Vec<Entry> {
         let Some(d) = self.model.details(s) else {
             return Vec::new();
@@ -374,10 +361,8 @@ impl App {
                 )
             })
         };
-        self.ordered_members(s)
-            .into_iter()
-            .filter_map(line)
-            .collect()
+        let members = self.model.ordered_members(s);
+        members.iter().filter_map(|id| line(*id)).collect()
     }
 
     fn successors(&self, s: ServerId) -> Vec<Entry> {
@@ -451,7 +436,8 @@ impl App {
             ));
         }
         for (i, r) in d.roles.iter().enumerate().rev() {
-            let people = d.members.iter().filter(|m| m.roles.contains(&r.id)).count();
+            let has = |m: &&Member| m.roles.contains(&r.id);
+            let people = d.members.values().filter(has).count();
             let editable = manage && self.above_role(s, r.position);
             let mut items = Vec::new();
             let mut add = |key, label: &str, command| {

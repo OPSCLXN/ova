@@ -59,6 +59,17 @@ jobs:
       - name: test
         run: cargo test --workspace --all-features --locked
 
+  # From a key to the screen in less than 8 ms, in the program as it is published.
+  delay:
+    name: délai des touches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+      - run: cargo test --release --locked -p ova-client --test quick -- --nocapture
+
   # The programs as they are published, and that they start on other systems.
   paquets:
     name: paquets Linux
