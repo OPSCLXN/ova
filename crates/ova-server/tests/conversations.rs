@@ -266,7 +266,16 @@ async fn groups_come_and_go() {
     };
     assert_eq!(dm.name.as_deref(), Some("Week-end"));
     assert_eq!(dm.participants.len(), 2);
-    assert_eq!(b.events(), [ServerMsg::DmOpened { dm: dm.clone() }]);
+    let here = |user| ServerMsg::Presence {
+        user,
+        presence: Presence::Online,
+    };
+    assert_eq!(
+        b.events(),
+        [ServerMsg::DmOpened { dm: dm.clone() }, here(a.id)],
+        "with who is there"
+    );
+    assert_eq!(a.events(), [here(b.id)]);
     let target = MessageTarget::Dm(dm.id);
     a.say(target, "avant carol").await;
     quiet([&mut a, &mut b, &mut c]);

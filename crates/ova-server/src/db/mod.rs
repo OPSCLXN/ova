@@ -130,7 +130,9 @@ impl Db {
         });
         match task.await {
             Ok(r) => r,
-            Err(e) => std::panic::resume_unwind(e.into_panic()),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Only when the program is ending, and whoever waits with it.
+            Err(_) => std::future::pending().await,
         }
     }
 }

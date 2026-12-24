@@ -142,6 +142,7 @@ impl Service {
             dm: self.summary(dm).await?,
         };
         self.hub.push([me.user], Some(me.conn), msg.clone());
+        self.tell_who_is_online(me.user, &[user]);
         Ok(msg)
     }
 
@@ -164,11 +165,16 @@ impl Service {
         for user in &everyone {
             self.profile(*user).await?;
         }
+        let people: Vec<UserId> = everyone.into_iter().collect();
         let dm = self
             .db
-            .create_group_dm(me.user, name, everyone.into_iter().collect())
+            .create_group_dm(me.user, name, people.clone())
             .await?;
-        self.announce_dm(me, dm).await
+        let reply = self.announce_dm(me, dm).await;
+        for user in &people {
+            self.tell_who_is_online(*user, &people);
+        }
+        reply
     }
 
     /// Tell every participant what a conversation now looks like.
@@ -230,6 +236,12 @@ impl Service {
             let others = others.iter().copied().filter(|o| *o != user);
             self.hub.push(others, None, msg);
         }
+        self.tell_who_is_online(user, others);
+    }
+
+    /// Tell `user` who among `others` is online.
+    fn tell_who_is_online(&self, user: UserId, others: &[UserId]) {
+        let online = ova_proto::Presence::Online;
         for other in self.hub.online_among(others.iter().copied()) {
             if other != user {
                 let msg = ServerMsg::Presence {

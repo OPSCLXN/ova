@@ -83,10 +83,12 @@ fn build(secret_b32: &str) -> Result<TOTP, AuthError> {
 }
 
 /// Build the `otpauth://totp/...` provisioning URI by hand (so we need no extra
-/// URL dependency); issuer and account are percent-encoded.
+/// URL dependency); issuer and account are percent-encoded. SHA-1, six digits and
+/// thirty seconds are what applications assume: not repeating it makes a smaller
+/// code to scan, which fits in more terminals.
 fn provisioning_uri(secret_b32: &str, issuer: &str, account: &str) -> String {
     format!(
-        "otpauth://totp/{issuer_enc}:{account_enc}?secret={secret_b32}&issuer={issuer_enc}&algorithm=SHA1&digits={DIGITS}&period={STEP}",
+        "otpauth://totp/{issuer_enc}:{account_enc}?secret={secret_b32}&issuer={issuer_enc}",
         issuer_enc = percent_encode(issuer),
         account_enc = percent_encode(account),
     )
@@ -132,7 +134,10 @@ mod tests {
     fn enrolment_gives_an_app_what_it_needs() {
         let setup = generate("Ova", "sano");
         assert!(setup.uri.starts_with("otpauth://totp/Ova:sano?secret="));
-        assert!(setup.uri.contains("digits=6"));
+        assert!(setup.uri.contains("&issuer=Ova"));
+        // The defaults of the format, which the link leaves unsaid.
+        assert_eq!((DIGITS, STEP), (6, 30));
+        assert!(matches!(ALGORITHM, Algorithm::SHA1));
         assert!(code_at("not valid base32!!!", 0).is_err());
     }
 

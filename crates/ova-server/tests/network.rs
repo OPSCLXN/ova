@@ -163,11 +163,15 @@ impl Wire {
         }
     }
 
+    /// Open a conversation with someone who is online.
     async fn dm(&mut self, user: u64) -> MessageTarget {
-        match self.ask(ClientMsg::OpenDm { user }).await {
+        let target = match self.ask(ClientMsg::OpenDm { user }).await {
             ServerMsg::DmOpened { dm } => MessageTarget::Dm(dm.id),
             other => panic!("{other:?}"),
-        }
+        };
+        let here = self.event().await;
+        assert!(matches!(here, ServerMsg::Presence { user: u, .. } if u == user));
+        target
     }
 
     /// How the server ends this connection.
