@@ -281,3 +281,38 @@ amis ; à regarder avant une diffusion large ou payante.
 720p envoyée en 360p : 2 ms pour la réduire, 2,7 pour la coder, 0,7 pour la décoder.
 Un écran 1440p envoyé en 1080p : 43 ms pour coder, donc 15 images/s tiennent. Avec
 8 % de pertes, plus de 440 images vues sur 450.
+
+## ADR-0036 — Caméras et écrans : ce que chaque système offre
+
+**Contexte.** Le brief nomme `nokhwa` et `scap`. `nokhwa` entraîne `paste`, abandonné
+par ses auteurs (RUSTSEC-2024-0436), que notre audit refuse ; sa partie Windows
+attend une caméra sans limite de temps et ne prépare le système que sur le premier
+fil d'exécution qui s'en sert. `scap` demande libdbus et libpipewire installées.
+
+**Décision.** Les interfaces des systèmes, par des bibliothèques qui n'ont besoin de
+rien d'installé :
+
+| | |
+|---|---|
+| Caméra, Linux | Video4Linux, par `edgefirst-v4l2` |
+| Écran, X11 | GetImage, Composite et RandR, par `x11rb` |
+| Écran, Wayland | le portail du bureau par `zbus`, les images par `kodecs-pipewire` |
+| Caméra, Windows | Media Foundation, par `windows` |
+| Écran, Windows | GDI, par `windows` |
+
+`libpipewire` et Media Foundation sont cherchées au moment de s'en servir : sans
+elles, tout le reste d'Ova fonctionne, et un message dit ce qui manque.
+
+**Vie privée.** Sous Wayland, c'est le bureau qui demande quoi montrer, à chaque
+fois : Ova ne garde aucune autorisation. Partout, une fenêtre se filme seule, sans ce
+qui passe devant, et rien ne part avant d'avoir été vu puis validé.
+
+**Conséquence.** Chercher une bibliothèque au moment de s'en servir est impossible
+dans un binaire Linux entièrement statique (musl). Le client Linux est donc publié
+sous deux formes : une pour les distributions courantes (glibc), qui fait tout, et
+une statique, qui fait tout sauf l'écran sous Wayland, et le dit.
+
+**Vérifié.** Caméra virtuelle du noyau (`vivid`) dans une machine virtuelle ; X11
+jusqu'en 4K ; Wayland avec sway et avec le compositeur de GNOME, dont le refus et
+l'arrêt depuis le bureau ; Windows sous Wine, avec un film à la place de la caméra.
+**Pas vérifié** : une vraie caméra, un vrai Windows, KDE.

@@ -121,7 +121,7 @@ where
         }
     };
     let stream = device
-        .build_input_stream(config.clone(), take, alarm(&lost), None)
+        .build_input_stream(*config, take, alarm(&lost), None)
         .map_err(|e| explain(&e))?;
     stream.play().map_err(|e| explain(&e))?;
     Ok(SoundStream::new(stream, lost))
@@ -182,7 +182,7 @@ where
         }
     };
     let stream = device
-        .build_output_stream(config.clone(), give, alarm(&lost), None)
+        .build_output_stream(*config, give, alarm(&lost), None)
         .map_err(|e| explain(&e))?;
     stream.play().map_err(|e| explain(&e))?;
     Ok(SoundStream::new(stream, lost))

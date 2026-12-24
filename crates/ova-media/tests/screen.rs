@@ -1,6 +1,6 @@
 //! A screen of the system, for real. Needs one made for tests, never the
 //! computer's own, hence ignored by default: see docs/milestones/M12-media.md.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::time::{Duration, Instant};
 

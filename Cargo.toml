@@ -121,6 +121,18 @@ x11rb = { version = "0.13", features = ["composite", "randr", "xfixes"] }
 zbus = { version = "6.8", default-features = false, features = ["tokio"] }
 kodecs-pipewire = "0.2.0"
 futures-core = "0.3"
+# Windows: screens through GDI, cameras through Media Foundation, with Microsoft's own
+# definitions.
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 cpal = { version = "0.18", default-features = false }
 # Structured logging for the server.
 tracing = "0.1"

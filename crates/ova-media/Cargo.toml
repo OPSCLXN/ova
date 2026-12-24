@@ -39,6 +39,7 @@ zbus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cpal.workspace = true
+windows.workspace = true
 
 [dev-dependencies]
 # The DoD integration test encodes a GIF in-memory to feed the real decoder.

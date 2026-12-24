@@ -7,11 +7,15 @@
 //! it, which asks for pictures one after the other: a system that is slow slows
 //! nothing else down.
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+mod gdi;
+#[cfg(any(target_os = "linux", windows))]
 mod jpeg;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+mod mf;
+#[cfg(any(target_os = "linux", windows))]
 mod mode;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod place;
 #[cfg(target_os = "linux")]
 mod v4l;
@@ -121,8 +125,27 @@ impl Sight for SystemSight {
     }
 }
 
+#[cfg(windows)]
+impl Sight for SystemSight {
+    fn cameras(&self) -> Result<Vec<Device>, MediaError> {
+        mf::cameras()
+    }
+
+    fn screens(&self) -> Result<Vec<Device>, MediaError> {
+        Ok(gdi::screens())
+    }
+
+    fn film_camera(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+        mf::film(id, wish)
+    }
+
+    fn film_screen(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+        gdi::film(id, wish)
+    }
+}
+
 /// Elsewhere, nothing can be seen.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Sight for SystemSight {
     fn cameras(&self) -> Result<Vec<Device>, MediaError> {
         Ok(Vec::new())
