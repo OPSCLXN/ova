@@ -70,6 +70,9 @@ quinn = { version = "0.11", default-features = false, features = [
     "runtime-tokio",
     "rustls-ring",
 ] }
+# Its protocol half, for the one thing quinn does not re-export: connection ids
+# that stay recognisable when the server restarts.
+quinn-proto = { version = "0.11", default-features = false }
 # Zero-copy byte buffer — quinn's datagram API takes/returns `bytes::Bytes`.
 # Rented (§0); already in the tree transitively via quinn.
 bytes = "1"
@@ -100,6 +103,22 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # playback pipeline (frame queue, clock, A/V sync) around it. The FFmpeg video
 # backend is a feature-gated seam added when native libs are available (ADR-0028).
 gif = "0.13"
+# Pictures: decoders only, for the formats people send.
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
+# The same format, edited in place: the user's comments survive.
+toml_edit = { version = "0.22", features = ["serde"] }
+# Where each system keeps configuration, data, cache and downloads.
+dirs = "7"
+# Local time, from the system's time zone.
+jiff = "1.1"
+# QR codes for two-factor enrolment (encoding only, drawn by us).
+qrcode = { version = "0.14", default-features = false }
 # Unicode character tables: grapheme clusters and their width in cells.
 unicode-segmentation = "1.12"
 unicode-width = "0.2"

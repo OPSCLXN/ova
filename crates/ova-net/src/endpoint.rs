@@ -17,12 +17,14 @@ use crate::connection::{CloseCode, Connection};
 use crate::tls::{self, Fingerprint, Identity, Trust};
 use crate::{NetError, ServerAddr};
 
-/// A connection with no traffic at all for this long is considered dead.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection with no traffic at all for this long is considered dead. Short,
+/// because coming back is quick and a user should soon know they are talking to
+/// nobody.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The client sends something at least this often, which keeps the connection —
-/// and the hole in any NAT on the way — open.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// and the hole in any NAT on the way — open. Three may be lost in a row.
+const KEEP_ALIVE: Duration = Duration::from_millis(3500);
 
 /// Time allowed for a handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,7 +69,14 @@ impl Server {
         // One control stream, and no data stream until the peer has logged in
         // (see `Connection::allow_data_streams`).
         config.transport_config(Arc::new(transport(None, 0, 1)));
-        let endpoint = quinn::Endpoint::server(config, addr)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| std::io::Error::other("no async runtime found"))?;
+        let endpoint = quinn::Endpoint::new(
+            tls::lasting_endpoint(id)?,
+            Some(config),
+            std::net::UdpSocket::bind(addr)?,
+            runtime,
+        )?;
         Ok(Self { endpoint })
     }
 

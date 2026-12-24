@@ -165,6 +165,41 @@ pub fn self_signed(subject_alt_names: Vec<String>) -> Result<Identity, NetError>
     Ok(Identity { cert_der, key_der })
 }
 
+/// So many derived bytes.
+struct Bytes(usize);
+
+impl ring::hkdf::KeyType for Bytes {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// Endpoint settings that survive a restart of the server, so that it can tell
+/// the clients of its previous life at once that their connection is gone (a
+/// "stateless reset", RFC 9000 §10.3) instead of leaving them to wait for a
+/// timeout. Both keys come from the private key: there is nothing more to keep,
+/// and nobody else can forge such a notice.
+///
+/// # Errors
+/// If the keys cannot be derived.
+pub(crate) fn lasting_endpoint(id: &Identity) -> Result<quinn::EndpointConfig, NetError> {
+    let failed = |_| NetError::Tls("key derivation failed".into());
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"ova endpoint v1");
+    let secret = salt.extract(id.key_der.secret_der());
+    let reset = secret
+        .expand(&[b"reset tokens"], ring::hmac::HMAC_SHA256)
+        .map_err(failed)?;
+    let mut config = quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::from(reset)));
+    let mut ids = [0u8; 8];
+    secret
+        .expand(&[b"connection ids"], Bytes(ids.len()))
+        .and_then(|k| k.fill(&mut ids))
+        .map_err(failed)?;
+    let ids = u64::from_le_bytes(ids);
+    config.cid_generator(move || Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(ids)));
+    Ok(config)
+}
+
 /// Build the TLS side of a server presenting `id`'s certificate.
 ///
 /// Early data (0-RTT) is accepted, with sessions kept **in memory and usable

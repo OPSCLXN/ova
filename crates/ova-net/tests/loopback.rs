@@ -149,6 +149,43 @@ async fn a_restarted_server_rejects_early_data_cleanly() {
     assert_eq!(ctrl.recv().await.unwrap().unwrap(), b"REVENU");
 }
 
+/// Without a word: everything the first server was made of goes at once, as when
+/// the program is killed.
+#[test]
+fn a_killed_server_is_noticed_as_soon_as_it_is_back() {
+    let runtime = || {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        b.worker_threads(2).enable_all().build().unwrap()
+    };
+    let (first, main) = (runtime(), runtime());
+    let (server, id, addr) = first.block_on(async { server() });
+    let local = server.local_addr().unwrap();
+    let client = main.block_on(async { Client::new(id.fingerprint()).unwrap() });
+    let _alive = first.block_on(async { echo_server(server) });
+    let conn = main.block_on(async {
+        let conn = client.connect(&addr).await.unwrap().connection;
+        let mut ctrl = conn.open_control().await.unwrap();
+        ctrl.send(b"la").await.unwrap();
+        assert_eq!(ctrl.recv().await.unwrap().unwrap(), b"LA");
+        conn
+    });
+    first.shutdown_timeout(Duration::from_secs(2));
+    main.block_on(async {
+        let reborn = loop {
+            match Server::bind(local, &id) {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let _alive = echo_server(reborn);
+        // Well before the connection would have been given up for dead.
+        timeout(Duration::from_secs(8), conn.closed())
+            .await
+            .expect("told that the connection is gone");
+        client.connect(&addr).await.unwrap();
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn files_and_datagrams_travel_beside_the_control_stream() {
     let (server, id, addr) = server();
