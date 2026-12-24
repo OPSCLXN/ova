@@ -1,138 +1,218 @@
-//! The Ova server binary.
-//!
-//! A single dev-friendly process: it persists its master key and self-signed
-//! TLS identity under a state directory (so clients keep the same pin across
-//! restarts), opens the SQLite database, and serves QUIC until Ctrl-C.
-//!
-//! Configuration is by environment variable, all optional:
-//! - `OVA_ADDR`           — listen address (default `0.0.0.0:25565`)
-//! - `OVA_STATE_DIR`      — key/cert/db directory (default `./ova-state`)
-//! - `OVA_DB`             — database path (default `<state>/ova.db`)
-//! - `OVA_ISSUER`         — TOTP issuer label (default `Ova`)
-//! - `OVA_REQUIRE_EMAIL`  — require email verification before login (default on)
-//! - `RUST_LOG`           — tracing filter (default `info`)
+//! The Ova server binary: configuration, startup, and the operator's commands.
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-
-use ova_auth::SecretKey;
-use ova_net::{tls, Server};
-use ova_server::{serve, Db, DevMailer, Hub, Mailer, ServerError, Service};
-use ova_store::BlobStore;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
+
+use ova_net::{Server, ServerAddr};
+use ova_server::config::{Config, VARIABLES};
+use ova_server::mail::{LogMailer, Mail, MailKind, Mailer, Smtp, SmtpMailer};
+use ova_server::state::{Keys, StateLock};
+use ova_server::{admin::Admin, serve, Db, ServerError, Service};
+use ova_store::BlobStore;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), ServerError> {
+const USAGE: &str = "\
+ova-server — le serveur d'Ova
+
+  ova-server                        démarrer le serveur
+  ova-server lien                   afficher le lien à donner aux utilisateurs
+  ova-server test-mail <adresse>    vérifier l'envoi d'e-mails
+  ova-server sauvegarde <fichier>   copier la base de données, même en service
+  ova-server verifier <adresse>     activer un compte sans passer par l'e-mail
+  ova-server code <adresse>         créer un code de réinitialisation du mot de passe
+  ova-server sans-2fa <adresse>     désactiver la double authentification d'un compte
+  ova-server version
+
+Réglages, par variables d'environnement (toutes facultatives) :
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("ova-server : {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(command(&args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ova-server : {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn command(args: &[&str]) -> Result<(), ServerError> {
+    match args {
+        ["version" | "--version" | "-V"] => {
+            println!("ova-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["help" | "aide" | "--help" | "-h"] => {
+            print!("{USAGE}");
+            for (name, meaning) in VARIABLES {
+                println!("  {name:<24}{meaning}");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let config = Config::from_env().map_err(ServerError::Other)?;
+    match args {
+        [] => run(config).await,
+        ["lien"] => {
+            let keys = Keys::load_or_create(&config.state_dir)?;
+            println!("{}", link(&config, &keys));
+            Ok(())
+        }
+        ["test-mail", to] => test_mail(&config, to).await,
+        ["sauvegarde", file] => {
+            let file = PathBuf::from(file);
+            admin(&config)?.backup(file.clone()).await?;
+            println!("Base copiée dans {}.", file.display());
+            println!(
+                "Sauvegardez aussi {} : sans ses clés, la copie ne suffit pas, et il contient \
+                 les fichiers joints.",
+                config.state_dir.display()
+            );
+            Ok(())
+        }
+        ["verifier", email] => {
+            let handle = admin(&config)?.verify_email(email).await?;
+            println!("Le compte @{handle} est activé.");
+            Ok(())
+        }
+        ["code", email] => {
+            let code = admin(&config)?.reset_code(email).await?;
+            println!("{code}");
+            println!(
+                "Valable 30 minutes, dans « mot de passe oublié ». Assurez-vous de le donner au \
+                 propriétaire du compte."
+            );
+            Ok(())
+        }
+        ["sans-2fa", email] => {
+            let handle = admin(&config)?.disable_second_factor(email).await?;
+            println!("Le compte @{handle} n'a plus de double authentification.");
+            Ok(())
+        }
+        _ => Err(ServerError::Other(
+            "commande inconnue ou incomplète (voir : ova-server help)".into(),
+        )),
+    }
+}
+
+fn admin(config: &Config) -> Result<Admin, ServerError> {
+    if !config.db.is_file() {
+        return Err(ServerError::Other(format!(
+            "pas de base de données dans {} (OVA_STATE_DIR ou OVA_DB)",
+            config.db.display()
+        )));
+    }
+    let keys = Keys::load_or_create(&config.state_dir)?;
+    Ok(Admin::new(Db::open(&config.db)?, keys.master))
+}
+
+/// What users paste into their client.
+fn link(config: &Config, keys: &Keys) -> String {
+    let host = match &config.public_host {
+        Some(host) => host.clone(),
+        None if !config.addr.ip().is_unspecified() => config.addr.ip().to_string(),
+        None => "ADRESSE-DU-SERVEUR".to_string(),
+    };
+    let mut addr = ServerAddr::new(host, config.addr.port());
+    addr.fingerprint = Some(keys.identity.fingerprint());
+    addr.link()
+}
+
+async fn test_mail(config: &Config, to: &str) -> Result<(), ServerError> {
+    let Some(smtp) = &config.smtp else {
+        return Err(ServerError::Other(
+            "aucun serveur d'e-mail configuré : définissez OVA_SMTP_HOST".into(),
+        ));
+    };
+    let smtp = Smtp::new(smtp, &config.settings.name).map_err(ServerError::Other)?;
+    let mail = Mail {
+        to: to.to_string(),
+        kind: MailKind::Test,
+    };
+    smtp.deliver(&mail)
+        .await
+        .map_err(|(why, _)| ServerError::Other(format!("envoi impossible : {why}")))?;
+    println!("Le serveur d'e-mail a accepté le message pour {to}.");
+    Ok(())
+}
+
+async fn run(config: Config) -> Result<(), ServerError> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-
-    let addr: SocketAddr = env_or("OVA_ADDR", "0.0.0.0:25565")
-        .parse()
-        .map_err(|e| ServerError::Other(format!("OVA_ADDR invalide: {e}")))?;
-    let state_dir = PathBuf::from(env_or("OVA_STATE_DIR", "./ova-state"));
-    let db_path = std::env::var("OVA_DB")
-        .unwrap_or_else(|_| state_dir.join("ova.db").to_string_lossy().into_owned());
-    let issuer = env_or("OVA_ISSUER", "Ova");
-    let require_verification = parse_bool(
-        &std::env::var("OVA_REQUIRE_EMAIL").unwrap_or_default(),
-        true,
-    );
-
-    std::fs::create_dir_all(&state_dir)?;
-
-    let key = load_or_create_key(&state_dir.join("master.key"))?;
-    let identity = load_or_create_identity(&state_dir)?;
-    let db = Db::open(&db_path)?;
-    let hub = Arc::new(Hub::new());
-    let mailer: Arc<dyn Mailer> = Arc::new(DevMailer::new());
-    let store = BlobStore::open(state_dir.join("blobs"))?;
-    let service = Service::new(
-        db,
-        hub,
-        mailer,
-        store,
-        key,
-        issuer.as_str(),
-        require_verification,
-    );
-
-    let server = Server::bind(addr, &identity)?;
-    let local = server.local_addr()?;
-    tracing::info!(
-        %local,
-        require_email = require_verification,
-        pin = %state_dir.join("cert.der").display(),
-        "Ova server listening (QUIC); clients pin the certificate DER"
-    );
-
-    tokio::select! {
-        () = serve(server, service) => {}
-        r = tokio::signal::ctrl_c() => {
-            if let Err(e) = r {
-                tracing::warn!("signal error: {e}");
-            }
-            tracing::info!("shutting down");
+    let _lock = StateLock::acquire(&config.state_dir)?;
+    let keys = Keys::load_or_create(&config.state_dir)?;
+    let db = Db::open(&config.db)?;
+    let store = BlobStore::with_limit(config.state_dir.join("blobs"), config.storage_limit)?;
+    let mailer: Arc<dyn Mailer> = match &config.smtp {
+        Some(smtp) => {
+            let smtp = Smtp::new(smtp, &config.settings.name).map_err(ServerError::Other)?;
+            Arc::new(SmtpMailer::start(smtp))
         }
+        None => Arc::new(LogMailer::new()),
+    };
+    let server = Server::bind(config.addr, &keys.identity)?;
+
+    tracing::info!(
+        "{} {} écoute sur {} (QUIC, donc UDP)",
+        config.settings.name,
+        env!("CARGO_PKG_VERSION"),
+        server.local_addr()?
+    );
+    tracing::info!("lien à donner aux utilisateurs : {}", link(&config, &keys));
+    if config.public_host.is_none() && config.addr.ip().is_unspecified() {
+        tracing::info!("(définissez OVA_PUBLIC_HOST pour y faire figurer la bonne adresse)");
     }
+    if config.smtp.is_none() {
+        tracing::warn!(
+            "aucun serveur d'e-mail : les codes de réinitialisation iront dans ce journal"
+        );
+    }
+    let service = Service::new(db, store, mailer, keys.master, config.settings);
+    serve(server, service, config.capacity, stop_signal()).await;
+    tracing::info!("arrêté");
     Ok(())
 }
 
-/// An environment variable or a default.
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-/// Parse a boolean-ish env value, with a default for empty/unset.
-fn parse_bool(value: &str, default: bool) -> bool {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" => default,
-        "0" | "false" | "no" | "off" => false,
-        _ => true,
-    }
-}
-
-/// Load the 32-byte master key, creating it (with tight permissions) if absent.
-fn load_or_create_key(path: &Path) -> Result<SecretKey, ServerError> {
-    if let Ok(bytes) = std::fs::read(path) {
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| ServerError::Other(format!("clé maître corrompue: {}", path.display())))?;
-        return Ok(SecretKey::from_bytes(arr));
-    }
-    let key = SecretKey::generate();
-    write_private(path, &key.to_bytes())?;
-    tracing::info!(path = %path.display(), "generated new master key");
-    Ok(key)
-}
-
-/// Load the TLS identity from `cert.der` + `key.der`, creating a fresh
-/// self-signed one if either is missing.
-fn load_or_create_identity(state_dir: &Path) -> Result<tls::DevIdentity, ServerError> {
-    let cert_path = state_dir.join("cert.der");
-    let key_path = state_dir.join("key.der");
-    if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-        return Ok(tls::DevIdentity::from_der(cert, key));
-    }
-    let id = tls::self_signed(vec!["localhost".to_string()])?;
-    std::fs::write(&cert_path, id.pin())?;
-    write_private(&key_path, &id.key_der_bytes())?;
-    tracing::info!(cert = %cert_path.display(), "generated new self-signed TLS identity");
-    Ok(id)
-}
-
-/// Write `bytes` to `path`, restricting to owner-only where the OS supports it.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ServerError> {
-    std::fs::write(path, bytes)?;
+/// Resolves when the operating system or the operator asks the server to stop.
+async fn stop_signal() {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
     }
-    Ok(())
 }

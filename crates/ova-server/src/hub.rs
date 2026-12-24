@@ -1,27 +1,158 @@
-//! In-memory presence and message routing (hot state, PLAN.md §8).
+//! Live connections: how the rest of the server reaches them.
 //!
-//! Maps live connections to users and back, so a message can be pushed to all
-//! of a user's connections, and so presence (online ⇔ at least one live
-//! connection) can be derived without touching the database. Outbound delivery
-//! uses a **bounded** per-connection channel: if a consumer falls too far
-//! behind, the push is dropped rather than letting memory grow unbounded — the
-//! message is still persisted, so the client recovers it from history on
-//! reconnect.
+//! A [`Link`] is the sending end of one connection — messages, media, file
+//! transfers, and the order to close — whatever carries it: QUIC in production,
+//! plain channels in tests. The [`Hub`] knows which user is behind which link,
+//! which is also what presence is: online means at least one link.
+//!
+//! Queues are bounded. A client too slow to drain its **messages** is
+//! disconnected rather than left with a silent hole in its state: it reconnects
+//! and resynchronises. **Media** is simply dropped; late audio is useless.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use ova_proto::{ServerMsg, UserId};
-use tokio::sync::mpsc::Sender;
+use bytes::Bytes;
+use ova_net::CloseCode;
+use ova_proto::{ServerMsg, SessionId, Ticket, UserId};
+use tokio::sync::{mpsc, watch};
 
 /// A unique id for one live connection.
 pub type ConnId = u64;
 
-/// The bounded outbound channel to one connection's writer task.
-pub type Outbox = Sender<ServerMsg>;
+/// Messages queued towards one client before it is considered stuck.
+const OUTBOX_CAPACITY: usize = 1024;
 
-/// Capacity of a connection's outbound queue before pushes are dropped.
-pub const OUTBOX_CAPACITY: usize = 1024;
+/// Media datagrams queued towards one client.
+const MEDIA_CAPACITY: usize = 256;
+
+/// File downloads queued towards one client.
+const DOWNLOAD_CAPACITY: usize = 16;
+
+/// How long a reply may wait for room before the client is considered stuck.
+const REPLY_PATIENCE: Duration = Duration::from_secs(20);
+
+/// A message on its way to a client. Shared, because an event often goes to
+/// hundreds of them.
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    /// The request it answers, if any.
+    pub re: Option<u32>,
+    /// The message.
+    pub msg: Arc<ServerMsg>,
+}
+
+/// A file to stream to a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    /// The ticket announced to the client.
+    pub ticket: Ticket,
+    /// The blob to send.
+    pub hash: String,
+}
+
+/// The sending end of one connection.
+#[derive(Debug, Clone)]
+pub struct Link {
+    id: ConnId,
+    messages: mpsc::Sender<Outgoing>,
+    media: mpsc::Sender<Bytes>,
+    downloads: mpsc::Sender<Download>,
+    close: Arc<watch::Sender<Option<CloseCode>>>,
+}
+
+/// The receiving end of a [`Link`], drained by whatever carries the connection.
+#[derive(Debug)]
+pub struct LinkEnd {
+    /// Messages to send, in order.
+    pub messages: mpsc::Receiver<Outgoing>,
+    /// Media datagrams to send.
+    pub media: mpsc::Receiver<Bytes>,
+    /// Files to stream.
+    pub downloads: mpsc::Receiver<Download>,
+    /// Set when the connection must be closed.
+    pub close: watch::Receiver<Option<CloseCode>>,
+}
+
+impl Link {
+    /// A link for connection `id`, and its receiving end.
+    #[must_use]
+    pub fn new(id: ConnId) -> (Self, LinkEnd) {
+        let (messages, messages_rx) = mpsc::channel(OUTBOX_CAPACITY);
+        let (media, media_rx) = mpsc::channel(MEDIA_CAPACITY);
+        let (downloads, downloads_rx) = mpsc::channel(DOWNLOAD_CAPACITY);
+        let (close, close_rx) = watch::channel(None);
+        (
+            Self {
+                id,
+                messages,
+                media,
+                downloads,
+                close: Arc::new(close),
+            },
+            LinkEnd {
+                messages: messages_rx,
+                media: media_rx,
+                downloads: downloads_rx,
+                close: close_rx,
+            },
+        )
+    }
+
+    /// The connection's id.
+    #[must_use]
+    pub fn id(&self) -> ConnId {
+        self.id
+    }
+
+    /// Send an event. Never waits: a client that lets its queue fill up is
+    /// disconnected.
+    pub fn push(&self, msg: &Arc<ServerMsg>) {
+        let out = Outgoing {
+            re: None,
+            msg: msg.clone(),
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.messages.try_send(out) {
+            tracing::info!(conn = self.id, "client trop lent, déconnecté");
+            self.close(CloseCode::Lagging);
+        }
+    }
+
+    /// Answer request `re`, waiting for room if need be — which also slows down
+    /// a client that asks faster than it reads.
+    pub async fn reply(&self, re: u32, msg: ServerMsg) {
+        let out = Outgoing {
+            re: Some(re),
+            msg: Arc::new(msg),
+        };
+        let sent = self.messages.send_timeout(out, REPLY_PATIENCE).await;
+        if let Err(mpsc::error::SendTimeoutError::Timeout(_)) = sent {
+            self.close(CloseCode::Lagging);
+        }
+    }
+
+    /// Forward a media datagram, or drop it if the client is behind.
+    pub fn send_media(&self, datagram: Bytes) -> bool {
+        self.media.try_send(datagram).is_ok()
+    }
+
+    /// Queue a file; `false` if too many are waiting already.
+    pub fn send_file(&self, download: Download) -> bool {
+        self.downloads.try_send(download).is_ok()
+    }
+
+    /// Ask for the connection to be closed. The first reason given stands.
+    pub fn close(&self, code: CloseCode) {
+        self.close.send_if_modified(|c| {
+            let first = c.is_none();
+            if first {
+                *c = Some(code);
+            }
+            first
+        });
+    }
+}
 
 /// The live-connection registry.
 #[derive(Debug, Default)]
@@ -31,8 +162,15 @@ pub struct Hub {
 
 #[derive(Debug, Default)]
 struct Inner {
-    conns: HashMap<ConnId, (UserId, Outbox)>,
-    by_user: HashMap<UserId, HashSet<ConnId>>,
+    conns: HashMap<ConnId, Online>,
+    by_user: HashMap<UserId, Vec<ConnId>>,
+}
+
+#[derive(Debug)]
+struct Online {
+    user: UserId,
+    session: SessionId,
+    link: Link,
 }
 
 impl Hub {
@@ -42,57 +180,102 @@ impl Hub {
         Self::default()
     }
 
-    /// Register a live connection. Returns `true` if the user was previously
-    /// offline (so the caller should broadcast that they came online).
-    pub fn register(&self, conn: ConnId, user: UserId, tx: Outbox) -> bool {
-        let mut g = self.inner.lock().expect("hub poisoned");
-        g.conns.insert(conn, (user, tx));
-        let set = g.by_user.entry(user).or_default();
-        let was_offline = set.is_empty();
-        set.insert(conn);
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Register an authenticated connection. Returns `true` if the user was
+    /// offline until now.
+    pub fn register(&self, link: Link, user: UserId, session: SessionId) -> bool {
+        let mut g = self.lock();
+        let conns = g.by_user.entry(user).or_default();
+        let was_offline = conns.is_empty();
+        conns.push(link.id);
+        g.conns.insert(
+            link.id,
+            Online {
+                user,
+                session,
+                link,
+            },
+        );
         was_offline
     }
 
-    /// Remove a connection. Returns `(user, now_offline)` if it was registered.
-    pub fn unregister(&self, conn: ConnId) -> Option<(UserId, bool)> {
-        let mut g = self.inner.lock().expect("hub poisoned");
-        let (user, _) = g.conns.remove(&conn)?;
-        let now_offline = match g.by_user.get_mut(&user) {
-            Some(set) => {
-                set.remove(&conn);
-                set.is_empty()
-            }
-            None => true,
-        };
-        if now_offline {
+    /// Remove a connection. Returns the user if this was their last one.
+    pub fn unregister(&self, conn: ConnId) -> Option<UserId> {
+        let mut g = self.lock();
+        let user = g.conns.remove(&conn)?.user;
+        let conns = g.by_user.get_mut(&user)?;
+        conns.retain(|c| *c != conn);
+        if conns.is_empty() {
             g.by_user.remove(&user);
+            return Some(user);
         }
-        Some((user, now_offline))
+        None
     }
 
     /// Whether a user has any live connection.
     #[must_use]
     pub fn is_online(&self, user: UserId) -> bool {
-        let g = self.inner.lock().expect("hub poisoned");
-        g.by_user.get(&user).is_some_and(|s| !s.is_empty())
+        self.lock().by_user.contains_key(&user)
     }
 
-    /// Push a message to every live connection of `user` (bounded; drops on a
-    /// full queue). Returns the number of connections it reached.
-    pub fn send_to_user(&self, user: UserId, msg: &ServerMsg) -> usize {
-        let g = self.inner.lock().expect("hub poisoned");
-        let Some(set) = g.by_user.get(&user) else {
-            return 0;
-        };
-        let mut delivered = 0;
-        for conn in set {
-            if let Some((_, tx)) = g.conns.get(conn) {
-                if tx.try_send(msg.clone()).is_ok() {
-                    delivered += 1;
+    /// Those of `users` who are online.
+    pub fn online_among(&self, users: impl IntoIterator<Item = UserId>) -> Vec<UserId> {
+        let g = self.lock();
+        users
+            .into_iter()
+            .filter(|u| g.by_user.contains_key(u))
+            .collect()
+    }
+
+    /// How many connections are authenticated, and how many users they are.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        let g = self.lock();
+        (g.conns.len(), g.by_user.len())
+    }
+
+    /// Send an event to every connection of each of `users`, except `except`
+    /// (typically the one whose request caused the event, which gets a reply
+    /// instead).
+    pub fn push(
+        &self,
+        users: impl IntoIterator<Item = UserId>,
+        except: Option<ConnId>,
+        msg: ServerMsg,
+    ) {
+        let msg = Arc::new(msg);
+        let g = self.lock();
+        for user in users {
+            for conn in g.by_user.get(&user).into_iter().flatten() {
+                if Some(*conn) != except {
+                    if let Some(online) = g.conns.get(conn) {
+                        online.link.push(&msg);
+                    }
                 }
             }
         }
-        delivered
+    }
+
+    /// Close every authenticated connection.
+    pub fn close_all(&self, code: CloseCode) {
+        for online in self.lock().conns.values() {
+            online.link.close(code);
+        }
+    }
+
+    /// Disconnect whoever is using one of `sessions`, telling them why.
+    pub fn end_sessions(&self, sessions: &[SessionId]) {
+        let g = self.lock();
+        let bye = Arc::new(ServerMsg::SessionEnded);
+        for online in g.conns.values() {
+            if sessions.contains(&online.session) {
+                online.link.push(&bye);
+                online.link.close(CloseCode::SessionEnded);
+            }
+        }
     }
 }
 
@@ -100,34 +283,62 @@ impl Hub {
 mod tests {
     use super::*;
 
-    fn chan() -> Outbox {
-        tokio::sync::mpsc::channel(OUTBOX_CAPACITY).0
-    }
-
     #[test]
-    fn presence_tracks_connection_count() {
+    fn presence_follows_the_first_and_last_connection() {
         let hub = Hub::new();
-        assert!(!hub.is_online(1));
-        assert!(hub.register(1, 1, chan()), "first conn → came online");
-        assert!(!hub.register(2, 1, chan()), "second conn → already online");
-        assert!(hub.is_online(1));
-
-        // One of two closes → still online.
-        assert_eq!(hub.unregister(1), Some((1, false)));
-        assert!(hub.is_online(1));
-        // Last closes → now offline.
-        assert_eq!(hub.unregister(2), Some((1, true)));
-        assert!(!hub.is_online(1));
+        let ((a, _ea), (b, _eb)) = (Link::new(1), Link::new(2));
+        assert!(!hub.is_online(7));
+        assert!(hub.register(a, 7, 100), "first connection → came online");
+        assert!(!hub.register(b, 7, 101), "second → already online");
+        assert_eq!(hub.unregister(1), None);
+        assert!(hub.is_online(7));
+        assert_eq!(hub.unregister(2), Some(7));
+        assert!(!hub.is_online(7));
         assert_eq!(hub.unregister(99), None);
     }
 
-    #[tokio::test]
-    async fn send_to_user_reaches_live_connections() {
+    #[test]
+    fn events_reach_every_device_but_the_one_excluded() {
         let hub = Hub::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(OUTBOX_CAPACITY);
-        hub.register(1, 7, tx);
-        assert_eq!(hub.send_to_user(7, &ServerMsg::Pong), 1);
-        assert_eq!(hub.send_to_user(8, &ServerMsg::Pong), 0);
-        assert!(matches!(rx.recv().await, Some(ServerMsg::Pong)));
+        let ((a, mut ea), (b, mut eb)) = (Link::new(1), Link::new(2));
+        hub.register(a, 7, 100);
+        hub.register(b, 7, 101);
+        hub.push([7, 8], Some(1), ServerMsg::Pong);
+        assert!(ea.messages.try_recv().is_err());
+        let got = eb.messages.try_recv().unwrap();
+        assert_eq!((got.re, &*got.msg), (None, &ServerMsg::Pong));
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_is_disconnected() {
+        let (link, end) = Link::new(1);
+        let msg = Arc::new(ServerMsg::Pong);
+        for _ in 0..OUTBOX_CAPACITY {
+            link.push(&msg);
+        }
+        assert_eq!(*end.close.borrow(), None);
+        link.push(&msg);
+        assert_eq!(*end.close.borrow(), Some(CloseCode::Lagging));
+        link.close(CloseCode::Shutdown);
+        assert_eq!(
+            *end.close.borrow(),
+            Some(CloseCode::Lagging),
+            "the first reason stands"
+        );
+    }
+
+    #[test]
+    fn ending_a_session_only_closes_that_session() {
+        let hub = Hub::new();
+        let ((a, mut ea), (b, eb)) = (Link::new(1), Link::new(2));
+        hub.register(a, 7, 100);
+        hub.register(b, 7, 101);
+        hub.end_sessions(&[100]);
+        assert_eq!(*ea.close.borrow(), Some(CloseCode::SessionEnded));
+        assert_eq!(
+            *ea.messages.try_recv().unwrap().msg,
+            ServerMsg::SessionEnded
+        );
+        assert_eq!(*eb.close.borrow(), None);
     }
 }

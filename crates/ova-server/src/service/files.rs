@@ -1,0 +1,280 @@
+//! Attachments: offering, proving, uploading, downloading.
+//!
+//! The control stream only carries intentions; content travels on its own data
+//! streams, each opened by a one-shot ticket. An upload is verified as it
+//! arrives, and only what a connection has itself uploaded — or proven it holds
+//! — can be attached to its messages.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ova_net::DataReader;
+use ova_proto::{ErrorCode, MessageId, ServerMsg, Ticket, MAX_INLINE_ATTACHMENT};
+use ova_store::{BlobStore, BlobWriter, Challenge, StoreError};
+use tokio::sync::mpsc;
+
+use super::{fail, internal, limited, ConnState, Fail, Reply, Service};
+use crate::hub::{Download, Link};
+
+/// Uploads one connection may have been granted at once.
+const MAX_PENDING: usize = 20;
+
+/// Files one connection may hold ready to attach.
+const MAX_READY: usize = 200;
+
+/// An upload that sends nothing for this long is abandoned.
+const STALLED: Duration = Duration::from_secs(60);
+
+/// A connection's file transfers.
+#[derive(Debug, Default)]
+pub struct ConnFiles {
+    inner: Mutex<Files>,
+}
+
+#[derive(Debug, Default)]
+struct Files {
+    last_ticket: Ticket,
+    /// Uploads granted and not started: hash and size.
+    granted: HashMap<Ticket, (String, u64)>,
+    /// Possession challenges awaiting their answer.
+    challenges: HashMap<String, Challenge>,
+    /// Content received or proven.
+    ready: HashSet<String>,
+}
+
+impl ConnFiles {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Files> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the connection may attach this content.
+    pub(super) fn is_ready(&self, hash: &str) -> bool {
+        self.lock().ready.contains(hash)
+    }
+
+    fn set_ready(&self, hash: String) {
+        let mut g = self.lock();
+        if g.ready.len() >= MAX_READY {
+            g.ready.clear(); // the client offers again what it still needs
+        }
+        g.ready.insert(hash);
+    }
+
+    fn next_ticket(&self) -> Ticket {
+        let mut g = self.lock();
+        g.last_ticket += 1;
+        g.last_ticket
+    }
+
+    fn grant(&self, hash: String, size: u64) -> Result<Ticket, Fail> {
+        let ticket = self.next_ticket();
+        let mut g = self.lock();
+        // Asking twice for the same file replaces the first grant.
+        g.granted.retain(|_, (h, _)| *h != hash);
+        if g.granted.len() >= MAX_PENDING {
+            return Err(fail(
+                ErrorCode::RateLimited,
+                "trop d'envois de fichiers à la fois",
+            ));
+        }
+        g.granted.insert(ticket, (hash, size));
+        Ok(ticket)
+    }
+
+    fn take_grant(&self, ticket: Ticket) -> Option<(String, u64)> {
+        self.lock().granted.remove(&ticket)
+    }
+
+    fn take_grant_for(&self, hash: &str, size: u64) -> bool {
+        let mut g = self.lock();
+        let before = g.granted.len();
+        g.granted
+            .retain(|_, (h, s)| (h.as_str(), *s) != (hash, size));
+        g.granted.len() < before
+    }
+}
+
+impl Service {
+    pub(super) fn attach_offer(&self, st: &ConnState, hash: String, size: u64) -> Reply {
+        let me = st.caller()?;
+        limited(self.limits.uploads.take(&me.user))?;
+        if !BlobStore::is_valid_hash(&hash) {
+            return Err(StoreError::InvalidHash(String::new()).into());
+        }
+        if size == 0 {
+            return Err(fail(ErrorCode::Invalid, "ce fichier est vide"));
+        }
+        let max = self.settings.max_attachment_bytes;
+        if size > max {
+            return Err(fail(
+                ErrorCode::TooLarge,
+                format!("fichier trop volumineux ({} Mo au plus)", max >> 20),
+            ));
+        }
+        if st.files.is_ready(&hash) && self.store.exists(&hash) {
+            return Ok(ServerMsg::AttachReady { hash });
+        }
+        match self.store.issue_challenge(&hash) {
+            Ok(challenge) => {
+                let mut g = st.files.lock();
+                if g.challenges.len() >= MAX_PENDING {
+                    g.challenges.clear();
+                }
+                g.challenges.insert(hash.clone(), challenge);
+                Ok(ServerMsg::AttachChallenge {
+                    hash,
+                    offset: challenge.offset,
+                    len: challenge.len,
+                })
+            }
+            Err(StoreError::NotFound(_)) => {
+                let ticket = st.files.grant(hash.clone(), size)?;
+                Ok(ServerMsg::AttachNeedUpload { hash, ticket })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn attach_proof(&self, st: &ConnState, hash: String, window: &[u8]) -> Reply {
+        st.caller()?;
+        // One try per challenge: a wrong answer means starting over.
+        let challenge = st.files.lock().challenges.remove(&hash);
+        match challenge {
+            Some(c) if self.store.verify_possession(&hash, c, window) => {
+                self.store.touch(&hash)?;
+                st.files.set_ready(hash.clone());
+                Ok(ServerMsg::AttachReady { hash })
+            }
+            _ => Err(fail(
+                ErrorCode::Forbidden,
+                "le fichier a changé pendant l'envoi : recommencez",
+            )),
+        }
+    }
+
+    pub(super) async fn attach_upload(
+        &self,
+        st: &ConnState,
+        hash: String,
+        bytes: Vec<u8>,
+    ) -> Reply {
+        st.caller()?;
+        if bytes.len() > MAX_INLINE_ATTACHMENT
+            || !st.files.take_grant_for(&hash, bytes.len() as u64)
+        {
+            return Err(fail(ErrorCode::Protocol, "envoi non demandé"));
+        }
+        let (store, name) = (self.store.clone(), hash.clone());
+        tokio::task::spawn_blocking(move || store.write(&name, &bytes))
+            .await
+            .map_err(|e| internal("stockage", &e))??;
+        st.files.set_ready(hash.clone());
+        Ok(ServerMsg::AttachReady { hash })
+    }
+
+    pub(super) async fn attach_fetch(
+        &self,
+        st: &ConnState,
+        message: MessageId,
+        hash: String,
+    ) -> Reply {
+        let me = st.caller()?;
+        let unknown = || fail(ErrorCode::NotFound, "fichier introuvable");
+        let (target, attachment) = self
+            .db
+            .attachment(message, hash.clone())
+            .await?
+            .ok_or_else(unknown)?;
+        self.place(me.user, target).await.map_err(|_| unknown())?;
+        self.store.size(&hash)?; // still there?
+        let ticket = st.files.next_ticket();
+        if !st.link.send_file(Download {
+            ticket,
+            hash: hash.clone(),
+        }) {
+            return Err(fail(
+                ErrorCode::RateLimited,
+                "trop de téléchargements à la fois",
+            ));
+        }
+        Ok(ServerMsg::AttachStream {
+            hash,
+            size: attachment.size,
+            ticket,
+        })
+    }
+
+    /// Receive a file on a data stream, and report the outcome to the client.
+    pub async fn receive_upload(&self, files: &ConnFiles, link: &Link, mut data: DataReader) {
+        let grant = match tokio::time::timeout(STALLED, data.ticket()).await {
+            Ok(Ok(ticket)) => files.take_grant(ticket),
+            _ => None,
+        };
+        let Some((hash, size)) = grant else {
+            data.refuse();
+            return;
+        };
+        let report = match self.store_upload(&hash, size, &mut data).await {
+            Ok(()) => {
+                files.set_ready(hash.clone());
+                ServerMsg::AttachReady { hash }
+            }
+            Err(why) => {
+                data.refuse();
+                let detail = Fail::from(why).detail.into_owned();
+                ServerMsg::AttachFailed { hash, detail }
+            }
+        };
+        link.push(&std::sync::Arc::new(report));
+    }
+
+    async fn store_upload(
+        &self,
+        hash: &str,
+        size: u64,
+        data: &mut DataReader,
+    ) -> Result<(), StoreError> {
+        // The disk works on its own thread, a few pieces behind the network.
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        let writer = self.store.begin(hash, size)?;
+        let writing = tokio::task::spawn_blocking(move || write_pieces(writer, rx));
+        while let Ok(Ok(Some(piece))) = tokio::time::timeout(STALLED, data.read()).await {
+            if tx.send(piece).await.is_err() {
+                break; // the disk gave up: its error follows
+            }
+        }
+        drop(tx);
+        // An interrupted transfer shows up as a wrong size.
+        writing
+            .await
+            .unwrap_or_else(|e| Err(StoreError::Io(std::io::Error::other(e))))
+    }
+
+    /// Open a stored file for sending.
+    ///
+    /// # Errors
+    /// If it is gone.
+    pub(crate) fn open_download(&self, hash: &str) -> Result<std::fs::File, StoreError> {
+        Ok(self.store.open_blob(hash)?.0)
+    }
+
+    /// Delete files no message refers to any more.
+    pub(super) async fn sweep_blobs(&self, grace: Duration) -> Result<usize, String> {
+        let live = self.db.live_blobs().await.map_err(|e| e.to_string())?;
+        let store = self.store.clone();
+        let live: HashSet<String> = live.into_iter().collect();
+        tokio::task::spawn_blocking(move || store.sweep(&live, grace))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn write_pieces(mut writer: BlobWriter, mut rx: mpsc::Receiver<Bytes>) -> Result<(), StoreError> {
+    while let Some(piece) = rx.blocking_recv() {
+        writer.write(&piece)?;
+    }
+    writer.finish()
+}
