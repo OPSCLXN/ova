@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ova_net::DataReader;
@@ -27,6 +27,9 @@ const MAX_READY: usize = 200;
 /// An upload that sends nothing for this long is abandoned.
 const STALLED: Duration = Duration::from_secs(60);
 
+/// An upload that has not begun after this long never will, if room is needed.
+const FORGOTTEN: Duration = Duration::from_secs(3600);
+
 /// A connection's file transfers.
 #[derive(Debug, Default)]
 pub struct ConnFiles {
@@ -36,12 +39,19 @@ pub struct ConnFiles {
 #[derive(Debug, Default)]
 struct Files {
     last_ticket: Ticket,
-    /// Uploads granted and not started: hash and size.
-    granted: HashMap<Ticket, (String, u64)>,
+    /// Uploads granted and not started.
+    granted: HashMap<Ticket, Grant>,
     /// Possession challenges awaiting their answer.
     challenges: HashMap<String, Challenge>,
     /// Content received or proven.
     ready: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct Grant {
+    hash: String,
+    size: u64,
+    since: Instant,
 }
 
 impl ConnFiles {
@@ -68,22 +78,27 @@ impl ConnFiles {
         g.last_ticket
     }
 
-    fn grant(&self, hash: String, size: u64) -> Result<Ticket, Fail> {
+    fn grant(&self, hash: String, size: u64, now: Instant) -> Result<Ticket, Fail> {
         let ticket = self.next_ticket();
         let mut g = self.lock();
         // Asking twice for the same file replaces the first grant.
-        g.granted.retain(|_, (h, _)| *h != hash);
+        g.granted.retain(|_, g| g.hash != hash);
+        if g.granted.len() >= MAX_PENDING {
+            // Someone who changed their mind at once may not have been heard.
+            g.granted.retain(|_, g| now < g.since + FORGOTTEN);
+        }
         if g.granted.len() >= MAX_PENDING {
             return Err(fail(
                 ErrorCode::RateLimited,
                 "trop d'envois de fichiers à la fois",
             ));
         }
-        g.granted.insert(ticket, (hash, size));
+        let since = now;
+        g.granted.insert(ticket, Grant { hash, size, since });
         Ok(ticket)
     }
 
-    fn take_grant(&self, ticket: Ticket) -> Option<(String, u64)> {
+    fn take_grant(&self, ticket: Ticket) -> Option<Grant> {
         self.lock().granted.remove(&ticket)
     }
 
@@ -91,7 +106,7 @@ impl ConnFiles {
         let mut g = self.lock();
         let before = g.granted.len();
         g.granted
-            .retain(|_, (h, s)| (h.as_str(), *s) != (hash, size));
+            .retain(|_, g| (g.hash.as_str(), g.size) != (hash, size));
         g.granted.len() < before
     }
 }
@@ -135,7 +150,7 @@ impl Service {
             })
             .await?;
         let Some(challenge) = here else {
-            let ticket = st.files.grant(hash.clone(), size)?;
+            let ticket = st.files.grant(hash.clone(), size, Instant::now())?;
             return Ok(ServerMsg::AttachNeedUpload { hash, ticket });
         };
         if st.files.is_ready(&hash) {
@@ -240,7 +255,7 @@ impl Service {
             Ok(Ok(ticket)) => files.take_grant(ticket),
             _ => None,
         };
-        let Some((hash, size)) = grant else {
+        let Some(Grant { hash, size, .. }) = grant else {
             data.refuse();
             return;
         };
@@ -306,4 +321,26 @@ fn write_pieces(mut writer: BlobWriter, mut rx: mpsc::Receiver<Bytes>) -> Result
         writer.write(&piece)?;
     }
     writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploads_that_never_begin_do_not_take_the_place_of_others_for_ever() {
+        let files = ConnFiles::default();
+        let begin = Instant::now();
+        let later = begin + FORGOTTEN / 2;
+        let first = files.grant("0".into(), 1, begin).unwrap();
+        for i in 1..MAX_PENDING {
+            files.grant(i.to_string(), 1, later).unwrap();
+        }
+        assert!(files.grant("trop".into(), 1, later).is_err());
+        // Asking again for one of them takes no more room.
+        files.grant("5".into(), 1, later).unwrap();
+
+        files.grant("encore".into(), 1, begin + FORGOTTEN).unwrap();
+        assert!(files.take_grant(first).is_none());
+    }
 }

@@ -22,11 +22,15 @@ use super::{lock, Live, Lost, Remote};
 /// Bytes read from disk at a time.
 const PIECE: usize = 64 * 1024;
 
-/// A transfer without news for this long is abandoned.
+/// A download that receives nothing for this long is abandoned.
 const STALLED: Duration = Duration::from_secs(45);
 
 /// How long the server may take to say that it saw an upload stop halfway.
 const GIVING_UP: Duration = Duration::from_secs(3);
+
+/// How long the server may take to check and keep a file it has received: its disk
+/// may be slow, and the file large.
+const CHECKING: Duration = Duration::from_secs(600);
 
 /// Why a transfer failed.
 #[derive(Debug, thiserror::Error)]
@@ -193,7 +197,7 @@ impl Remote {
             return Err(sent.err().map_or(TransferError::GivenUp, Into::into));
         }
         // The server checks the content before accepting it.
-        match timeout(2 * STALLED, verdict).await {
+        match timeout(CHECKING, verdict).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(detail))) => Err(TransferError::Refused(detail)),
             _ => Err(Lost.into()),
