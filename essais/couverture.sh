@@ -36,6 +36,7 @@ cov() {
 }
 
 export CARGO_TARGET_DIR=$dossier CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_TERM_COLOR=never # on lit plus bas ce que Cargo écrit
 export RUSTC_WORKSPACE_WRAPPER=$moi OVA_COUVERTURE=1
 mkdir -p "$dossier"
 profils=$(mktemp -d "$dossier/profils-XXXXXX")
@@ -44,7 +45,8 @@ export LLVM_PROFILE_FILE=$profils/%p-%m.profraw
 
 cargo test --workspace --locked --no-run 2>&1 | tee "$dossier/construction.txt" | grep -E '^(error|warning)' >&2 || true
 sed -n 's/^ *Executable .*(\(.*\))$/\1/p' "$dossier/construction.txt" > "$dossier/programmes.txt"
-cargo test --workspace --locked > "$dossier/essais.txt" 2>&1 || {
+[ -s "$dossier/programmes.txt" ] || { echo "Aucun programme d'essai construit : $dossier/construction.txt" >&2; exit 1; }
+cargo test --workspace --locked --no-fail-fast > "$dossier/essais.txt" 2>&1 || {
   grep -E '^test .*FAILED|^error|panicked' "$dossier/essais.txt" >&2; exit 1; }
 find "$profils" -name '*.profraw' > "$dossier/profils.txt"
 llvm-profdata merge --sparse --input-files="$dossier/profils.txt" -o "$dossier/mesure.profdata"
