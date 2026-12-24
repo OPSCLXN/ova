@@ -39,7 +39,7 @@ pub enum Field {
         on: bool,
     },
     /// Only to be read.
-    Note(Line),
+    Note(Vec<Line>),
 }
 
 /// What became of a key given to a form.
@@ -65,6 +65,8 @@ pub struct Form {
     pub error: Option<String>,
     /// Waiting for an answer: nothing can be changed.
     pub busy: bool,
+    /// Rows scrolled by hand, from where the current field is in sight.
+    scrolled: i32,
 }
 
 /// Rows a drawn field takes.
@@ -84,6 +86,7 @@ impl Form {
             focus: 0,
             error: None,
             busy: false,
+            scrolled: 0,
         }
     }
 
@@ -92,10 +95,12 @@ impl Form {
         self
     }
 
-    /// Add something to read.
+    /// Add something to read, on several lines if it has several.
     #[must_use]
-    pub fn note(self, text: impl Into<String>, style: Style) -> Self {
-        self.field("", Field::Note(Line::new().with(text, style)))
+    pub fn note(self, text: impl AsRef<str>, style: Style) -> Self {
+        let lines = text.as_ref().split('\n');
+        let lines = lines.map(|l| Line::new().with(l, style)).collect();
+        self.field("", Field::Note(lines))
     }
 
     /// Add a line of text to type.
@@ -178,6 +183,12 @@ impl Form {
         self.fields.iter().find(|(n, _)| *n == name).map(|(_, f)| f)
     }
 
+    /// Whether there is a field of this name.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
     /// The text of a field.
     #[must_use]
     pub fn value(&self, name: &str) -> &str {
@@ -220,6 +231,11 @@ impl Form {
         }
     }
 
+    /// Go to a button.
+    pub fn focus_on_button(&mut self, button: usize) {
+        self.focus = self.focusable().count() + button.min(self.buttons.len().saturating_sub(1));
+    }
+
     /// The fields the keyboard can act on: index and name.
     fn focusable(&self) -> impl Iterator<Item = (usize, &'static str)> + '_ {
         self.fields
@@ -249,6 +265,11 @@ impl Form {
         use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab, Up};
         if key.code == Esc {
             return FormEvent::Cancel;
+        }
+        match key.code {
+            KeyCode::PageUp => self.scrolled -= 5,
+            KeyCode::PageDown => self.scrolled += 5,
+            _ => self.scrolled = 0,
         }
         if self.busy {
             return FormEvent::Used;
@@ -305,7 +326,7 @@ impl Form {
         };
         let marker = if focused { "› " } else { "  " };
         let lines = match field {
-            Field::Note(line) => wrap(line, width),
+            Field::Note(lines) => lines.iter().flat_map(|l| wrap(l, width)).collect(),
             Field::Text { label: l, .. } => vec![Line::new().with(marker, label).with(l, label)],
             Field::Choice {
                 label: l,
@@ -378,14 +399,18 @@ impl Form {
             top += s.height + 1;
         }
         let on_buttons = focused.is_none() && !self.buttons.is_empty();
-        let scroll = if on_buttons {
+        let sought = if on_buttons {
             content.saturating_sub(room)
         } else {
             wanted.end.saturating_sub(room).min(wanted.start)
         };
+        // By hand from there, within the content.
+        let furthest = content.saturating_sub(room).max(sought);
+        let scroll = (i32::from(sought) + self.scrolled).clamp(0, i32::from(furthest));
+        self.scrolled = scroll - i32::from(sought);
 
         let mut body = inside.part(Rect::new(0, 0, w, room));
-        let mut y = -i32::from(scroll);
+        let mut y = -scroll;
         for (i, shape) in shapes.iter().enumerate() {
             let mut row = y;
             for line in &shape.lines {
@@ -520,6 +545,24 @@ mod tests {
         // Typing makes the error go.
         press(&mut f, KeyCode::Char('x'));
         assert!(!rows(&mut f, 60, 24).join("\n").contains("déjà pris"));
+    }
+
+    #[test]
+    fn long_notes_keep_their_lines_and_scroll() {
+        let text: Vec<String> = (0..30).map(|i| format!("ligne {i}")).collect();
+        let mut f = Form::new("Long")
+            .note(text.join("\n"), Style::default())
+            .button("Oui");
+        let shown = rows(&mut f, 40, 12).join("\n");
+        assert!(shown.contains("ligne 29"), "{shown}");
+        for _ in 0..20 {
+            press(&mut f, KeyCode::PageUp);
+        }
+        let shown = rows(&mut f, 40, 12);
+        assert!(shown[1].contains("ligne 0"), "{shown:?}");
+        assert!(shown[2].contains("ligne 1"), "no blank between: {shown:?}");
+        press(&mut f, KeyCode::PageDown);
+        assert!(rows(&mut f, 40, 12)[1].contains("ligne 5"));
     }
 
     #[test]

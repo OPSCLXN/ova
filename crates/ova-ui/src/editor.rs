@@ -11,7 +11,7 @@ use crate::pane::Pane;
 const UNDO: usize = 200;
 
 /// A text being typed, on one line or several, with the usual editing keys.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Editor {
     text: String,
     /// Byte position, between two characters.
@@ -30,6 +30,14 @@ pub struct Editor {
     first: usize,
     /// Column that moves up and down aim for.
     goal: Option<usize>,
+}
+
+/// Says how much there is rather than what: it may be a password.
+impl std::fmt::Debug for Editor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.text.chars().count();
+        write!(f, "Editor({count} characters, cursor at {})", self.cursor)
+    }
 }
 
 impl Editor {
@@ -561,6 +569,7 @@ mod tests {
         let mut e = Editor::secret(8);
         e.insert("motdepasse\n");
         assert_eq!(e.text(), "motdepas", "limited");
+        assert!(!format!("{e:?}").contains("mot"));
         assert_eq!(drawn(&mut e, 20, 1).0, ["••••••••"]);
         let mut e = Editor::line(50);
         e.insert("a\nb\tc\x1b[31m\u{202E}d");

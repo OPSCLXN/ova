@@ -1,0 +1,580 @@
+//! Drawing the whole screen.
+
+use std::time::Instant;
+
+use ova_proto::{ChannelKind, MessageTarget};
+use ova_term::text::width;
+use ova_term::{Attrs, ImageTier, Rect, Rgb, Size, Style, Surface};
+use ova_ui::{ellipsis, split_bottom, split_left, split_right, split_top, wrap, Line, Pane};
+
+use super::chat::describe;
+use super::compose::{Mode, StagedState};
+use super::net::{Link, Status};
+use super::{App, Focus};
+use crate::keymap::Action;
+use crate::when;
+
+/// Below this there is no room for anything useful.
+const SMALLEST: Size = Size::new(24, 6);
+
+/// Where the parts of the screen are.
+#[derive(Debug, Clone, Copy, Default)]
+struct Layout {
+    sidebar: Option<Rect>,
+    chat: Option<Rect>,
+    members: Option<Rect>,
+    status: Rect,
+}
+
+impl App {
+    /// Whether only one part of the screen fits at a time.
+    pub(super) fn is_narrow(&self) -> bool {
+        self.size.w < 64
+    }
+
+    pub(super) fn room_for_members(&self) -> bool {
+        self.size.w >= 104
+    }
+
+    fn layout(&self) -> Layout {
+        let screen = Rect::new(0, 0, self.size.w, self.size.h);
+        let (body, status) = split_bottom(screen, 1);
+        if self.is_narrow() {
+            let mut l = Layout {
+                status,
+                ..Layout::default()
+            };
+            match self.focus {
+                Focus::Sidebar => l.sidebar = Some(body),
+                Focus::Members => l.members = Some(body),
+                _ => l.chat = Some(body),
+            }
+            return l;
+        }
+        let mut chat = body;
+        let mut sidebar = None;
+        if self.show_sidebar {
+            let w = (self.size.w / 4).clamp(22, 32);
+            let (left, rest) = split_left(chat, w);
+            (sidebar, chat) = (Some(left), rest);
+        }
+        let mut members = None;
+        let beside = self.room_for_members() && self.show_members;
+        if self.focus == Focus::Members || (beside && !self.people_here().is_empty()) {
+            let (rest, right) = split_right(chat, 24);
+            (members, chat) = (Some(right), rest);
+        }
+        Layout {
+            sidebar,
+            chat: Some(chat),
+            members,
+            status,
+        }
+    }
+
+    /// The parts the keyboard can go to, in order.
+    pub(super) fn panels(&self) -> Vec<Focus> {
+        let mut panels = vec![Focus::Composer];
+        if self.current.is_some() {
+            panels.push(Focus::Chat);
+        }
+        if !self.people_here().is_empty() {
+            panels.push(Focus::Members);
+        }
+        if self.show_sidebar || self.is_narrow() {
+            panels.push(Focus::Sidebar);
+        }
+        panels
+    }
+
+    /// Whether the messages can be seen.
+    pub(super) fn chat_in_sight(&self) -> bool {
+        self.layout().chat.is_some()
+    }
+
+    /// Draw everything.
+    pub fn draw(&mut self, surface: &mut Surface) {
+        self.size = surface.size();
+        let area = surface.area();
+        surface.clear();
+        let theme = self.theme;
+        if self.size.w < SMALLEST.w || self.size.h < SMALLEST.h {
+            let mut pane = Pane::new(surface, area);
+            pane.clear(theme.text());
+            pane.text_center(area.h / 2, "Fenêtre trop petite", theme.text());
+            return;
+        }
+        if self.signed_in {
+            self.draw_main(surface);
+        } else {
+            self.draw_welcome(surface, area);
+        }
+        self.draw_dialogs(surface, split_bottom(area, 1).0);
+        self.draw_toasts(surface, area);
+        self.load_previews();
+    }
+
+    fn draw_main(&mut self, surface: &mut Surface) {
+        let layout = self.layout();
+        if let Some(r) = layout.sidebar {
+            self.draw_sidebar(&mut Pane::new(surface, r));
+        }
+        if let Some(r) = layout.chat {
+            match self.current {
+                Some(target) => self.draw_conversation(surface, r, target),
+                None => self.draw_nothing(&mut Pane::new(surface, r)),
+            }
+        }
+        if let Some(r) = layout.members {
+            self.draw_members(&mut Pane::new(surface, r));
+        }
+        self.draw_status(&mut Pane::new(surface, layout.status));
+        self.draw_ringing(surface, layout.chat.or(layout.sidebar).unwrap_or_default());
+    }
+
+    /// When there is no conversation at all.
+    fn draw_nothing(&self, pane: &mut Pane<'_>) {
+        let style = self.theme.text();
+        pane.clear(style);
+        let name = self.model.me.as_ref().map(|u| u.display_name.clone());
+        let middle = pane.height() / 2;
+        let hello = format!("Bienvenue, {} !", name.unwrap_or_default());
+        let bold = style.fg(self.theme.accent).with(Attrs::BOLD);
+        pane.text_center(middle.saturating_sub(3), &hello, bold);
+        let palette = self.keymap.key_of(Action::Palette);
+        for (i, text) in [
+            "Écrivez à quelqu'un, rejoignez un serveur avec une invitation,",
+            "ou créez le vôtre : tout est dans la colonne de gauche.",
+            "",
+            &format!("↑ ↓ pour choisir, Entrée pour ouvrir. {palette} trouve tout."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            pane.text_center(middle.saturating_sub(1) + i as u16, text, style);
+        }
+    }
+
+    fn draw_conversation(&mut self, surface: &mut Surface, area: Rect, target: MessageTarget) {
+        let (header, rest) = split_top(area, 1);
+        self.draw_header(&mut Pane::new(surface, header), target);
+
+        let writing = self.composer_height(rest, target);
+        let (messages, writing) = split_bottom(rest, writing);
+        let focused = self.focus == Focus::Chat && self.layers.is_empty();
+        let older = {
+            let look = super::Look {
+                model: &self.model,
+                theme: &self.theme,
+                pictures: &self.pictures,
+                target,
+                now: when::now_ms(),
+            };
+            let view = self.views.entry(target).or_default();
+            view.draw(&mut Pane::new(surface, messages), &look, focused)
+        };
+        if older {
+            self.load_older(target);
+        }
+        self.draw_composer(surface, writing, messages, target);
+    }
+
+    /// Someone is calling: it cannot be missed, whatever is on the screen.
+    fn draw_ringing(&self, surface: &mut Surface, area: Rect) {
+        let Some(r) = &self.ringing else { return };
+        let name = self.model.name_of(r.user, None);
+        let answer = self.keymap.key_of(Action::ToggleCall);
+        let text = format!("♪ {name} vous appelle · {answer} : répondre · Échap : ignorer");
+        let style = Style::new(self.theme.bg, self.theme.ok).with(Attrs::BOLD);
+        let place = split_top(area, 1).0;
+        surface.cover(place);
+        let mut pane = Pane::new(surface, place);
+        pane.clear(style);
+        pane.text_center(0, &text, style);
+    }
+
+    fn draw_header(&self, pane: &mut Pane<'_>, target: MessageTarget) {
+        let theme = &self.theme;
+        let bar = theme.bar();
+        pane.clear(bar);
+        let w = pane.width();
+        let (sign, about) = match target {
+            MessageTarget::Channel(c) => {
+                let channel = self.model.channel(c);
+                let voice = channel.is_some_and(|c| c.kind == ChannelKind::Voice);
+                let topic = channel.map(|c| c.topic.clone()).unwrap_or_default();
+                (if voice { "♪" } else { "#" }, topic)
+            }
+            MessageTarget::Dm(d) => match self.model.dm(d) {
+                Some(dm) if dm.is_group => ("◆", format!("{} personnes", dm.participants.len())),
+                Some(dm) => {
+                    let other = self.model.others_in(dm);
+                    let here = other.iter().any(|p| self.model.online.contains(&p.id));
+                    let about = if here { "en ligne" } else { "hors ligne" };
+                    (if here { "●" } else { "○" }, about.into())
+                }
+                None => ("", String::new()),
+            },
+        };
+        let mut right = String::new();
+        if let Some(people) = self.model.calls.get(&target) {
+            let key = self.keymap.key_of(Action::ToggleCall);
+            let here = self.model.in_call == Some(target);
+            let verb = if here { "raccrocher" } else { "rejoindre" };
+            right = format!("♪ {} en appel · {key} : {verb} ", people.len());
+        }
+        let edge = pane.text_right(0, &right, bar.fg(theme.readable(theme.ok, theme.bar_bg)));
+        let x = pane.text(1, 0, sign, bar);
+        let title = self.model.title(target);
+        let room = edge.saturating_sub(x + 2);
+        let x = pane.short(x + 1, 0, room, &title, bar.with(Attrs::BOLD));
+        if !about.is_empty() && x + 6 < edge && w > 40 {
+            let about = format!("— {about}");
+            pane.short(x + 1, 0, edge.saturating_sub(x + 2), &about, bar);
+        }
+    }
+
+    // --- The message being written ---------------------------------------
+
+    /// The lines above the message being written: what it answers, its files.
+    fn composer_notes(&self, target: MessageTarget) -> Vec<Line> {
+        let theme = &self.theme;
+        let dim = theme.text().fg(theme.dim);
+        let mut notes = Vec::new();
+        let Some(composer) = self.composers.get(&target) else {
+            return notes;
+        };
+        let chat = self.model.chats.get(&target);
+        match composer.mode {
+            Mode::New => {}
+            Mode::Edit(_) => notes.push(
+                Line::new()
+                    .with("✎ Modification", dim.fg(theme.warn))
+                    .with(" · Entrée : enregistrer · Échap : abandonner", dim),
+            ),
+            Mode::Reply(id) => {
+                let cited = chat.and_then(|c| c.get(id));
+                let (name, text) = cited.map_or_else(Default::default, |m| {
+                    let server = self.model.server_of(target);
+                    let name = self.model.name_of(m.author, server);
+                    (name, describe(&m.body, &m.attachments))
+                });
+                notes.push(
+                    Line::new()
+                        .with(format!("↪ Réponse à {name}"), dim.fg(theme.accent))
+                        .with(" (Échap : abandonner)", dim)
+                        .with(format!(" · {text}"), dim),
+                );
+            }
+        }
+        for f in &composer.files {
+            let mut line = Line::new().with("▤ ", dim.fg(theme.accent));
+            line.push(f.name.clone(), theme.text());
+            line.push(format!(" · {}", when::size(f.size)), dim);
+            match &f.state {
+                StagedState::Ready(_) => line.push(" · prêt", dim.fg(theme.ok)),
+                StagedState::Failed(why) => {
+                    line.push(format!(" · {why}"), dim.fg(theme.error));
+                }
+                StagedState::Sending(sent) => {
+                    let percent = sent * 100 / f.size.max(1);
+                    line.push(format!(" · envoi {percent} %"), dim.fg(theme.warn));
+                }
+            }
+            notes.push(line);
+        }
+        if composer.waiting {
+            notes.push(Line::new().with("Le message partira avec ses fichiers…", dim));
+        } else if !composer.files.is_empty() {
+            notes.push(Line::new().with("Entrée : envoyer · Ctrl+X : retirer le dernier", dim));
+        }
+        notes
+    }
+
+    fn composer_height(&self, area: Rect, target: MessageTarget) -> u16 {
+        let text = area.w.saturating_sub(4);
+        let composer = self.composers.get(&target);
+        let rows = composer.map_or(1, |c| c.editor.height(text));
+        let notes = self.composer_notes(target).len() as u16;
+        // The typing line, the notes, the text.
+        (1 + notes + rows.clamp(1, (area.h / 3).max(1))).min(area.h.saturating_sub(1).max(1))
+    }
+
+    fn draw_composer(
+        &mut self,
+        surface: &mut Surface,
+        area: Rect,
+        messages: Rect,
+        target: MessageTarget,
+    ) {
+        let theme = self.theme;
+        let base = theme.text();
+        let notes = self.composer_notes(target);
+        let mut pane = Pane::new(surface, area);
+        pane.clear(base);
+        let hint = self.views.get(&target).map_or("", |v| v.hint);
+        let edge = pane.text_right(0, hint, base.fg(theme.accent));
+        let typing = self.typing_text(target);
+        let style = base.fg(theme.dim).with(Attrs::ITALIC);
+        pane.short(2, 0, edge.saturating_sub(3), &typing, style);
+        for (i, note) in notes.iter().enumerate() {
+            pane.line(2, 1 + i as u16, note);
+        }
+
+        let above = 1 + notes.len() as u16;
+        let rows = area.h.saturating_sub(above);
+        let field = theme.on_panel();
+        let mut row = pane.part(Rect::new(0, above, area.w, rows));
+        row.clear(field);
+        let focused = self.focus == Focus::Composer && self.layers.is_empty();
+        let sign = if focused { theme.accent } else { theme.dim };
+        row.text(1, 0, "›", field.fg(sign).with(Attrs::BOLD));
+        let may_write = self.may_write();
+        let name = self.model.title(target);
+        let composer = self.composers.entry(target).or_default();
+        let mut text = row.part(Rect::new(3, 0, area.w.saturating_sub(4), rows));
+        if may_write {
+            composer.editor.draw(&mut text, field, focused);
+            if composer.editor.is_empty() {
+                let place = match target {
+                    MessageTarget::Channel(_) => format!("Écrire dans {name}"),
+                    MessageTarget::Dm(_) => format!("Écrire à {name}"),
+                };
+                let max = text.width().saturating_sub(1);
+                text.short(1, 0, max, &place, field.fg(theme.dim));
+            }
+        } else {
+            text.text(0, 0, "Vous ne pouvez pas écrire ici.", field.fg(theme.dim));
+        }
+
+        // Suggestions, above.
+        let Some(help) = composer.completion.as_ref().filter(|_| focused) else {
+            return;
+        };
+        let widest = help
+            .choices
+            .iter()
+            .map(|c| width(&c.insert) + width(&c.label) + 6)
+            .max()
+            .unwrap_or(0);
+        let h = help.choices.len() as u16 + 1;
+        let w = (widest as u16).clamp(24, messages.w.max(24));
+        let bottom = area.y;
+        let place = Rect::new(messages.x + 2, bottom.saturating_sub(h), w, h);
+        surface.cover(place);
+        let mut list = Pane::new(surface, place);
+        let bar = theme.bar();
+        list.clear(bar);
+        for (i, c) in help.choices.iter().enumerate() {
+            let y = i as u16;
+            let x = list.text(1, y, &c.insert, bar.with(Attrs::BOLD));
+            list.short(x + 2, y, w, &c.label, bar);
+            if i == help.selected {
+                list.restyle_row(y, |s| Style::new(theme.fg, theme.select).with(s.attrs));
+            }
+        }
+        list.text(1, h - 1, "Tab : compléter", bar);
+    }
+
+    fn typing_text(&self, target: MessageTarget) -> String {
+        let server = self.model.server_of(target);
+        let who: Vec<String> = self
+            .model
+            .typing_in(target, Instant::now())
+            .into_iter()
+            .map(|u| self.model.name_of(u, server))
+            .collect();
+        match who.as_slice() {
+            [] => String::new(),
+            [one] => format!("{one} écrit…"),
+            [one, two] => format!("{one} et {two} écrivent…"),
+            _ => "Plusieurs personnes écrivent…".into(),
+        }
+    }
+
+    // --- The last line ---------------------------------------------------
+
+    fn draw_status(&self, pane: &mut Pane<'_>) {
+        let theme = &self.theme;
+        let bar = theme.bar();
+        let on_bar = |c| bar.fg(theme.readable(c, theme.bar_bg));
+        pane.clear(bar);
+        let Some(link) = &self.link else { return };
+
+        let mut left = self.link_state(link, bar, theme.bar_bg);
+        if let Some(call) = &self.call {
+            let mic = match (call.deafened, call.muted) {
+                (true, _) => ("son coupé", theme.warn),
+                (_, true) => ("micro coupé", theme.warn),
+                _ => ("micro ouvert", theme.ok),
+            };
+            let place = self.model.title(call.target);
+            let time = when::counter(call.since.elapsed());
+            left.push(format!("  ♪ {place} {time} · "), bar);
+            left.push(mic.0, on_bar(mic.1).with(Attrs::BOLD));
+            // What others see of the user must always be in sight.
+            for (shared, what) in [(call.camera, "caméra"), (call.screen, "écran")] {
+                if shared {
+                    left.push(" · ", bar);
+                    left.push(what, on_bar(theme.warn).with(Attrs::BOLD));
+                }
+            }
+        }
+
+        let right = self.terminal_text();
+        let edge = pane.width().saturating_sub(width(&right) as u16 + 1);
+        let mut x = pane.line(0, 0, &left);
+        let hints = self.hints();
+        let room = edge.saturating_sub(x + 3);
+        if room > 12 {
+            pane.text(x, 0, "  ", bar);
+            x = pane.short(x + 2, 0, room, &hints, on_bar(theme.dim));
+        }
+        if x < edge {
+            pane.text(edge, 0, &right, bar);
+        }
+    }
+
+    /// How things stand with the server.
+    fn link_state(&self, link: &Link, bar: Style, background: Rgb) -> Line {
+        let theme = &self.theme;
+        let on_bar = |c| bar.fg(theme.readable(c, background));
+        let mut left = Line::new().with(" ", bar);
+        match &link.status {
+            Status::Online => {
+                left.push("● ", on_bar(theme.ok));
+                left.push(link.name(), bar);
+                // Only worth saying when it can be felt.
+                if let Some(s) = link.stats.filter(|s| s.rtt.as_millis() > 250) {
+                    left.push(format!(" · {} ms", s.rtt.as_millis()), on_bar(theme.warn));
+                }
+            }
+            Status::Connecting => left.push("○ Connexion…", on_bar(theme.warn)),
+            Status::Offline(why, retry) => {
+                left.push(format!("○ Hors ligne : {why}"), on_bar(theme.error));
+                if let Some(at) = retry {
+                    let s = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                    left.push(format!(" · nouvel essai dans {s} s"), bar);
+                }
+            }
+        }
+        left
+    }
+
+    /// What this terminal can show, always in sight.
+    fn terminal_text(&self) -> String {
+        let tier = self.terminal.pixels.map_or(ImageTier::None, |p| p.tier);
+        if !tier.can_image() {
+            return "images ✗ · vidéo ✗".into();
+        }
+        let video = if self.terminal.video { "✓" } else { "✗" };
+        format!("images {} ✓ · vidéo {video}", tier.label())
+    }
+
+    /// The keys that are useful right now.
+    fn hints(&self) -> String {
+        let help = self.keymap.key_of(Action::Help);
+        let palette = self.keymap.key_of(Action::Palette);
+        match self.focus {
+            Focus::Sidebar => "↑ ↓ · Entrée : ouvrir · Espace : actions · Échap".into(),
+            Focus::Members => "↑ ↓ · Entrée : actions · Échap".into(),
+            Focus::Chat => {
+                let selected = self.current.and_then(|t| self.views.get(&t)?.selected);
+                let items = selected.map(|i| self.item_menu(i)).unwrap_or_default();
+                let keys: Vec<String> = items
+                    .iter()
+                    .map(|i| {
+                        let first = i.label.split(' ').next().unwrap_or_default();
+                        format!("{} : {}", i.key, first.to_lowercase())
+                    })
+                    .collect();
+                format!("{} · Espace : tout", keys.join(" · "))
+            }
+            Focus::Composer => format!("{palette} : chercher · Tab : zones · {help} : aide"),
+        }
+    }
+
+    // --- Before login ----------------------------------------------------
+
+    fn draw_welcome(&self, surface: &mut Surface, area: Rect) {
+        const LOGO: [&str; 3] = ["█▀▀█ █  █ █▀▀█", "█  █ ▀▄▄▀ █▄▄█", "▀▀▀▀  ▀▀  ▀  ▀"];
+        let theme = &self.theme;
+        let base = theme.text();
+        let mut pane = Pane::new(surface, area);
+        pane.clear(base);
+        let top = area.h / 2;
+        let above = self.layers.is_empty();
+        let y = if above { top.saturating_sub(5) } else { 1 };
+        for (i, row) in LOGO.iter().enumerate() {
+            pane.text_center(y + i as u16, row, base.fg(theme.accent));
+        }
+        let right = self.terminal_text();
+        pane.text_right(area.h - 1, &format!("{right} "), base.fg(theme.dim));
+        if !above {
+            if let Some(link) = &self.link {
+                let line = self.link_state(link, base, theme.bg);
+                pane.line(0, area.h - 1, &line);
+            }
+            return;
+        }
+        let mut say = |y: u16, text: &str, style| pane.text_center(y, text, style);
+        if let Some((_, place)) = &self.probing {
+            say(top, &format!("Prise de contact avec {place}…"), base);
+            say(top + 2, "Échap : annuler", base.fg(theme.dim));
+            return;
+        }
+        let Some(link) = &self.link else { return };
+        match &link.status {
+            Status::Connecting | Status::Online => {
+                say(top, &format!("Connexion à {}…", link.name()), base);
+                say(top + 2, "Échap : autre serveur", base.fg(theme.dim));
+            }
+            Status::Offline(why, retry) => {
+                let text = format!("{} : {why}.", link.name());
+                say(top, &text, base.fg(theme.warn));
+                if let Some(at) = retry {
+                    let s = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                    say(top + 1, &format!("Nouvel essai dans {s} s"), base);
+                }
+                let hint = "Entrée : réessayer · Échap : autre serveur";
+                say(top + 3, hint, base.fg(theme.dim));
+            }
+        }
+    }
+
+    // --- Words from the program ------------------------------------------
+
+    fn draw_toasts(&self, surface: &mut Surface, area: Rect) {
+        let theme = &self.theme;
+        let max = area.w.saturating_sub(4).min(60);
+        // On the right, under the title: the latest messages are at the bottom.
+        let mut y = 1 + u16::from(self.ringing.is_some());
+        for toast in &self.toasts {
+            let edge = if toast.bad { theme.error } else { theme.accent };
+            let style = theme.bar();
+            let text = Line::new().with(toast.text.clone(), style);
+            let mut rows = wrap(&text, max.saturating_sub(3));
+            if rows.len() > 4 {
+                rows.truncate(4);
+                if let Some(last) = rows.last_mut() {
+                    let short = ellipsis(&last.plain(), usize::from(max) - 5).into_owned();
+                    *last = Line::new().with(format!("{short}…"), style);
+                }
+            }
+            let h = rows.len() as u16;
+            let w = rows.iter().map(Line::width).max().unwrap_or(0) as u16 + 3;
+            if y + h >= area.h {
+                break;
+            }
+            let place = Rect::new(area.w.saturating_sub(w + 1), y, w, h);
+            y += h;
+            surface.cover(place);
+            let mut pane = Pane::new(surface, place);
+            pane.clear(style);
+            for (i, row) in rows.iter().enumerate() {
+                pane.text(0, i as u16, "▌", style.fg(edge));
+                pane.line(2, i as u16, row);
+            }
+        }
+    }
+}

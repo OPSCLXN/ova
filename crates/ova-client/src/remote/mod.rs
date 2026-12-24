@@ -117,6 +117,9 @@ struct Shared {
     live: Mutex<Option<Arc<Live>>>,
     token: Mutex<Option<Secret>>,
     media: Mutex<Option<mpsc::Sender<Bytes>>>,
+    /// Never used twice, even across connections: an id left over from a lost
+    /// connection must not pass for a new one.
+    last_id: Arc<AtomicU32>,
     /// Cuts short the wait before the next attempt.
     nudge: Notify,
     /// Asks the background task to end.
@@ -129,7 +132,7 @@ struct Shared {
 struct Live {
     conn: Connection,
     outbox: mpsc::UnboundedSender<ClientFrame>,
-    last_id: AtomicU32,
+    last_id: Arc<AtomicU32>,
     /// Requests awaited by code rather than by the interface.
     awaited: Mutex<HashMap<RequestId, oneshot::Sender<ServerMsg>>>,
     /// Uploads whose verdict is awaited, by content hash.
@@ -329,10 +332,12 @@ impl Keeper {
             self.tell(NetEvent::SessionExpired).await;
         }
         let (outbox, to_send) = mpsc::unbounded_channel();
+        // The first ones were for the greeting.
+        self.shared.last_id.fetch_max(SYNC + 1, Ordering::Relaxed);
         let live = Arc::new(Live {
             conn: conn.clone(),
             outbox,
-            last_id: AtomicU32::new(SYNC + 1),
+            last_id: self.shared.last_id.clone(),
             awaited: Mutex::default(),
             uploads: Mutex::default(),
             downloads: Mutex::default(),
@@ -433,7 +438,7 @@ impl Keeper {
                 // message twice is harmless; missing it would not be.
                 (None, event) => events.push(event),
                 (Some(_), other) => {
-                    tracing::warn!("accueil inattendu : {other:?}");
+                    tracing::warn!("accueil inattendu : {}", kind(&other));
                     return Err(NetError::Closed(CloseCode::Busy));
                 }
             }
@@ -553,9 +558,25 @@ async fn receive_files(conn: Connection, live: std::sync::Weak<Live>) {
     }
 }
 
+/// What a message is, without what it says: logs are no place for that.
+fn kind(msg: &ServerMsg) -> String {
+    let text = format!("{msg:?}");
+    let end = text.find(|c: char| !c.is_alphanumeric());
+    text[..end.unwrap_or(text.len())].into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_do_not_say_what_messages_do() {
+        let msg = ServerMsg::Error {
+            code: ova_proto::ErrorCode::Internal,
+            detail: "secret".into(),
+        };
+        assert_eq!(kind(&msg), "Error");
+    }
 
     #[test]
     fn waits_grow_but_never_when_the_server_is_fine() {

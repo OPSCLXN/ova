@@ -112,6 +112,8 @@ pub struct Outgoing {
     pub reply_to: Option<MessageId>,
     /// Why it could not be sent, if so.
     pub failure: Option<String>,
+    /// The last message known when it was sent: if it did arrive, it is after.
+    after: MessageId,
 }
 
 /// A conversation's messages.
@@ -151,6 +153,24 @@ impl Chat {
             self.messages.drain(..excess);
             self.more = true;
         }
+    }
+
+    /// Messages that seemed lost with the connection may have arrived: those
+    /// among the ones of `me` are not to be sent again.
+    fn recognise(&mut self, me: UserId) {
+        let messages = &self.messages;
+        self.outgoing.retain(|o| {
+            let arrived = messages.iter().rev().take_while(|m| m.id > o.after);
+            o.failure.is_none()
+                || !arrived.into_iter().any(|m| {
+                    m.author == me
+                        && m.body == o.body.trim_matches('\n').trim_end()
+                        && m.attachments
+                            .iter()
+                            .map(|a| &a.hash)
+                            .eq(o.attachments.iter().map(|a| &a.hash))
+                })
+        });
     }
 
     /// Take in a page of history: the latest one, or the one before what is
@@ -390,17 +410,15 @@ impl Model {
     ) -> u64 {
         self.last_key += 1;
         let key = self.last_key;
-        self.chats
-            .entry(target)
-            .or_default()
-            .outgoing
-            .push(Outgoing {
-                key,
-                body,
-                attachments,
-                reply_to,
-                failure: None,
-            });
+        let chat = self.chats.entry(target).or_default();
+        chat.outgoing.push(Outgoing {
+            key,
+            body,
+            attachments,
+            reply_to,
+            failure: None,
+            after: chat.messages.last().map_or(0, |m| m.id),
+        });
         key
     }
 
@@ -409,6 +427,14 @@ impl Model {
         let outgoing = &mut self.chats.get_mut(&target)?.outgoing;
         let i = outgoing.iter().position(|o| o.key == key)?;
         Some(outgoing.remove(i))
+    }
+
+    /// A message is being sent again.
+    pub fn retrying(&mut self, target: MessageTarget, key: u64) {
+        let chat = self.chats.entry(target).or_default();
+        if let Some(o) = chat.outgoing.iter_mut().find(|o| o.key == key) {
+            o.failure = None;
+        }
     }
 
     /// A message could not be sent.
@@ -520,6 +546,7 @@ impl Model {
                 for user in authors {
                     self.users.insert(user.id, user);
                 }
+                let me = self.my_id();
                 let chat = self.chats.entry(target).or_default();
                 let latest = !chat.loaded
                     || chat.stale
@@ -530,6 +557,7 @@ impl Model {
                 chat.loaded = true;
                 if latest {
                     chat.stale = false;
+                    chat.recognise(me);
                 }
                 let last = chat.messages.last().map(|m| m.id);
                 if let Some(last) = last {
@@ -964,6 +992,26 @@ mod tests {
         assert!(!m.chats[&DM].more, "that was the beginning");
         apply(&mut m, page(DM, std::iter::empty(), false));
         assert_eq!(ids(&m, DM).len(), 31, "an empty older page changes nothing");
+    }
+
+    #[test]
+    fn a_message_that_arrived_despite_all_is_recognised() {
+        let mut m = model();
+        apply(&mut m, page(DM, 1..=3, false));
+        let lost = m.sending(DM, "arrivé".into(), vec![], None);
+        let really = m.sending(DM, "perdu".into(), vec![], None);
+        m.failed(DM, lost, "connexion perdue".into());
+        m.failed(DM, really, "connexion perdue".into());
+        apply(&mut m, synced());
+        let history = ServerMsg::HistoryPage {
+            target: DM,
+            messages: vec![msg(4, DM, 1, "arrivé"), msg(3, DM, 1, "perdu")],
+            more: true,
+            authors: vec![],
+        };
+        apply(&mut m, history);
+        let left: Vec<u64> = m.chats[&DM].outgoing.iter().map(|o| o.key).collect();
+        assert_eq!(left, [really], "the older identical one is another message");
     }
 
     #[test]

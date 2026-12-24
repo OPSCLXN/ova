@@ -1,262 +1,145 @@
-//! Ova client — M1 image demo.
-//!
-//! On a real terminal it enters full-screen mode and shows a procedurally
-//! generated image at the best quality the terminal supports — kitty, sixel or
-//! iTerm2 graphics when available, truecolor half-blocks otherwise — with the
-//! discreet compatibility banner (only if images are unavailable) and a
-//! permanent status line. It quits on `q`/`Esc`/`Ctrl-C` and restores the
-//! terminal cleanly (also on panic). When stdin/stdout are not a TTY (CI, a
-//! pipe) it prints a capability report and an ASCII preview instead of hanging.
-//!
-//! This is deliberately a thin harness over `ova-term` and `ova-ui`; it grows
-//! into the real client from M2.
+//! The `ova` program.
 #![forbid(unsafe_code)]
 
-use std::f32::consts::PI;
-use std::time::Duration;
+use std::process::ExitCode;
 
-use ova_term::{
-    Attrs, Capabilities, Cell, CellMetrics, Color, Event, Key, KeyCode, Modifiers, Rect, Rgb,
-    RgbImage, Surface, Terminal,
-};
-use ova_ui::{
-    compat_note, draw_banner, draw_centered, draw_status_bar, place_image, ImagePlacement, Theme,
-};
+use ova_client::{Config, Options, Paths, State};
+use ova_net::ServerAddr;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let img = demo_image(512, 512);
-    let mut term = Terminal::new()?;
-    if term.is_interactive() {
-        run_interactive(&mut term, &img)?;
-    } else {
-        run_smoke(&term, &img);
-    }
-    Ok(())
+const HELP: &str = "\
+Ova — discuter, s'appeler et partager, dans un terminal.
+
+  ova                 revenir au dernier serveur utilisé
+  ova <adresse>       se connecter à un serveur : exemple.fr, exemple.fr:25565
+                      ou le lien complet ova://… donné par qui le tient
+  ova fichiers        où sont les réglages et les fichiers reçus
+  ova version         la version
+  ova aide            ce texte
+
+  OVA_HOME=dossier    tout garder dans ce dossier (clé USB, essais)
+  OVA_LOG=fichier     y noter ce qui se passe, pour comprendre un problème ;
+                      ni vos messages ni vos mots de passe n'y figurent
+
+Dans Ova, F1 montre toutes les touches et Ctrl+K cherche tout.";
+
+enum Wish {
+    Run(Option<ServerAddr>),
+    Say(String),
 }
 
-/// The interactive full-screen demo loop.
-fn run_interactive(term: &mut Terminal, img: &RgbImage) -> ova_core::Result<()> {
-    term.enter()?;
-    let theme = Theme::dark();
-    let caps = *term.capabilities();
-    let metrics = term.cell_metrics();
-
-    let mut dirty = true;
-    loop {
-        if term.poll_resize().is_some() {
-            dirty = true;
-        }
-        if dirty {
-            draw_frame(term, &theme, &caps, metrics, img)?;
-            dirty = false;
-        }
-        if let Some(Event::Key(k)) = term.read_event(Some(Duration::from_millis(100)))? {
-            if is_quit(&k) {
-                break;
+fn wish(args: &[String]) -> Result<Wish, String> {
+    let paths = || {
+        let p = Paths::usual();
+        format!(
+            "Réglages   {}\nMémoire    {}\nImages     {}\nReçus      {}",
+            p.config.display(),
+            p.state.display(),
+            p.cache.display(),
+            p.downloads.display()
+        )
+    };
+    match args {
+        [] => Ok(Wish::Run(None)),
+        [one] => match one.as_str() {
+            "aide" | "help" | "-h" | "--help" => Ok(Wish::Say(HELP.into())),
+            "version" | "-V" | "--version" => {
+                Ok(Wish::Say(format!("ova {}", env!("CARGO_PKG_VERSION"))))
             }
+            "fichiers" => Ok(Wish::Say(paths())),
+            option if option.starts_with('-') => Err(format!("option inconnue : {option}")),
+            address => match address.parse() {
+                Ok(address) => Ok(Wish::Run(Some(address))),
+                Err(e) => Err(ova_client::app::explain(&e)),
+            },
+        },
+        _ => Err("une seule adresse à la fois".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let outcome = wish(&args).and_then(|wish| match wish {
+        Wish::Say(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Wish::Run(address) => start(address),
+    });
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ova : {e}\n(« ova aide » montre comment s'en servir)");
+            ExitCode::FAILURE
         }
     }
+}
 
-    term.leave()?;
-    // Printed on the restored (normal) screen — proof the terminal came back.
-    println!(
-        "Ova — terminal restauré proprement. Palier image : {} · vidéo : {} · cellule : {}×{}px.",
-        caps.image.label(),
-        if caps.video { "oui" } else { "non" },
-        metrics.w,
-        metrics.h,
+/// Note what happens in the file named by `OVA_LOG`, if there is one.
+fn keep_a_log() -> Result<(), String> {
+    let Some(path) = std::env::var_os("OVA_LOG").filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("OVA_LOG : {} : {e}", path.to_string_lossy()))?;
+    let wanted = "warn,ova=debug,ova_client=debug,ova_media=debug,ova_net=debug";
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(wanted))
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(file))
+        .init();
+    tracing::info!(
+        "ova {} sur {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
     );
     Ok(())
 }
 
-/// Compose and present one frame, then overlay any out-of-band graphics.
-fn draw_frame(
-    term: &mut Terminal,
-    theme: &Theme,
-    caps: &Capabilities,
-    metrics: CellMetrics,
-    img: &RgbImage,
-) -> ova_core::Result<()> {
-    let size = term.size();
-    let mut surf = Surface::new(size);
+fn start(address: Option<ServerAddr>) -> Result<(), String> {
+    keep_a_log()?;
+    let paths = Paths::usual();
+    let config = Config::load(&paths.config).map_err(|e| e.to_string())?;
+    let state = State::load(&paths.state).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let outcome = runtime.block_on(ova_client::run(Options {
+        paths,
+        config,
+        state,
+        address,
+    }));
+    // A file being read somewhere must not keep the program.
+    runtime.shutdown_background();
+    outcome
+}
 
-    // Themed background.
-    let bg = Cell::styled(' ', Color::Rgb(theme.fg), Color::Rgb(theme.bg), Attrs::NONE);
-    surf.fill(surf.area(), &bg);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Title.
-    draw_banner(&mut surf, theme, "Ova — démo M1 · images HD", 0);
-
-    // Discreet compatibility banner (only when images are unavailable).
-    if let Some(note) = compat_note(caps) {
-        draw_centered(
-            &mut surf,
-            note.as_str(),
-            1,
-            Color::Rgb(theme.warn),
-            Color::Rgb(theme.bg),
-            Attrs::NONE,
-        );
+    fn wish_of(args: &[&str]) -> Result<Wish, String> {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        wish(&args)
     }
 
-    // Image area between the title and the two reserved bottom rows.
-    let top = 2u16;
-    let reserved = 2u16; // hint row + status bar
-    let mut placement = ImagePlacement::Cells {
-        area: Rect::new(0, top, 0, 0),
-    };
-    if size.h > top + reserved && size.w > 0 {
-        let area = Rect::new(0, top, size.w, size.h - top - reserved);
-        placement = place_image(&mut surf, caps, metrics, img, area);
-        if !placement.is_shown() {
-            draw_centered(
-                &mut surf,
-                "[ image non disponible dans ce terminal ]",
-                area.y + area.h / 2,
-                Color::Rgb(theme.dim),
-                Color::Rgb(theme.bg),
-                Attrs::NONE,
-            );
+    #[test]
+    fn arguments_are_understood() {
+        assert!(matches!(wish_of(&[]), Ok(Wish::Run(None))));
+        let Ok(Wish::Run(Some(a))) = wish_of(&["exemple.fr"]) else {
+            panic!("an address");
+        };
+        assert_eq!(a.to_string(), "exemple.fr:25565");
+        assert!(matches!(wish_of(&["--help"]), Ok(Wish::Say(t)) if t.contains("Ctrl+K")));
+        assert!(matches!(wish_of(&["version"]), Ok(Wish::Say(_))));
+        for bad in [&["--rapide"][..], &["a:b:c"], &["a", "b"]] {
+            assert!(wish_of(bad).is_err(), "{bad:?}");
         }
     }
-
-    // Hint row, then the permanent status bar.
-    if size.h >= 2 {
-        draw_centered(
-            &mut surf,
-            "q / Échap / Ctrl-C : quitter",
-            size.h - 2,
-            Color::Rgb(theme.dim),
-            Color::Rgb(theme.bg),
-            Attrs::NONE,
-        );
-    }
-    draw_status_bar(&mut surf, theme, caps, Some("Ova"));
-
-    term.present(&surf)?;
-
-    // Out-of-band graphics are drawn over the grid, after the cell frame.
-    if let ImagePlacement::Graphics {
-        at, clear, bytes, ..
-    } = placement
-    {
-        let mut combined = clear;
-        combined.extend_from_slice(&bytes);
-        term.write_graphics(at, &combined)?;
-    }
-    Ok(())
-}
-
-/// Non-interactive fallback: report capabilities and show an ASCII preview.
-fn run_smoke(term: &Terminal, img: &RgbImage) {
-    let caps = term.capabilities();
-    let metrics = term.cell_metrics();
-    let yn = |b: bool| if b { "oui" } else { "non" };
-    let model = match caps.image {
-        ova_term::ImageTier::Kitty | ova_term::ImageTier::Iterm2 | ova_term::ImageTier::Sixel => {
-            "protocole graphique (hors bande)"
-        }
-        ova_term::ImageTier::HalfBlock => "demi-blocs truecolor (dans la grille)",
-        ova_term::ImageTier::None => "aucune (mode texte)",
-    };
-
-    println!("Ova — démo M1 (environnement non interactif → aperçu texte)\n");
-    println!("  Terminal interactif : non (stdin/stdout ne sont pas un TTY)");
-    println!("  Palier image        : {} → {}", caps.image.label(), model);
-    println!("  Vidéo inline        : {}", yn(caps.video));
-    println!("  Truecolor           : {}", yn(caps.truecolor));
-    println!("  Souris              : {}", yn(caps.mouse));
-    println!("  Synchronized output : {}", yn(caps.sync_output));
-    println!(
-        "  Taille de cellule   : {}×{} px (défaut si non sondé)",
-        metrics.w, metrics.h
-    );
-    println!(
-        "\n  Aperçu ASCII de l'image de démonstration ({}×{} px) :\n",
-        img.width(),
-        img.height()
-    );
-    print_ascii_preview(img, 72, 30);
-    println!(
-        "\n  Dans un terminal réel : image à la meilleure qualité possible (kitty/sixel/iTerm2,"
-    );
-    println!("  sinon demi-blocs), ligne d'état permanente, et restauration propre à la sortie.");
-}
-
-/// Render `img` as a small luminance-ramp ASCII picture.
-fn print_ascii_preview(img: &RgbImage, cols: u32, rows: u32) {
-    const RAMP: &[u8] = b" .:-=+*#%@";
-    if img.is_empty() || cols == 0 || rows == 0 {
-        return;
-    }
-    for ry in 0..rows {
-        let mut line = String::with_capacity(cols as usize);
-        for rx in 0..cols {
-            let sx = (rx * img.width() / cols).min(img.width() - 1);
-            let sy = (ry * img.height() / rows).min(img.height() - 1);
-            let l = img.pixel(sx, sy).luma().clamp(0.0, 1.0);
-            let idx = (l * (RAMP.len() - 1) as f32).round() as usize;
-            line.push(char::from(RAMP[idx]));
-        }
-        println!("  {line}");
-    }
-}
-
-fn is_quit(k: &Key) -> bool {
-    matches!(k.code, KeyCode::Esc)
-        || (k.code == KeyCode::Char('q') && k.mods.is_empty())
-        || (k.code == KeyCode::Char('c') && k.mods.contains(Modifiers::CTRL))
-}
-
-/// A procedurally generated demo image: a rainbow ring ("O" for Ova) on a soft
-/// vertical gradient. Exercises truecolor gradients and sharp edges.
-fn demo_image(w: u32, h: u32) -> RgbImage {
-    let cx = w as f32 / 2.0;
-    let cy = h as f32 / 2.0;
-    let maxr = cx.min(cy);
-    let r_outer = maxr * 0.82;
-    let r_inner = maxr * 0.58;
-    let top = Rgb::from_u32(0x0a_0f_1e);
-    let bottom = Rgb::from_u32(0x02_03_0a);
-
-    RgbImage::from_fn(w, h, |x, y| {
-        let fx = x as f32;
-        let fy = y as f32;
-        let bg = top.lerp(bottom, fy / h as f32);
-
-        let dx = fx - cx;
-        let dy = fy - cy;
-        let dist = dx.hypot(dy);
-
-        if (r_inner..=r_outer).contains(&dist) {
-            let hue = (dy.atan2(dx) / (2.0 * PI)) + 0.5;
-            hsv_to_rgb(hue, 0.85, 1.0)
-        } else if dist < r_inner {
-            let glow = 1.0 - dist / r_inner;
-            Rgb::from_u32(0x10_18_26).lerp(Rgb::from_u32(0x1b_3a_5b), glow)
-        } else {
-            let v = ((dist - r_outer) / maxr).clamp(0.0, 1.0);
-            bg.lerp(Rgb::BLACK, v * 0.6)
-        }
-    })
-}
-
-/// HSV (all in `0.0..=1.0`) to RGB.
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Rgb {
-    let h6 = (h.fract() + 1.0).fract() * 6.0;
-    let i = h6.floor() as i32;
-    let f = h6 - i as f32;
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - s * f);
-    let t = v * (1.0 - s * (1.0 - f));
-    let (r, g, b) = match i.rem_euclid(6) {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    let to = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Rgb::new(to(r), to(g), to(b))
 }

@@ -14,18 +14,24 @@ workspace = true
 ova-core.workspace = true
 ova-term.workspace = true
 ova-ui.workspace = true
+ova-media.workspace = true
 ova-net.workspace = true
 ova-proto.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 rand.workspace = true
 # Content hashes of files sent and received (rented, §0).
 blake3.workspace = true
 # Config file: human-editable TOML (rented, §0).
 serde.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
+dirs.workspace = true
+jiff.workspace = true
+qrcode.workspace = true
 
 # Test-only: the end-to-end tests drive a real in-process server over loopback.
 # These never become part of the shipped client (layering, §4).
@@ -33,7 +39,7 @@ toml.workspace = true
 ova-server.workspace = true
 ova-auth.workspace = true
 ova-store.workspace = true
-tracing-subscriber.workspace = true
+image.workspace = true
 
 [[bin]]
 name = "ova"

@@ -45,7 +45,7 @@ fn unexpected(msg: ServerMsg) -> TransferError {
     match msg {
         ServerMsg::Error { detail, .. } => TransferError::Refused(detail),
         other => {
-            tracing::warn!("réponse inattendue : {other:?}");
+            tracing::warn!("réponse inattendue : {}", super::kind(&other));
             TransferError::Refused("réponse inattendue du serveur".into())
         }
     }
@@ -302,11 +302,12 @@ fn write_file(
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // The same file may be received twice at once: each writes its own.
     let mut partial = dest.as_os_str().to_owned();
-    partial.push(".partiel");
+    partial.push(format!(".{:08x}.partiel", rand::random::<u32>()));
     let partial = PathBuf::from(partial);
     let written = (|| {
-        let mut file = File::create(&partial)?;
+        let mut file = File::create_new(&partial)?;
         let mut hasher = blake3::Hasher::new();
         let mut received = 0;
         while let Some(piece) = pieces.blocking_recv() {
@@ -331,14 +332,43 @@ fn write_file(
     written
 }
 
+/// A name that is only a name, on any system: no folders, no signs Windows gives
+/// a meaning to, none of its devices. The server cleans names too, but a client
+/// trusts no one with its disk.
+fn safe_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean = |c: char| match c {
+        '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+        c if c.is_control() => '_',
+        c => c,
+    };
+    let name: String = last.chars().map(clean).collect();
+    let name = name.trim_end_matches(['.', ' ']).trim_start();
+    if name.is_empty() {
+        return "fichier".into();
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let numbered = |device: &str| {
+        let number = stem
+            .get(..3)
+            .filter(|s| s.eq_ignore_ascii_case(device))
+            .and_then(|_| stem.get(3..));
+        number.is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    let device = ["con", "prn", "aux", "nul"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d));
+    if device || numbered("com") || numbered("lpt") {
+        return format!("_{name}");
+    }
+    name.into()
+}
+
 /// A path in `dir` for a file called `name` that does not exist yet: `photo.png`,
 /// then `photo (2).png`, and so on.
 #[must_use]
 pub fn free_path(dir: &Path, name: &str) -> PathBuf {
-    // The server cleans names too, but a client trusts no one with its disk.
-    let name = Path::new(name)
-        .file_name()
-        .map_or_else(|| "fichier".into(), |n| n.to_string_lossy().into_owned());
+    let name = safe_name(name);
     let first = dir.join(&name);
     if !first.exists() {
         return first;
@@ -399,6 +429,20 @@ mod tests {
         assert_eq!(free_path(&dir, "../../x"), dir.join("x"));
         assert_eq!(free_path(&dir, ".."), dir.join("fichier"));
         std::fs::remove_dir_all(&dir).unwrap();
+        for (name, safe) in [
+            ("C:\\Windows\\notepad.exe", "notepad.exe"),
+            ("photo.png:caché", "photo.png_caché"),
+            ("quoi ? <non>.txt", "quoi _ _non_.txt"),
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("Com1.log", "_Com1.log"),
+            ("comme.log", "comme.log"),
+            ("fin. . ", "fin"),
+            ("a\u{7}b", "a_b"),
+            ("", "fichier"),
+        ] {
+            assert_eq!(safe_name(name), safe, "{name:?}");
+        }
     }
 
     #[test]

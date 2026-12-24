@@ -1,302 +1,261 @@
-//! Keybindings: the actions the TUI exposes, and the keys bound to them.
+//! Keys: their names, and what they do from anywhere in the program.
 //!
-//! This is config, not rendering: a [`Keymap`] maps a [`Key`] (a parsed chord
-//! like `ctrl+c` or `enter`) to an [`Action`]. The default map ships sensible
-//! bindings; a user's config file overrides individual actions. The TUI event
-//! loop (later) translates a terminal key event into a [`Key`] and looks up the
-//! action — so bindings are data, testable without a terminal.
+//! What a key does depends first on where the keyboard is: a letter typed in the
+//! composer is a letter. The [`Action`]s here are those that work everywhere;
+//! the user can move them to other keys. All of them, and many more, can also be
+//! reached through the command palette, so that no key is indispensable.
 
 use std::collections::HashMap;
-use std::fmt;
 
-/// Something the user can do in the TUI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Action {
-    /// Quit the application.
-    Quit,
-    /// Show help.
-    Help,
-    /// Focus the message composer.
-    FocusInput,
-    /// Send the composed message.
-    Send,
-    /// Next / previous channel in the current server.
-    NextChannel,
-    /// Previous channel.
-    PrevChannel,
-    /// Next / previous server.
-    NextServer,
-    /// Previous server.
-    PrevServer,
-    /// Scroll the message view up / down.
-    ScrollUp,
-    /// Scroll down.
-    ScrollDown,
-    /// Toggle microphone mute in a call.
-    ToggleMute,
-    /// Toggle camera sharing.
-    ToggleCamera,
-    /// Toggle screen sharing.
-    ToggleScreen,
-}
+use ova_term::{Key, KeyCode, Modifiers};
 
-impl Action {
-    /// Every action, in a stable order (for config generation and help).
-    pub const ALL: &'static [Action] = &[
-        Action::Quit,
-        Action::Help,
-        Action::FocusInput,
-        Action::Send,
-        Action::NextChannel,
-        Action::PrevChannel,
-        Action::NextServer,
-        Action::PrevServer,
-        Action::ScrollUp,
-        Action::ScrollDown,
-        Action::ToggleMute,
-        Action::ToggleCamera,
-        Action::ToggleScreen,
-    ];
-
-    /// The stable config name (kebab-case).
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Action::Quit => "quit",
-            Action::Help => "help",
-            Action::FocusInput => "focus-input",
-            Action::Send => "send",
-            Action::NextChannel => "next-channel",
-            Action::PrevChannel => "prev-channel",
-            Action::NextServer => "next-server",
-            Action::PrevServer => "prev-server",
-            Action::ScrollUp => "scroll-up",
-            Action::ScrollDown => "scroll-down",
-            Action::ToggleMute => "toggle-mute",
-            Action::ToggleCamera => "toggle-camera",
-            Action::ToggleScreen => "toggle-screen",
+macro_rules! actions {
+    ($($(#[$doc:meta])* $variant:ident $name:literal $key:literal $label:literal;)*) => {
+        /// Something a key does from anywhere.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Action {
+            $($(#[$doc])* $variant,)*
         }
-    }
 
-    /// Parse a config name.
-    #[must_use]
-    pub fn from_name(s: &str) -> Option<Action> {
-        Action::ALL.iter().copied().find(|a| a.name() == s)
-    }
-}
+        impl Action {
+            /// Every action, in the order help shows them.
+            pub const ALL: &'static [Action] = &[$(Action::$variant),*];
 
-/// A key code (the non-modifier part of a chord).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyCode {
-    /// A printable character (stored lowercase; use `shift` for upper).
-    Char(char),
-    /// Return / Enter.
-    Enter,
-    /// Escape.
-    Esc,
-    /// Tab.
-    Tab,
-    /// Backspace.
-    Backspace,
-    /// Arrow keys.
-    Up,
-    /// Down arrow.
-    Down,
-    /// Left arrow.
-    Left,
-    /// Right arrow.
-    Right,
-}
+            /// Its name in the configuration file.
+            #[must_use]
+            pub fn name(self) -> &'static str {
+                match self { $(Action::$variant => $name),* }
+            }
 
-/// A key chord: a code plus modifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Key {
-    /// Control held.
-    pub ctrl: bool,
-    /// Alt / Meta held.
-    pub alt: bool,
-    /// Shift held (only meaningful for named keys; a char carries its own case).
-    pub shift: bool,
-    /// The base code.
-    pub code: KeyCode,
-}
+            /// Its key, unless configured otherwise.
+            #[must_use]
+            pub fn default_key(self) -> &'static str {
+                match self { $(Action::$variant => $key),* }
+            }
 
-impl Key {
-    /// A plain character key.
-    #[must_use]
-    pub fn char(c: char) -> Self {
-        Self {
-            ctrl: false,
-            alt: false,
-            shift: false,
-            code: KeyCode::Char(c.to_ascii_lowercase()),
-        }
-    }
-
-    /// A named key with no modifiers.
-    #[must_use]
-    pub fn named(code: KeyCode) -> Self {
-        Self {
-            ctrl: false,
-            alt: false,
-            shift: false,
-            code,
-        }
-    }
-
-    /// Add Control.
-    #[must_use]
-    pub fn ctrl(mut self) -> Self {
-        self.ctrl = true;
-        self
-    }
-
-    /// Parse a chord string like `ctrl+c`, `alt+enter`, `q`, `up`. Modifiers
-    /// (`ctrl`/`alt`/`shift`, any order) precede the key, joined by `+`.
-    ///
-    /// # Errors
-    /// Returns `Err` with the offending token on an unknown modifier or key.
-    pub fn parse(s: &str) -> Result<Self, String> {
-        let s = s.trim();
-        if s.is_empty() {
-            return Err("empty key".into());
-        }
-        let mut key = Key {
-            ctrl: false,
-            alt: false,
-            shift: false,
-            code: KeyCode::Enter, // placeholder, always overwritten
-        };
-        let parts: Vec<&str> = s.split('+').collect();
-        let (mods, last) = parts.split_at(parts.len() - 1);
-        for m in mods {
-            match m.trim().to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => key.ctrl = true,
-                "alt" | "meta" | "option" => key.alt = true,
-                "shift" => key.shift = true,
-                other => return Err(format!("unknown modifier `{other}`")),
+            /// What it does, for people.
+            #[must_use]
+            pub fn label(self) -> &'static str {
+                match self { $(Action::$variant => $label),* }
             }
         }
-        let token = last[0].trim();
-        key.code = parse_code(token)?;
-        // A lone character carries its own case; normalise to lowercase + shift.
-        if let KeyCode::Char(c) = key.code {
-            if c.is_ascii_uppercase() {
-                key.shift = true;
-                key.code = KeyCode::Char(c.to_ascii_lowercase());
-            }
-        }
-        Ok(key)
-    }
+    };
 }
 
-fn parse_code(token: &str) -> Result<KeyCode, String> {
-    let lower = token.to_ascii_lowercase();
-    Ok(match lower.as_str() {
-        "enter" | "return" => KeyCode::Enter,
-        "esc" | "escape" => KeyCode::Esc,
+actions! {
+    /// Show the keys.
+    Help "help" "f1" "Aide : toutes les touches";
+    /// Search commands, conversations and people.
+    Palette "palette" "ctrl+k" "Chercher une commande, une conversation, une personne";
+    /// Go to the next part of the screen.
+    NextPanel "next-panel" "tab" "Zone suivante";
+    /// Go to the previous part of the screen.
+    PrevPanel "prev-panel" "shift+tab" "Zone précédente";
+    /// Open the next conversation.
+    NextChat "next-chat" "alt+down" "Conversation suivante";
+    /// Open the previous conversation.
+    PrevChat "prev-chat" "alt+up" "Conversation précédente";
+    /// Open the next conversation with unread messages.
+    NextUnread "next-unread" "ctrl+n" "Conversation non lue suivante";
+    /// Scroll the messages up.
+    ScrollUp "scroll-up" "pageup" "Remonter dans les messages";
+    /// Scroll the messages down.
+    ScrollDown "scroll-down" "pagedown" "Redescendre dans les messages";
+    /// Attach a file.
+    Attach "attach" "ctrl+o" "Joindre un fichier";
+    /// Show or hide the conversations.
+    ToggleSidebar "toggle-sidebar" "f2" "Afficher ou masquer les conversations";
+    /// Show or hide the members.
+    ToggleMembers "toggle-members" "f3" "Afficher ou masquer les membres";
+    /// Show the call instead of the messages, or the other way round.
+    ToggleCallView "toggle-call-view" "f4" "Passer des messages à l'appel et inversement";
+    /// Mute or unmute the microphone.
+    ToggleMute "toggle-mute" "f5" "Couper ou rouvrir le micro";
+    /// Share or stop sharing the camera.
+    ToggleCamera "toggle-camera" "f6" "Partager la caméra ou arrêter";
+    /// Share or stop sharing the screen.
+    ToggleScreen "toggle-screen" "f7" "Partager l'écran ou arrêter";
+    /// Call, join or hang up.
+    ToggleCall "toggle-call" "f8" "Appeler, rejoindre l'appel ou raccrocher";
+    /// Silence or restore everybody.
+    ToggleDeafen "toggle-deafen" "f9" "Couper ou rétablir le son";
+    /// Quit.
+    Quit "quit" "ctrl+q" "Quitter Ova";
+}
+
+/// Read a key as written in the configuration: `ctrl+k`, `alt+entrée`, `f5`…
+///
+/// # Errors
+/// Says what was not understood.
+pub fn parse_key(text: &str) -> Result<Key, String> {
+    let text = text.trim();
+    // `ctrl++` is the plus key.
+    let (mods, name) = match text.strip_suffix('+') {
+        Some(rest) if rest.is_empty() || rest.ends_with('+') => (rest.trim_end_matches('+'), "+"),
+        _ => text.rsplit_once('+').unwrap_or(("", text)),
+    };
+    let mut held = Modifiers::NONE;
+    for m in mods.split('+').map(str::trim).filter(|m| !m.is_empty()) {
+        held = held.with(match m.to_lowercase().as_str() {
+            "ctrl" | "control" => Modifiers::CTRL,
+            "alt" | "meta" | "option" => Modifiers::ALT,
+            "shift" | "maj" => Modifiers::SHIFT,
+            _ => return Err(format!("touche de modification inconnue : {m}")),
+        });
+    }
+    let name = name.trim();
+    let code = match name.to_lowercase().as_str() {
+        "enter" | "return" | "entrée" | "entree" => KeyCode::Enter,
+        "esc" | "escape" | "échap" | "echap" => KeyCode::Esc,
         "tab" => KeyCode::Tab,
-        "backspace" | "bksp" => KeyCode::Backspace,
-        "up" => KeyCode::Up,
-        "down" => KeyCode::Down,
-        "left" => KeyCode::Left,
-        "right" => KeyCode::Right,
-        "space" => KeyCode::Char(' '),
+        "backspace" | "retour" => KeyCode::Backspace,
+        "delete" | "del" | "suppr" => KeyCode::Delete,
+        "insert" | "inser" => KeyCode::Insert,
+        "space" | "espace" => KeyCode::Char(' '),
+        "up" | "haut" => KeyCode::Up,
+        "down" | "bas" => KeyCode::Down,
+        "left" | "gauche" => KeyCode::Left,
+        "right" | "droite" => KeyCode::Right,
+        "home" | "début" | "debut" => KeyCode::Home,
+        "end" | "fin" => KeyCode::End,
+        "pageup" | "pgpréc" | "pgprec" => KeyCode::PageUp,
+        "pagedown" | "pgsuiv" => KeyCode::PageDown,
+        f if f.len() > 1 && f.starts_with('f') => match f[1..].parse() {
+            Ok(n @ 1..=12) => KeyCode::F(n),
+            _ => return Err(format!("touche inconnue : {name}")),
+        },
         _ => {
-            let mut chars = token.chars();
+            let mut chars = name.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => KeyCode::Char(c),
-                _ => return Err(format!("unknown key `{token}`")),
+                _ => return Err(format!("touche inconnue : {name:?}")),
             }
         }
-    })
+    };
+    let key = canonical(Key::new(code, held));
+    // What terminals cannot tell apart from the most basic keys.
+    if let (KeyCode::Char(c), true) = (key.code, key.mods == Modifiers::CTRL) {
+        let same = match c {
+            'i' => "Tab",
+            'm' => "Entrée",
+            'h' => "Retour arrière",
+            '[' => "Échap",
+            _ => return Ok(key),
+        };
+        return Err(format!("{text} se confond avec {same} dans un terminal"));
+    }
+    Ok(key)
 }
 
-impl fmt::Display for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.ctrl {
-            write!(f, "ctrl+")?;
-        }
-        if self.alt {
-            write!(f, "alt+")?;
-        }
-        let named = match self.code {
-            KeyCode::Char(' ') => "space".to_string(),
-            KeyCode::Char(c) => c.to_string(),
-            KeyCode::Enter => "enter".into(),
-            KeyCode::Esc => "esc".into(),
-            KeyCode::Tab => "tab".into(),
-            KeyCode::Backspace => "backspace".into(),
-            KeyCode::Up => "up".into(),
-            KeyCode::Down => "down".into(),
-            KeyCode::Left => "left".into(),
-            KeyCode::Right => "right".into(),
-        };
-        if self.shift && !matches!(self.code, KeyCode::Char(_)) {
-            write!(f, "shift+")?;
-        }
-        f.write_str(&named)
+/// The form in which terminals report a key.
+fn canonical(key: Key) -> Key {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    if key.mods == Modifiers::SHIFT {
+        let upper = c.to_uppercase().next().unwrap_or(c);
+        Key::char(upper)
+    } else if key.mods.contains(Modifiers::CTRL) {
+        Key::new(KeyCode::Char(c.to_ascii_lowercase()), key.mods)
+    } else {
+        key
     }
 }
 
-/// A binding table from keys to actions.
+/// The name of a key, as people read it: `Ctrl+K`, `Maj+Tab`.
+#[must_use]
+pub fn key_name(key: Key) -> String {
+    let mut name = String::new();
+    for (held, text) in [
+        (Modifiers::CTRL, "Ctrl+"),
+        (Modifiers::ALT, "Alt+"),
+        (Modifiers::SHIFT, "Maj+"),
+    ] {
+        if key.mods.contains(held) {
+            name.push_str(text);
+        }
+    }
+    match key.code {
+        KeyCode::Char(' ') => name.push_str("Espace"),
+        KeyCode::Char(c) if name.is_empty() => name.push(c),
+        KeyCode::Char(c) => name.extend(c.to_uppercase()),
+        KeyCode::Enter => name.push_str("Entrée"),
+        KeyCode::Esc => name.push_str("Échap"),
+        KeyCode::Tab => name.push_str("Tab"),
+        KeyCode::Backspace => name.push_str("Retour"),
+        KeyCode::Delete => name.push_str("Suppr"),
+        KeyCode::Insert => name.push_str("Inser"),
+        KeyCode::Up => name.push('↑'),
+        KeyCode::Down => name.push('↓'),
+        KeyCode::Left => name.push('←'),
+        KeyCode::Right => name.push('→'),
+        KeyCode::Home => name.push_str("Début"),
+        KeyCode::End => name.push_str("Fin"),
+        KeyCode::PageUp => name.push_str("PgPréc"),
+        KeyCode::PageDown => name.push_str("PgSuiv"),
+        KeyCode::F(n) => name.push_str(&format!("F{n}")),
+    }
+    name
+}
+
+/// Which key does what, from anywhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keymap {
-    bindings: HashMap<Key, Action>,
+    keys: HashMap<Key, Action>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
-        let mut m = Keymap {
-            bindings: HashMap::new(),
-        };
-        m.bind(Key::char('q').ctrl(), Action::Quit);
-        m.bind(Key::char('?'), Action::Help);
-        m.bind(Key::char('i'), Action::FocusInput);
-        m.bind(Key::named(KeyCode::Enter), Action::Send);
-        m.bind(Key::char('j'), Action::NextChannel);
-        m.bind(Key::char('k'), Action::PrevChannel);
-        m.bind(Key::char('j').ctrl(), Action::NextServer);
-        m.bind(Key::char('k').ctrl(), Action::PrevServer);
-        m.bind(Key::named(KeyCode::Up), Action::ScrollUp);
-        m.bind(Key::named(KeyCode::Down), Action::ScrollDown);
-        m.bind(Key::char('m'), Action::ToggleMute);
-        m.bind(Key::char('c'), Action::ToggleCamera);
-        m.bind(Key::char('s'), Action::ToggleScreen);
-        m
+        let keys = Action::ALL
+            .iter()
+            .filter_map(|a| Some((parse_key(a.default_key()).ok()?, *a)))
+            .collect();
+        Self { keys }
     }
 }
 
 impl Keymap {
-    /// Bind `key` to `action`, replacing any previous action for that key.
-    pub fn bind(&mut self, key: Key, action: Action) {
-        self.bindings.insert(key, action);
-    }
-
-    /// The action bound to `key`, if any.
-    #[must_use]
-    pub fn action(&self, key: Key) -> Option<Action> {
-        self.bindings.get(&key).copied()
-    }
-
-    /// Apply user overrides (`action-name` → `chord`) on top of the defaults.
+    /// The usual keys, but for the actions `changes` gives others to.
     ///
     /// # Errors
-    /// On an unknown action name or an unparseable chord.
-    pub fn apply_overrides<'a, I>(&mut self, overrides: I) -> Result<(), String>
-    where
-        I: IntoIterator<Item = (&'a str, &'a str)>,
-    {
-        for (action_name, chord) in overrides {
-            let action = Action::from_name(action_name)
-                .ok_or_else(|| format!("unknown action `{action_name}`"))?;
-            let key = Key::parse(chord)?;
-            // Rebinding an action moves it: drop its previous key(s) first so a
-            // remap doesn't leave the old key triggering it.
-            self.bindings.retain(|_, a| *a != action);
-            self.bind(key, action);
+    /// Says which name or key was not understood, or which key is given twice.
+    pub fn with<'a>(changes: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Self, String> {
+        let mut map = Self::default();
+        let mut changed = HashMap::new();
+        for (name, key) in changes {
+            let action = Action::ALL
+                .iter()
+                .find(|a| a.name() == name)
+                .ok_or_else(|| format!("action inconnue : {name}"))?;
+            let key = parse_key(key).map_err(|e| format!("{name} : {e}"))?;
+            if let Some(other) = changed.insert(key, *action) {
+                return Err(format!(
+                    "{} sert à la fois à {name} et à {}",
+                    key_name(key),
+                    other.name()
+                ));
+            }
+            map.keys.retain(|_, a| a != action);
         }
-        Ok(())
+        // A key taken from an action that was not moved leaves it without one.
+        map.keys.extend(changed);
+        Ok(map)
+    }
+
+    /// What a key does.
+    #[must_use]
+    pub fn action(&self, key: Key) -> Option<Action> {
+        self.keys.get(&key).copied()
+    }
+
+    /// The key of an action, for people; empty if it has none.
+    #[must_use]
+    pub fn key_of(&self, action: Action) -> String {
+        self.keys
+            .iter()
+            .find(|(_, a)| **a == action)
+            .map(|(k, _)| key_name(*k))
+            .unwrap_or_default()
     }
 }
 
@@ -305,49 +264,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_chords() {
-        assert_eq!(Key::parse("ctrl+c").unwrap(), Key::char('c').ctrl());
-        assert_eq!(Key::parse("q").unwrap(), Key::char('q'));
-        assert_eq!(Key::parse("enter").unwrap(), Key::named(KeyCode::Enter));
-        assert_eq!(Key::parse("up").unwrap(), Key::named(KeyCode::Up));
-        // Uppercase char normalises to lowercase + shift.
-        let big = Key::parse("A").unwrap();
-        assert_eq!(big.code, KeyCode::Char('a'));
-        assert!(big.shift);
-        assert!(Key::parse("hyper+x").is_err());
-        assert!(Key::parse("").is_err());
-    }
-
-    #[test]
-    fn display_round_trips_through_parse() {
-        for chord in ["ctrl+c", "alt+enter", "q", "up", "space"] {
-            let k = Key::parse(chord).unwrap();
-            assert_eq!(Key::parse(&k.to_string()).unwrap(), k, "{chord}");
+    fn keys_are_written_as_one_would_say_them() {
+        for (text, name) in [
+            ("ctrl+k", "Ctrl+K"),
+            ("Alt+Entrée", "Alt+Entrée"),
+            ("maj+tab", "Maj+Tab"),
+            ("F5", "F5"),
+            ("espace", "Espace"),
+            ("ctrl++", "Ctrl++"),
+            ("+", "+"),
+            ("shift+a", "A"),
+            ("é", "é"),
+            ("ctrl+alt+suppr", "Ctrl+Alt+Suppr"),
+            ("pgprec", "PgPréc"),
+        ] {
+            assert_eq!(key_name(parse_key(text).unwrap()), name, "{text}");
+        }
+        for bad in ["", "hyper+x", "f13", "ctrl+", "entre"] {
+            assert!(parse_key(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn default_map_covers_every_action() {
-        let m = Keymap::default();
+    fn keys_a_terminal_confuses_are_refused() {
+        let e = parse_key("ctrl+m").unwrap_err();
+        assert!(e.contains("Entrée"), "{e}");
+        assert!(parse_key("ctrl+i").is_err());
+    }
+
+    #[test]
+    fn every_action_has_a_key_of_its_own() {
+        let map = Keymap::default();
+        assert_eq!(map.keys.len(), Action::ALL.len());
         for a in Action::ALL {
-            assert!(m.bindings.values().any(|b| b == a), "{} is bound", a.name());
+            assert!(!map.key_of(*a).is_empty(), "{}", a.name());
         }
-        assert_eq!(m.action(Key::char('q').ctrl()), Some(Action::Quit));
     }
 
     #[test]
-    fn override_remaps_and_frees_the_old_key() {
-        let mut m = Keymap::default();
-        m.apply_overrides([("quit", "ctrl+x")]).unwrap();
-        assert_eq!(m.action(Key::char('x').ctrl()), Some(Action::Quit));
-        // The old Ctrl+Q no longer quits.
-        assert_eq!(m.action(Key::char('q').ctrl()), None);
-    }
-
-    #[test]
-    fn override_rejects_bad_input() {
-        let mut m = Keymap::default();
-        assert!(m.apply_overrides([("fly", "ctrl+f")]).is_err());
-        assert!(m.apply_overrides([("quit", "hyper+q")]).is_err());
+    fn actions_move_to_the_chosen_keys() {
+        let map = Keymap::with([("quit", "ctrl+x"), ("help", "ctrl+k")]).unwrap();
+        let does = |k: &str| map.action(parse_key(k).unwrap());
+        assert_eq!(does("ctrl+x"), Some(Action::Quit));
+        assert_eq!(does("ctrl+q"), None);
+        assert_eq!(does("ctrl+k"), Some(Action::Help), "taken from the palette");
+        assert_eq!(map.key_of(Action::Palette), "");
+        // Two actions can trade places.
+        let map = Keymap::with([("toggle-mute", "f6"), ("toggle-camera", "f5")]).unwrap();
+        assert_eq!(map.key_of(Action::ToggleMute), "F6");
+        assert_eq!(map.key_of(Action::ToggleCamera), "F5");
+        assert!(Keymap::with([("fly", "f1")]).is_err());
+        assert!(Keymap::with([("quit", "f1"), ("attach", "f1")]).is_err());
     }
 }

@@ -1,0 +1,152 @@
+//! Files: joining, seeing, saving.
+
+use ova_term::ImageTier;
+
+use crate::people::{write_png, TestServer};
+use crate::talk::write_to;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_from_one_to_the_other() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    let folder = alice.dir.join("photos");
+    std::fs::create_dir_all(folder.join("vacances")).unwrap();
+    let photo = folder.join("vacances").join("plage.png");
+    write_png(&photo, 640, 360);
+    std::fs::write(folder.join("vacances").join("liste.txt"), "crème solaire").unwrap();
+
+    alice.press("ctrl+o");
+    alice.see("Joindre un fichier").await;
+    alice.write(&folder.display().to_string());
+    alice.press("enter");
+    alice.see("vacances/").await;
+    alice.press("enter");
+    alice.see("plage.png").await;
+    alice.write("plage");
+    alice.press("enter");
+    alice.see("plage.png").await;
+    alice.see("prêt").await;
+    // Added by mistake, then taken back.
+    alice.press("ctrl+o");
+    alice.see("liste.txt").await;
+    alice.write("liste");
+    alice.press("enter");
+    alice.see("liste.txt · 14 octets · prêt").await;
+    alice.press("ctrl+x");
+    alice.see("liste.txt retiré").await;
+    alice.write("Regarde");
+    alice.press("enter");
+
+    bob.see("Alice : Regarde").await;
+    bob.press("ctrl+n");
+    bob.see("plage.png").await;
+    bob.until_pictures(1).await;
+    bob.press("up");
+    bob.see("v : voir").await;
+    bob.press("v");
+    bob.see("640 × 360").await;
+    bob.press("s");
+    bob.see("plage.png enregistré").await;
+    let saved = bob.files().downloads.join("plage.png");
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        std::fs::read(&photo).unwrap()
+    );
+    bob.press("esc");
+    bob.not_see("640 × 360").await;
+    // Again: not over the first one.
+    bob.press("s");
+    bob.see("plage (2).png enregistré").await;
+
+    // What was received is forgotten when logging out.
+    let cache = bob.files().cache.join("images");
+    assert!(std::fs::read_dir(&cache).unwrap().count() > 0);
+    bob.press("esc");
+    bob.go("se déconnecter");
+    bob.press("left enter");
+    bob.see("Connexion à").await;
+    assert!(!cache.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_sent_is_explained() {
+    let server = TestServer::with(ova_server::Settings {
+        require_email: false,
+        max_attachment_bytes: 1000,
+        ..ova_server::Settings::default()
+    });
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    let big = alice.dir.join("gros.bin");
+    std::fs::write(&big, vec![7; 2000]).unwrap();
+    alice.paste(&big.display().to_string());
+    alice.press("j");
+    alice.see("pas plus de").await;
+    let small = alice.dir.join("petit.bin");
+    std::fs::write(&small, vec![7; 900]).unwrap();
+    alice.paste(&format!("'{}'", small.display()));
+    alice.see("Coller son chemin").await;
+    alice.press("j");
+    // Sent at once, with no text: it leaves as soon as the file is there.
+    alice.press("enter");
+    alice.see("partira dès que").await;
+    alice.not_see("prêt").await;
+    alice.not_see("envoi 0").await;
+    alice.calm().await;
+    bob.see("Alice : petit.bin").await;
+    // A path can be pasted as a text too.
+    alice.paste(&small.display().to_string());
+    alice.press("c");
+    alice.see("petit.bin").await;
+    assert!(alice.screen().contains("› /"), "{}", alice.screen());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_pictures_files_can_still_be_saved() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    bob.tier(ImageTier::None);
+    bob.see("images ✗").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    let photo = alice.dir.join("photo.png");
+    write_png(&photo, 64, 64);
+    alice.paste(&photo.display().to_string());
+    alice.press("j");
+    alice.see("prêt").await;
+    alice.press("enter");
+    bob.see("Alice : photo.png").await;
+    bob.press("ctrl+n");
+    bob.see("photo.png · ").await;
+    bob.wait(100).await;
+    assert_eq!(bob.pictures(), 0);
+    bob.press("up v");
+    bob.see("ne montre pas d'images").await;
+    bob.press("s");
+    bob.see("photo.png enregistré").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_not_what_it_says() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    let fake = alice.dir.join("photo.png");
+    std::fs::write(&fake, b"\x89PNG\r\n\x1a\nmais en fait non").unwrap();
+    alice.paste(&fake.display().to_string());
+    alice.press("j");
+    alice.see("prêt").await;
+    alice.press("enter");
+    bob.see("Alice : photo.png").await;
+    bob.press("ctrl+n");
+    bob.see("photo.png · ").await;
+    bob.wait(200).await;
+    assert_eq!(bob.pictures(), 0);
+    bob.press("up v");
+    bob.see("image").await;
+    bob.press("esc");
+}

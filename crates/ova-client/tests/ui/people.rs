@@ -1,0 +1,407 @@
+//! A server, and people in front of Ova: keys in, screen out.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ova_auth::SecretKey;
+use ova_client::app::{App, AppEvent, Effect, Setup};
+use ova_client::keymap::parse_key;
+use ova_client::{Config, Paths, State};
+use ova_net::{tls, Identity, Server, ServerAddr};
+use ova_server::{serve, Capacity, Db, LogMailer, Service, Settings};
+use ova_store::BlobStore;
+use ova_term::{CellMetrics, Event, ImageTier, Key, KeyCode, Modifiers, Pixels, Size, Surface};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+pub const PASSWORD: &str = "un bon mot de passe";
+
+const SOON: Duration = Duration::from_secs(10);
+
+pub struct TestServer {
+    pub identity: Identity,
+    pub mailer: Arc<LogMailer>,
+    pub service: Service,
+    pub db: Db,
+    pub addr: ServerAddr,
+    local: SocketAddr,
+    running: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    dir: PathBuf,
+}
+
+impl TestServer {
+    pub fn start() -> Self {
+        Self::with(Settings {
+            require_email: false,
+            ..Settings::default()
+        })
+    }
+
+    pub fn with(settings: Settings) -> Self {
+        let dir = temporary("serveur");
+        let mailer = Arc::new(LogMailer::new());
+        let db = Db::in_memory().unwrap();
+        let service = Service::new(
+            db.clone(),
+            BlobStore::open(dir.join("blobs")).unwrap(),
+            mailer.clone(),
+            SecretKey::generate(),
+            settings,
+        );
+        let mut s = Self {
+            identity: tls::self_signed(vec!["ova".into()]).unwrap(),
+            mailer,
+            service,
+            db,
+            addr: ServerAddr::new("127.0.0.1", 0),
+            local: "127.0.0.1:0".parse().unwrap(),
+            running: None,
+            dir,
+        };
+        s.resume();
+        s
+    }
+
+    /// (Re)start on the same port, with the same data.
+    pub fn resume(&mut self) {
+        let server = (0..100)
+            .find_map(|_| {
+                Server::bind(self.local, &self.identity)
+                    .map_err(|_| std::thread::sleep(Duration::from_millis(20)))
+                    .ok()
+            })
+            .expect("the port is free again");
+        self.local = server.local_addr().unwrap();
+        self.addr.port = self.local.port();
+        let (stop, stopped) = oneshot::channel();
+        let service = self.service.clone();
+        let task = tokio::spawn(serve(server, service, Capacity::default(), async {
+            let _ = stopped.await;
+        }));
+        self.running = Some((stop, task));
+    }
+
+    pub async fn stop(&mut self) {
+        let (stop, task) = self.running.take().unwrap();
+        let _ = stop.send(());
+        timeout(SOON, task).await.unwrap().unwrap();
+    }
+
+    /// Its address and fingerprint, as given to people.
+    pub fn link(&self) -> ServerAddr {
+        ServerAddr {
+            fingerprint: Some(self.identity.fingerprint()),
+            ..self.addr.clone()
+        }
+    }
+
+    pub async fn id(&self, handle: &str) -> u64 {
+        let profile = self.db.profile_by_handle(handle.into()).await;
+        profile.unwrap().unwrap().id
+    }
+
+    /// Someone new, who just created their account.
+    pub async fn person(&self, handle: &str, name: &str) -> Person {
+        let mut p = Person::new(Size::new(110, 32));
+        p.app.start(Some(self.link()));
+        p.sign_up(handle, name).await;
+        p.see("Bienvenue").await;
+        p
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub fn temporary(what: &str) -> PathBuf {
+    let name = format!("ova-ui-{what}-{}", ova_auth::token::generate_token());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub struct Person {
+    pub app: App,
+    events: mpsc::Receiver<AppEvent>,
+    surface: Surface,
+    /// What was asked of the terminal so far.
+    pub effects: Vec<Effect>,
+    pub dir: PathBuf,
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Person {
+    /// In front of a window of this size, for the first time.
+    pub fn new(size: Size) -> Self {
+        Self::back(size, temporary("client"))
+    }
+
+    /// The same, with the files of an earlier time.
+    pub fn back(size: Size, dir: PathBuf) -> Self {
+        let paths = Paths::within(&dir);
+        let config = Config::load(&paths.config).unwrap();
+        let state = State::load(&paths.state).unwrap();
+        let (tx, events) = mpsc::channel(1024);
+        let mut p = Self {
+            app: App::new(Setup {
+                paths,
+                config,
+                state,
+                events: tx,
+            }),
+            events,
+            surface: Surface::new(size),
+            effects: Vec::new(),
+            dir,
+        };
+        p.tier(ImageTier::Kitty);
+        p
+    }
+
+    /// In a terminal that shows pictures this way.
+    pub fn tier(&mut self, tier: ImageTier) {
+        let metrics = CellMetrics { w: 10, h: 20 };
+        self.app
+            .set_terminal(Pixels { tier, metrics }, tier.can_video());
+    }
+
+    pub fn no_pictures(&mut self) {
+        self.tier(ImageTier::None);
+    }
+
+    pub async fn until_pictures(&mut self, count: usize) {
+        let end = Instant::now() + SOON;
+        while self.pictures() != count {
+            assert!(Instant::now() < end, "{}", self.screen());
+            self.wait(20).await;
+        }
+    }
+
+    /// Close Ova, and open it again later with the same files.
+    pub async fn restart(mut self) -> Self {
+        self.app.finish().await;
+        let dir = std::mem::replace(&mut self.dir, PathBuf::from("/nowhere"));
+        let size = self.surface.size();
+        drop(self);
+        Self::back(size, dir)
+    }
+
+    pub async fn sign_up(&mut self, handle: &str, name: &str) {
+        self.see("Se connecter").await;
+        self.press("tab tab tab enter");
+        self.see("Créer un compte sur").await;
+        self.write(&format!("{handle}@exemple.fr"));
+        self.press("enter");
+        self.write(name);
+        self.press("enter");
+        self.write(handle);
+        self.press("enter");
+        self.write(PASSWORD);
+        self.press("enter");
+        self.write(PASSWORD);
+        self.press("enter");
+    }
+
+    /// Press keys, named as in the preferences.
+    pub fn press(&mut self, keys: &str) {
+        for name in keys.split(' ') {
+            let key = parse_key(name).unwrap();
+            self.app.on_input(Event::Key(key));
+            self.screen();
+        }
+    }
+
+    /// Type a text.
+    pub fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = Key::new(KeyCode::Char(c), Modifiers::NONE);
+            self.app.on_input(Event::Key(key));
+        }
+        self.screen();
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.app.on_input(Event::Paste(text.into()));
+        self.screen();
+    }
+
+    pub fn resize(&mut self, w: u16, h: u16) {
+        let size = Size::new(w, h);
+        self.surface.resize(size);
+        self.app.on_input(Event::Resize(size));
+        self.screen();
+    }
+
+    /// Look away, or back.
+    pub fn look(&mut self, here: bool) {
+        self.app.on_input(if here {
+            Event::FocusGained
+        } else {
+            Event::FocusLost
+        });
+    }
+
+    /// What is on the screen.
+    pub fn screen(&mut self) -> String {
+        self.app.draw(&mut self.surface);
+        self.effects.extend(self.app.take_effects());
+        let rows = 0..self.surface.size().h;
+        rows.map(|y| self.surface.row_text(y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// With `OVA_SHOTS` set to a folder, write there what the screen looks like,
+    /// colours included, to be turned into a picture.
+    pub fn shot(&mut self, name: &str) {
+        let Some(folder) = std::env::var_os("OVA_SHOTS") else {
+            return;
+        };
+        self.screen();
+        let size = self.surface.size();
+        let hex = |c: ova_term::Color, default: &str| match c {
+            ova_term::Color::Rgb(c) => format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+            _ => default.to_string(),
+        };
+        let mut out = format!("{} {}\n", size.w, size.h);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let cell = self.surface.cell(x, y).unwrap();
+                let style = cell.style();
+                let all = [
+                    ova_term::Attrs::BOLD,
+                    ova_term::Attrs::DIM,
+                    ova_term::Attrs::ITALIC,
+                    ova_term::Attrs::UNDERLINE,
+                    ova_term::Attrs::REVERSE,
+                    ova_term::Attrs::STRIKE,
+                ];
+                let attrs = all.iter().enumerate();
+                let attrs: u8 = attrs
+                    .map(|(i, a)| u8::from(style.attrs.contains(*a)) << i)
+                    .sum();
+                let (fg, bg) = (hex(style.fg, "d0d0d0"), hex(style.bg, "000000"));
+                out.push_str(&format!("{x}\t{y}\t{fg}\t{bg}\t{attrs}\t{}\n", cell.text()));
+            }
+        }
+        for p in self.surface.images().iter().filter(|p| p.offset.y == 0) {
+            let data: String = p.image.data().iter().map(|b| format!("{b:02x}")).collect();
+            out.push_str(&format!(
+                "I\t{}\t{}\t{}\t{}\t{}\t{}\t{data}\n",
+                p.rect.x,
+                p.rect.y,
+                p.rect.w,
+                p.rect.h,
+                p.image.width(),
+                p.image.height()
+            ));
+        }
+        std::fs::write(Path::new(&folder).join(format!("{name}.cells")), out).unwrap();
+    }
+
+    pub fn pictures(&self) -> usize {
+        self.surface.images().len()
+    }
+
+    /// Wait for the screen to be as wanted.
+    pub async fn until(&mut self, what: &str, wanted: impl Fn(&str) -> bool) {
+        let end = Instant::now() + SOON;
+        loop {
+            let screen = self.screen();
+            if wanted(&screen) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "attendu : {what}\n{}\n{screen}\n{}",
+                "─".repeat(80),
+                "─".repeat(80)
+            );
+            let wait = self.app.next_tick().min(Duration::from_millis(100));
+            match timeout(wait, self.events.recv()).await {
+                Ok(Some(event)) => self.app.on_event(event),
+                Ok(None) => panic!("no more news"),
+                Err(_) => self.app.on_tick(),
+            }
+            while let Ok(event) = self.events.try_recv() {
+                self.app.on_event(event);
+            }
+        }
+    }
+
+    /// Wait until the server has answered everything.
+    pub async fn calm(&mut self) {
+        let end = Instant::now() + SOON;
+        while self.app.is_waiting() {
+            assert!(Instant::now() < end, "still waiting");
+            self.wait(5).await;
+        }
+        self.screen();
+    }
+
+    pub async fn see(&mut self, text: &str) {
+        self.until(text, |screen| screen.contains(text)).await;
+    }
+
+    /// Wait for this many unread messages to be counted in the first column.
+    pub async fn unread(&mut self, count: u32) {
+        let w = self.surface.size().w;
+        let column = if w < 64 { w } else { (w / 4).clamp(22, 32) };
+        let of = |line: &str| -> u32 {
+            let line: String = line.chars().take(column.into()).collect();
+            let last = line.trim_end().rsplit(' ').next();
+            last.and_then(|n| n.parse().ok()).unwrap_or(0)
+        };
+        self.until(&format!("{count} non lus"), |screen| {
+            screen.lines().map(of).sum::<u32>() == count
+        })
+        .await;
+    }
+
+    pub async fn not_see(&mut self, text: &str) {
+        let what = format!("plus de « {text} »");
+        self.until(&what, |screen| !screen.contains(text)).await;
+    }
+
+    /// Look for something in the palette, and do it.
+    pub fn go(&mut self, query: &str) {
+        self.press("ctrl+k");
+        self.write(query);
+        self.press("enter");
+    }
+
+    /// Let what is under way arrive, for a moment.
+    pub async fn wait(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            match timeout(Duration::from_millis(20), self.events.recv()).await {
+                Ok(Some(event)) => self.app.on_event(event),
+                _ => self.app.on_tick(),
+            }
+        }
+        self.screen();
+    }
+
+    pub fn files(&self) -> Paths {
+        Paths::within(&self.dir)
+    }
+}
+
+/// A picture file.
+pub fn write_png(path: &Path, w: u32, h: u32) {
+    let image = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, 128])
+    });
+    image.save(path).unwrap();
+}
