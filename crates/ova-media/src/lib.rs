@@ -40,11 +40,16 @@ mod voice;
 
 pub use audio::{AudioClock, AudioRing};
 pub use clock::PlaybackClock;
-pub use fragment::{CompletedFrame, ReassemblyStats, VideoPacketizer, VideoReassembler};
+pub use fragment::{
+    CompletedFrame, ReassemblyStats, VideoPacketizer, VideoReassembler, MAX_FRAGMENTS,
+};
 pub use frame::Frame;
 pub use gifsrc::GifSource;
 pub use jitter::{JitterBuffer, JitterStats, Playout};
-pub use packet::{MediaPacket, MediaStream, MEDIA_HEADER_LEN};
+pub use packet::{
+    split_sender, stamp_sender, MediaPacket, MediaStream, MAX_MEDIA_PACKET, MEDIA_HEADER_LEN,
+    SENDER_LEN,
+};
 pub use player::{Player, PlayerStats};
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
 pub use video::{RawVideoCodec, VideoCodec};

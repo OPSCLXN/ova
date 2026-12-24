@@ -2,7 +2,8 @@
 //! over QUIC **datagrams** (unreliable, no head-of-line blocking).
 //!
 //! Framing is ours (§0); the payload is an opaque rented-codec bitstream (Opus
-//! for voice). The header is fixed and tiny so per-packet overhead stays low:
+//! for voice, H.264 for video). The header is fixed and tiny so per-packet
+//! overhead stays low:
 //!
 //! ```text
 //! [u8 stream][u8 flags][u16 seq][u32 timestamp][payload…]   (8-byte header, big-endian)
@@ -12,15 +13,24 @@
 //! detection in the [`crate::JitterBuffer`]; `timestamp` is a media-clock stamp
 //! (e.g. 48 kHz samples) for playout; `marker` flags the first packet of a talk
 //! spurt (or a video keyframe).
+//!
+//! # Who is speaking
+//!
+//! A client sends bare packets. The server **prepends the sender's user id**
+//! before forwarding ([`stamp_sender`]), so a receiver can tell speakers apart
+//! ([`split_sender`]) and nobody can speak in someone else's name: the identity
+//! comes from the authenticated connection, never from the packet.
 
 /// The kind of media a packet carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaStream {
-    /// Encoded voice (e.g. Opus).
+    /// Encoded voice (Opus).
     Audio,
-    /// Encoded video (camera or screen); reserved for M6.
-    Video,
-    /// An unknown/forward-compatible stream kind.
+    /// Encoded camera video.
+    Camera,
+    /// Encoded screen-share video.
+    Screen,
+    /// An unknown/forward-compatible stream kind. Never forwarded.
     Other(u8),
 }
 
@@ -30,7 +40,8 @@ impl MediaStream {
     pub fn to_byte(self) -> u8 {
         match self {
             MediaStream::Audio => 0,
-            MediaStream::Video => 1,
+            MediaStream::Camera => 1,
+            MediaStream::Screen => 2,
             MediaStream::Other(b) => b,
         }
     }
@@ -40,7 +51,8 @@ impl MediaStream {
     pub fn from_byte(b: u8) -> Self {
         match b {
             0 => MediaStream::Audio,
-            1 => MediaStream::Video,
+            1 => MediaStream::Camera,
+            2 => MediaStream::Screen,
             other => MediaStream::Other(other),
         }
     }
@@ -48,6 +60,15 @@ impl MediaStream {
 
 /// Fixed media-packet header length in bytes.
 pub const MEDIA_HEADER_LEN: usize = 8;
+
+/// Length of the sender id the server prepends to forwarded packets.
+pub const SENDER_LEN: usize = 8;
+
+/// Largest packet (header included) a client may send. With the sender id and
+/// QUIC's own overhead it still fits the 1200-byte datagrams every Internet path
+/// is required to carry, so a packet that reached the server can always be
+/// forwarded, whatever the receiver's network.
+pub const MAX_MEDIA_PACKET: usize = 1100;
 
 /// `flags` bit: first packet of a talk spurt / keyframe.
 const FLAG_MARKER: u8 = 0b0000_0001;
@@ -120,6 +141,22 @@ impl MediaPacket {
     }
 }
 
+/// Prepend the authenticated `sender` to a packet about to be forwarded.
+#[must_use]
+pub fn stamp_sender(sender: u64, packet: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SENDER_LEN + packet.len());
+    out.extend_from_slice(&sender.to_be_bytes());
+    out.extend_from_slice(packet);
+    out
+}
+
+/// Split a forwarded datagram into its sender and the packet as they sent it.
+#[must_use]
+pub fn split_sender(datagram: &[u8]) -> Option<(u64, &[u8])> {
+    let (id, packet) = datagram.split_first_chunk::<SENDER_LEN>()?;
+    Some((u64::from_be_bytes(*id), packet))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,17 +171,23 @@ mod tests {
 
     #[test]
     fn marker_and_stream_survive() {
-        let p = MediaPacket {
-            stream: MediaStream::Video,
-            seq: 65_535,
-            timestamp: u32::MAX,
-            marker: false,
-            payload: vec![],
-        };
-        let back = MediaPacket::decode(&p.encode()).unwrap();
-        assert_eq!(back, p);
-        assert!(!back.marker);
-        assert_eq!(back.stream, MediaStream::Video);
+        for stream in [
+            MediaStream::Audio,
+            MediaStream::Camera,
+            MediaStream::Screen,
+            MediaStream::Other(77),
+        ] {
+            let p = MediaPacket {
+                stream,
+                seq: 65_535,
+                timestamp: u32::MAX,
+                marker: false,
+                payload: vec![],
+            };
+            let back = MediaPacket::decode(&p.encode()).unwrap();
+            assert_eq!(back, p);
+            assert!(!back.marker);
+        }
     }
 
     #[test]
@@ -156,15 +199,6 @@ mod tests {
     fn peek_stream_reads_only_the_tag() {
         let bytes = MediaPacket::audio(1, 0, false, vec![9; 4]).encode();
         assert_eq!(MediaPacket::peek_stream(&bytes), Some(MediaStream::Audio));
-        let vid = MediaPacket {
-            stream: MediaStream::Video,
-            seq: 0,
-            timestamp: 0,
-            marker: false,
-            payload: vec![],
-        }
-        .encode();
-        assert_eq!(MediaPacket::peek_stream(&vid), Some(MediaStream::Video));
         assert_eq!(MediaPacket::peek_stream(&[0, 0, 0]), None); // truncated
     }
 
@@ -173,5 +207,16 @@ mod tests {
         let p = MediaPacket::audio(1, 0, false, vec![]);
         let back = MediaPacket::decode(&p.encode()).unwrap();
         assert!(back.payload.is_empty());
+    }
+
+    #[test]
+    fn the_sender_stamp_round_trips() {
+        let packet = MediaPacket::audio(3, 480, false, vec![5; 20]).encode();
+        let relayed = stamp_sender(0xDEAD_BEEF_0000_0001, &packet);
+        let (who, inner) = split_sender(&relayed).unwrap();
+        assert_eq!(who, 0xDEAD_BEEF_0000_0001);
+        assert_eq!(inner, packet.as_slice());
+        assert!(split_sender(&[0; SENDER_LEN - 1]).is_none());
+        assert_eq!(split_sender(&[0; SENDER_LEN]).unwrap().1.len(), 0);
     }
 }
