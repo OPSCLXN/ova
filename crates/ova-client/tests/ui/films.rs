@@ -3,7 +3,7 @@
 use ova_term::{ImageTier, Rgb};
 
 use crate::calls::{two_people, until};
-use crate::cinema::{SCREEN, SECOND, USB, WEBCAM};
+use crate::cinema::{PORTAL, SCREEN, SECOND, USB, WEBCAM};
 use crate::people::{Person, TestServer};
 use crate::servers::{found, join};
 
@@ -189,6 +189,32 @@ async fn a_screen_takes_most_of_the_room() {
         p[0].films().is_empty()
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_system_asks_what_to_show() {
+    let server = TestServer::start();
+    let (mut alice, mut bob) = talking(&server).await;
+    alice.cinema.ask();
+    alice.press("f7");
+    alice.see("dans la fenêtre que votre bureau ouvre").await;
+    // Nothing to share yet.
+    alice.press("enter");
+    alice.wait(100).await;
+    assert!(alice.screen().contains("Montrer votre écran"));
+
+    alice.cinema.answer(false);
+    alice.see("Rien de choisi").await;
+    alice.cinema.ask();
+    alice.press("r");
+    alice.see("dans la fenêtre que votre bureau ouvre").await;
+    alice.cinema.answer(true);
+    until(&mut [&mut alice], "elle voit son écran", |p| {
+        sees(p[0], PORTAL.2, false)
+    })
+    .await;
+    alice.press("enter");
+    bob.see("Alice montre son écran").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

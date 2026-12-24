@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ova_media::sight::{Film, Sight, Wish};
+use ova_media::sight::{Film, Sight, Wish, SYSTEM_ASKS};
 use ova_media::video::{Layout, Raw};
 use ova_media::{Device, MediaError};
 use ova_term::Rgb;
@@ -17,6 +17,9 @@ pub const USB: Known = ("usb", "Caméra USB", Rgb::new(50, 170, 60));
 pub const SCREEN: Known = ("ecran", "Écran entier", Rgb::new(60, 80, 210));
 pub const SECOND: Known = ("ecran-2", "Deuxième écran", Rgb::new(210, 200, 60));
 
+/// Where the system itself asks what to show.
+pub const PORTAL: Known = (SYSTEM_ASKS, "à choisir", Rgb::new(170, 70, 200));
+
 const CAMERAS: [Known; 2] = [WEBCAM, USB];
 const SCREENS: [Known; 2] = [SCREEN, SECOND];
 
@@ -25,6 +28,9 @@ struct Room {
     /// Devices at work, and what was wanted of them.
     open: Vec<(&'static str, Wish)>,
     unplugged: Vec<String>,
+    /// The system asks what screen to show, and got this answer.
+    asks: bool,
+    answer: Option<bool>,
 }
 
 /// What one person's cameras and screens do.
@@ -56,7 +62,18 @@ impl Cinema {
         self.room().unplugged.clear();
     }
 
-    fn there(&self, known: [Known; 2]) -> Vec<Device> {
+    /// From now on, the system itself asks which screen to show.
+    pub fn ask(&self) {
+        let mut room = self.room();
+        (room.asks, room.answer) = (true, None);
+    }
+
+    /// What the user answers the system: to show something, or not.
+    pub fn answer(&self, yes: bool) {
+        self.room().answer = Some(yes);
+    }
+
+    fn there(&self, known: &[Known]) -> Vec<Device> {
         let room = self.room();
         let there = known
             .iter()
@@ -69,7 +86,7 @@ impl Cinema {
             .collect()
     }
 
-    fn film(&self, known: [Known; 2], id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+    fn film(&self, known: &[Known], id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
         let id = if id.is_empty() { known[0].0 } else { id };
         let there = self.there(known).iter().any(|d| d.id == id);
         let device = known.iter().find(|k| k.0 == id && there);
@@ -98,19 +115,21 @@ impl Cinema {
 
 impl Sight for Cinema {
     fn cameras(&self) -> Result<Vec<Device>, MediaError> {
-        Ok(self.there(CAMERAS))
+        Ok(self.there(&CAMERAS))
     }
 
     fn screens(&self) -> Result<Vec<Device>, MediaError> {
-        Ok(self.there(SCREENS))
+        let asks = self.room().asks;
+        Ok(self.there(if asks { &[PORTAL] } else { &SCREENS }))
     }
 
     fn film_camera(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
-        self.film(CAMERAS, id, wish)
+        self.film(&CAMERAS, id, wish)
     }
 
     fn film_screen(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
-        self.film(SCREENS, id, wish)
+        let asks = self.room().asks;
+        self.film(if asks { &[PORTAL] } else { &SCREENS }, id, wish)
     }
 }
 
@@ -133,6 +152,13 @@ impl Film for Reel {
         std::thread::sleep(wait.min(patience));
         if self.cinema.room().unplugged.iter().any(|u| u == self.id) {
             return Err(MediaError::Device("débranchée".into()));
+        }
+        if self.id == SYSTEM_ASKS {
+            match self.cinema.room().answer {
+                Some(true) => {}
+                Some(false) => return Err(MediaError::Device("rien de choisi".into())),
+                None => return Ok(false),
+            }
         }
         if wait > patience {
             return Ok(false);

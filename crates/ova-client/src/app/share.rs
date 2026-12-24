@@ -4,6 +4,7 @@
 //! nobody finds out too late what is behind them or open on their screen. Nothing
 //! leaves the computer before Enter, and a single key stops it.
 
+use ova_media::sight::SYSTEM_ASKS;
 use ova_media::Device;
 use ova_proto::{ClientMsg, Permissions, UserId, VideoSource, VoiceParticipant};
 use ova_term::{Key, KeyCode, Rect, Size, Surface};
@@ -491,6 +492,9 @@ impl App {
             say(text, theme.dim);
         } else if let Some(film) = share.film.as_ref().filter(|_| seen) {
             self.draw_film(&mut screen, room, film.view());
+        } else if share.device().is_some_and(|d| d.id == SYSTEM_ASKS) {
+            let text = "Choisissez ce que vous montrez dans la fenêtre que votre bureau ouvre.";
+            say(text, theme.fg);
         } else if share.devices.is_some() {
             say("L'image arrive…", theme.dim);
         } else {
