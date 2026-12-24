@@ -5,7 +5,7 @@
 //! others. [`Client`] dials one server, pinning its certificate, and reconnects
 //! in zero round trips when the server still remembers it.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,11 @@ const STAGGER: Duration = Duration::from_millis(300);
 /// older than this is worthless, so the oldest are dropped.
 pub(crate) const DATAGRAM_BUFFER: usize = 512 * 1024;
 
+/// Room asked for what arrives while the program is busy: a picture of a shared screen
+/// takes hundreds of packets, and after a restart everybody comes back at once. Systems
+/// give less if they see fit; even then, Linux gives twice its usual.
+const SOCKET_ROOM: usize = 4 * 1024 * 1024;
+
 /// How much unread stream data a peer may have in flight towards us.
 const STREAM_WINDOW: u32 = 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
@@ -51,6 +56,20 @@ fn transport(keep_alive: Option<Duration>, uni_streams: u32, bi_streams: u32) ->
         .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
         .datagram_send_buffer_size(DATAGRAM_BUFFER);
     t
+}
+
+/// Open a socket at `addr`, and speak QUIC over it.
+fn open(
+    addr: SocketAddr,
+    config: quinn::EndpointConfig,
+    server: Option<quinn::ServerConfig>,
+) -> Result<quinn::Endpoint, NetError> {
+    let socket = UdpSocket::bind(addr)?;
+    // It works with less.
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(SOCKET_ROOM);
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| std::io::Error::other("no async runtime found"))?;
+    Ok(quinn::Endpoint::new(config, server, socket, runtime)?)
 }
 
 /// A QUIC server endpoint.
@@ -69,14 +88,7 @@ impl Server {
         // One control stream, and no data stream until the peer has logged in
         // (see `Connection::allow_data_streams`).
         config.transport_config(Arc::new(transport(None, 0, 1)));
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| std::io::Error::other("no async runtime found"))?;
-        let endpoint = quinn::Endpoint::new(
-            tls::lasting_endpoint(id)?,
-            Some(config),
-            std::net::UdpSocket::bind(addr)?,
-            runtime,
-        )?;
+        let endpoint = open(addr, tls::lasting_endpoint(id)?, Some(config))?;
         Ok(Self { endpoint })
     }
 
@@ -354,7 +366,7 @@ impl Client {
         if let Some(e) = &*slot {
             return Ok(e.clone());
         }
-        let endpoint = quinn::Endpoint::client(any)?;
+        let endpoint = open(any, quinn::EndpointConfig::default(), None)?;
         *slot = Some(endpoint.clone());
         Ok(endpoint)
     }

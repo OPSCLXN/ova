@@ -73,6 +73,9 @@ quinn = { version = "0.11", default-features = false, features = [
 # Its protocol half, for the one thing quinn does not re-export: connection ids
 # that stay recognisable when the server restarts.
 quinn-proto = { version = "0.11", default-features = false }
+# How much the system keeps for a socket, which the standard library cannot say; already
+# in the tree through quinn.
+socket2 = "0.6"
 # Zero-copy byte buffer — quinn's datagram API takes/returns `bytes::Bytes`.
 # Rented (§0); already in the tree transitively via quinn.
 bytes = "1"
