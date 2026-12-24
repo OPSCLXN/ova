@@ -35,7 +35,7 @@ fn bytes(milliseconds: u32, channels: u8) -> u32 {
 fn explain(e: &ClientError) -> MediaError {
     use pulseaudio::protocol::PulseError;
     MediaError::Device(match e {
-        ClientError::ServerError(PulseError::NoEntity) => "appareil introuvable".into(),
+        ClientError::ServerError(PulseError::NoEntity) => "aucun appareil de son".into(),
         ClientError::ServerError(PulseError::AccessDenied) => "accès refusé".into(),
         ClientError::Disconnected => "le serveur de son s'est arrêté".into(),
         ClientError::Protocol(e) => format!("réponse incomprise du serveur de son ({e})"),
@@ -79,7 +79,27 @@ pub fn connect() -> Option<Result<Client, MediaError>> {
         .filter(|c| c.len() == COOKIE)
         .unwrap_or_else(|| vec![0; COOKIE]);
     let cookie = Some(cookie);
-    Some(Client::new_unix(c"Ova", socket, cookie).map_err(|e| explain(&e)))
+    let client = without_signals(|| Client::new_unix(c"Ova", socket, cookie));
+    Some(client.map_err(|e| explain(&e)))
+}
+
+/// Run something whose threads must never be interrupted by a signal: the one
+/// that talks to the sound server would take it for a failure, and resizing the
+/// terminal sends one.
+#[allow(unsafe_code)]
+fn without_signals<T>(run: impl FnOnce() -> T) -> T {
+    // SAFETY: both sets are plain memory filled by the C library before being
+    // read, and only the mask of the current thread is changed, then put back.
+    // New threads inherit it.
+    unsafe {
+        let mut all = std::mem::zeroed::<libc::sigset_t>();
+        let mut before = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigfillset(&raw mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut before);
+        let result = run();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const before, std::ptr::null_mut());
+        result
+    }
 }
 
 /// The microphones and speakers there are.
@@ -126,18 +146,30 @@ fn purpose() -> Props {
     props
 }
 
-/// The device named, or the system's choice.
-fn device(id: &str) -> Option<CString> {
-    CString::new(id).ok().filter(|id| !id.is_empty())
+/// The device wanted among those there are; `None` for the system's choice.
+///
+/// Asking for one that is gone must not end up on another one unnoticed, which is
+/// what `PipeWire` does.
+fn device<'a>(
+    wanted: &str,
+    mut names: impl Iterator<Item = &'a CString>,
+) -> Result<Option<CString>, MediaError> {
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let found = names.find(|name| name.as_bytes() == wanted.as_bytes());
+    let gone = || MediaError::Device("appareil introuvable".into());
+    found.map(|name| Some(name.clone())).ok_or_else(gone)
 }
 
 /// Listen to a microphone.
 pub fn listen(server: &Client, input: &str, mut heard: Heard) -> Result<SoundStream, MediaError> {
     let (sample_spec, channel_map) = format(1);
+    let all = block_on(server.list_sources()).map_err(|e| explain(&e))?;
     let params = RecordStreamParams {
         sample_spec,
         channel_map,
-        source_name: device(input),
+        source_name: device(input, all.iter().map(|s| &s.name))?,
         buffer_attr: BufferAttr {
             fragment_size: bytes(PIECE, 1),
             ..BufferAttr::default()
@@ -170,10 +202,11 @@ pub fn play(
     mut fill: Wanted,
 ) -> Result<SoundStream, MediaError> {
     let (sample_spec, channel_map) = format(channels);
+    let all = block_on(server.list_sinks()).map_err(|e| explain(&e))?;
     let params = PlaybackStreamParams {
         sample_spec,
         channel_map,
-        sink_name: device(output),
+        sink_name: device(output, all.iter().map(|s| &s.name))?,
         buffer_attr: BufferAttr {
             max_length: u32::MAX,
             target_length: bytes(AHEAD, channels),

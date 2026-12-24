@@ -41,7 +41,14 @@ fn what_is_played_is_heard_soon_after() {
     });
     let speakers = SystemSound.play("nul", 1, fill).unwrap();
 
-    std::thread::sleep(Duration::from_millis(1800));
+    std::thread::sleep(Duration::from_millis(900));
+    // Resizing the terminal, for one, sends a signal: any thread may get it.
+    for thread in std::fs::read_dir("/proc/self/task").unwrap() {
+        let id = thread.unwrap().file_name().into_string().unwrap();
+        let args = ["-WINCH", &id];
+        let _ = std::process::Command::new("kill").args(args).status();
+    }
+    std::thread::sleep(Duration::from_millis(900));
     assert!(!microphone.is_lost() && !speakers.is_lost());
     let blocks: Vec<_> = told.try_iter().collect();
     let sung = when.try_recv().expect("samples were asked for");
