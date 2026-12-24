@@ -1,0 +1,2 @@
+# Les mêmes fichiers partout, à l'octet près : sous Windows, Git changerait les fins de ligne.
+* text=auto eol=lf
