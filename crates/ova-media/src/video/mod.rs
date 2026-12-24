@@ -13,11 +13,13 @@ mod h264;
 mod pattern;
 mod receive;
 mod send;
+mod sequence;
 mod yuv;
 
-pub use h264::{Coded, Decoded, Decoder, Encoder, Footage};
+pub use h264::{Coded, Decoded, Decoder, Encoder, Footage, OrderedDecoder};
 #[cfg(any(test, feature = "testing"))]
 pub use pattern::Pattern;
 pub use receive::{Assembler, Needs, Received, ASKED_AT_ONCE};
 pub use send::{glance, Cutter, Glance, Recent, MAX_PIECES, REMEMBERED};
-pub use yuv::{fitted, mirror, within, Layout, Matrix, Raw, Yuv, YuvView};
+pub use sequence::Sequence;
+pub use yuv::{fitted, mirror, within, Colours, Layout, Matrix, Raw, Yuv, YuvView};

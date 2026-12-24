@@ -543,11 +543,21 @@ fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if let Some(state) = lock(&RESTORE).take() {
+            // Writing anything would spoil a screen that is still in use.
+            if ova_core::panics::is_contained() {
+                return;
+            }
+            let state = lock(&RESTORE).take();
+            if let Some(state) = &state {
                 let _ = platform::write_stdout(LEAVE);
-                let _ = platform::restore(&state);
+                let _ = platform::restore(state);
             }
             prev(info);
+            // Whichever thread it was, the others would go on with a program of which
+            // nothing certain is known any more, over the message.
+            if state.is_some() {
+                std::process::exit(101);
+            }
         }));
     });
 }

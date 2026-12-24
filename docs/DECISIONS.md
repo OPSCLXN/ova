@@ -350,3 +350,44 @@ xterm coupe sans rien dire ce qui dépasse 1000 × 1000 points.
 
 Sans film : 24 ms dans kitty, 19 dans foot, 1,5 dans xterm, Ova compris : le reste est
 leur propre temps.
+
+## ADR-0038 — Les vidéos et les sons des messages : lus ici, ffmpeg en renfort
+
+**Contexte.** Le brief nomme `ffmpeg-next`, et l'ADR-0028 prévoyait de lier FFmpeg. Cela
+demande ses bibliothèques, à la bonne version, sur la machine de chacun : plus de binaire
+unique, et rien sous Windows sans installation. Lié dedans, il ajouterait plus d'un
+million de lignes de C qui liraient, au milieu d'Ova, des fichiers venus des autres.
+
+**Décision.**
+
+- **Ce que les gens s'envoient se lit sans rien installer** : le H.264 des fichiers MP4 et
+  MOV par OpenH264, déjà là pour les appels ; le son par `symphonia` (MP3, AAC, Vorbis,
+  FLAC, ALAC, WAV, AIFF, dans MP4, Matroska, WebM, Ogg, CAF) et par l'Opus de nos appels.
+- **Le reste** — HEVC, VP9, AV1, AVI, Dolby, montages, très grandes images — **passe par le
+  programme `ffmpeg`, s'il est installé**. Sinon, on lit ce qu'on peut (le son sans les
+  images, par exemple) et on dit ce qui manque et comment l'installer. Il tourne à part :
+  ce qu'un fichier lui fait ne nous fait rien. Ova reconnaît lui-même le type du fichier,
+  le lui impose, et lui interdit d'ouvrir autre chose : certains formats ne sont que des
+  listes d'autres fichiers ou d'adresses du réseau.
+- **Les tables des fichiers MP4 sont lues par nous** (`play/mp4.rs`, 700 lignes). Les
+  bibliothèques essayées passaient outre la liste de montage : une vidéo raccourcie sur un
+  téléphone montrait ce que son auteur avait coupé. Elles réservaient aussi la mémoire
+  qu'un fichier leur annonçait.
+- **La cadence est à nous** (§0) : ce sont les haut-parleurs qui donnent l'heure, les images
+  suivent. Pendant un appel, le son passe par le mélangeur de l'appel, donc par
+  l'annulation d'écho.
+
+L'ancien prototype (`Player`, `PlaybackClock`, `FrameSource`, `GifSource`) est retiré.
+
+**Une panique n'est plus la fin de tout.** Les binaires publiés s'arrêtaient à la moindre
+panique (`panic = "abort"`). Un fichier abîmé qui en provoque une est maintenant un fichier
+illisible (`ova_core::panics`), et rien d'autre ; toute autre panique du client rend le
+terminal et arrête le programme, comme avant.
+
+**Contourné dans les bibliothèques.** `symphonia` 0.6.1 : les fichiers MP4 en morceaux, les
+sauts dans les WAV compressés, le Vorbis à plus de deux voies. OpenH264 : sa mémoire
+s'épuise si on lui réclame ses images avant la fin.
+
+**Vérifié.** Un éclair et un bip à chaque seconde : moins de 40 ms entre ce qui est vu et
+ce qui est entendu, y compris après un saut. Images comparées à celles de FFmpeg une à
+une. 300 fichiers abîmés par les tests.

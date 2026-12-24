@@ -9,6 +9,7 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use ova_core::panics::contain;
 
 use crate::MediaError;
 
@@ -59,6 +60,13 @@ impl Picture {
     /// # Errors
     /// If it is not a picture, a damaged one, or an unreasonably large one.
     pub fn decode(bytes: &[u8], fit: (u32, u32), background: [u8; 3]) -> Result<Self, MediaError> {
+        contain(|| Self::read(bytes, fit, background)).unwrap_or_else(|why| {
+            tracing::warn!("image illisible : {why}");
+            Err(MediaError::Decode("image abîmée".into()))
+        })
+    }
+
+    fn read(bytes: &[u8], fit: (u32, u32), background: [u8; 3]) -> Result<Self, MediaError> {
         let format = image::guess_format(bytes)
             .map_err(|_| MediaError::Decode("format non reconnu".into()))?;
         let mut limits = Limits::default();

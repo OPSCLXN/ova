@@ -1,54 +1,39 @@
-//! `ova-media` — the media pipeline for Ova.
+//! `ova-media` — sound and pictures: those of a call, and those of files.
 //!
-//! The dividing line of the whole project applies here in full: **codecs are
-//! rented, the pipeline is ours** (docs/PLAN.md §0). This crate owns the hot
-//! paths around a decoder — the [`Frame`] it moves, the bounded frame queue, the
-//! presentation [`PlaybackClock`], A/V synchronisation, and the playback
-//! controls in [`Player`] — and treats every decoder through one seam,
-//! [`FrameSource`].
+//! Codecs are rented, and so is what talks to the devices of the system; what goes
+//! on between them is ours (docs/PLAN.md §0):
 //!
-//! Backends:
-//! - [`GifSource`] — pure-Rust GIF decode (LZW rented from the `gif` crate),
-//!   with canvas compositing and timeline construction ours.
-//! - FFmpeg video demux/decode — a feature-gated backend (`--features ffmpeg`)
-//!   that links the system FFmpeg libraries and implements the same
-//!   [`FrameSource`] seam. It is off by default so the pipeline builds and is
-//!   tested without native dependencies (ADR-0028).
+//! - [`voice`]: the voices of a call, from a microphone to everyone's speakers — what
+//!   takes the noise and the echo out, what makes up for a network that loses and
+//!   delays, what puts them together;
+//! - [`video`]: the films of a call, cut into packets and put back together, and what
+//!   turns them into the pixels of a terminal;
+//! - [`sound`] and [`sight`]: the microphones, speakers, cameras and screens of this
+//!   computer, behind something that can be made up in tests;
+//! - [`play`]: files to watch or to listen to, their sound and their pictures together;
+//! - [`Picture`]: pictures people send each other;
+//! - [`MediaPacket`]: how all that is live travels.
 //!
-//! Real-time voice (M5) adds the media-plane packet ([`MediaPacket`]), the
-//! [`JitterBuffer`], and the [`VoiceCodec`] seam. Camera & screen share (M6) add
-//! the [`VideoCodec`] seam (pure-Rust [`RawVideoCodec`]; openh264/libvpx behind
-//! features) and video **fragmentation/reassembly** ([`VideoPacketizer`] /
-//! [`VideoReassembler`]) so a frame larger than a datagram crosses the media
-//! plane intact. Camera (`nokhwa`) and screen (`scap`) capture are just
-//! feature-gated [`FrameSource`] backends. `unsafe` is permitted in this crate
-//! for FFI, but only under the backend features that need it; the pure-Rust core
-//! forbids it.
+//! `unsafe` is only allowed where a codec or the system is called, by a line that says
+//! why it holds.
 #![deny(unsafe_code)]
 
-mod clock;
 mod device;
-mod frame;
-mod gifsrc;
+mod error;
 mod packet;
 mod picture;
-mod player;
+pub mod play;
 mod resample;
 pub mod sight;
 pub mod sound;
-mod source;
 pub mod video;
 pub mod voice;
 
-pub use clock::{AudioClock, PlaybackClock};
 pub use device::Device;
-pub use frame::Frame;
-pub use gifsrc::GifSource;
+pub use error::MediaError;
 pub use packet::{
     split_sender, stamp_sender, MediaPacket, MediaStream, MAX_MEDIA_PACKET, MEDIA_HEADER_LEN,
     SENDER_LEN,
 };
 pub use picture::{Picture, Still};
-pub use player::{Player, PlayerStats};
 pub use resample::Resampler;
-pub use source::{FrameList, FrameSource, MediaError, VideoInfo};

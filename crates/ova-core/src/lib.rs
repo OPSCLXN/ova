@@ -2,13 +2,15 @@
 //!
 //! This is the bottom of the dependency graph: every other crate may depend on
 //! it, and it depends on nothing of ours. It holds small, allocation-free value
-//! types (geometry, color), the shared error type, and what changes the size of
-//! pictures. No I/O, no `unsafe`.
+//! types (geometry, color), the shared error type, what changes the size of
+//! pictures, and what keeps a damaged file from ending the program. No I/O, no
+//! `unsafe`.
 #![forbid(unsafe_code)]
 
 pub mod color;
 pub mod error;
 pub mod geometry;
+pub mod panics;
 pub mod scale;
 
 pub use color::{Color, Rgb};

@@ -22,6 +22,7 @@ mod talk;
 
 pub use codec::{VoiceDecoder, VoiceEncoder};
 pub use listen::{Listener, ListenerStats};
+pub(crate) use mix::Limiter;
 pub use mix::Mixer;
 pub use talk::{Talker, VoiceSettings};
 

@@ -9,7 +9,7 @@ use crate::{MediaError, MediaPacket};
 /// Keeps a sum of voices from exceeding what speakers can do: rather than
 /// cutting the peaks, turns everything down for a moment.
 #[derive(Debug, Default)]
-pub(super) struct Limiter {
+pub(crate) struct Limiter {
     peak: f32,
 }
 

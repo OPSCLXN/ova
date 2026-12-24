@@ -108,6 +108,28 @@ nnnoiseless = { version = "0.5", default-features = false }
 # C++ compiler (ADR-0035).
 openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
 openh264-sys2 = { version = "0.9.10", default-features = false }
+# The sound of files — rented (§0): every usual format, in pure Rust. Their pictures
+# are H.264 for the most part; what else there is takes ffmpeg, if it is installed
+# (ADR-0038).
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "opt-simd",
+    "all-meta",
+    "aac",
+    "adpcm",
+    "alac",
+    "flac",
+    "mp1",
+    "mp2",
+    "mp3",
+    "pcm",
+    "vorbis",
+    "aiff",
+    "caf",
+    "isomp4",
+    "mkv",
+    "ogg",
+    "wav",
+] }
 # Microphones and speakers — rented (§0): the native protocol of PulseAudio, which
 # PipeWire speaks too, and WASAPI. No C library either.
 pulseaudio = "0.3"
@@ -137,10 +159,6 @@ cpal = { version = "0.18", default-features = false }
 # Structured logging for the server.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# GIF demux/decode (LZW via weezl) — a rented codec (§0); we own only the
-# playback pipeline (frame queue, clock, A/V sync) around it. The FFmpeg video
-# backend is a feature-gated seam added when native libs are available (ADR-0028).
-gif = "0.13"
 # Pictures on their way to the terminal, compressed in no time (ADR-0013).
 fdeflate = "0.3"
 # Pictures: decoders only, for the formats people send.
@@ -196,10 +214,13 @@ semicolon_if_nothing_returned = "warn"
 needless_pass_by_value = "warn"
 
 # Fast, debuggable dev builds; fully optimised, slim release binaries.
+# A panic is not the end of everything: a damaged picture or film is only one that
+# cannot be shown (`ova_core::panics`), and a defect met by one connection of the server
+# ends that connection.
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 
 # Benchmarks and the perf gates care about realistic codegen.

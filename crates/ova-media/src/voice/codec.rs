@@ -1,6 +1,7 @@
 //! Opus, rented: one voice, 20 ms at a time.
 
 use opus_pure::{Application, OpusDecoder, OpusEncoder, Signal};
+use ova_core::panics::contain;
 
 use super::{FRAME, SAMPLE_RATE};
 use crate::MediaError;
@@ -93,8 +94,7 @@ impl VoiceDecoder {
         if packet.is_empty() {
             return Err(MediaError::Decode("voix : paquet vide".into()));
         }
-        let samples = self.opus.decode(packet, FRAME, block);
-        tame(samples.map_err(|e| fail(&e)), block)
+        self.guard(block, |opus, block| opus.decode(packet, FRAME, block))
     }
 
     /// Make up the packet lost just before `next`, from what `next` repeats of it
@@ -103,14 +103,27 @@ impl VoiceDecoder {
     /// # Errors
     /// [`MediaError::Decode`] if `next` is not a voice packet of ours.
     pub fn recover(&mut self, next: &[u8], block: &mut [f32; FRAME]) -> Result<(), MediaError> {
-        let samples = self.opus.decode_fec(next, FRAME, block);
-        tame(samples.map_err(|e| fail(&e)), block)
+        self.guard(block, |opus, block| opus.decode_fec(next, FRAME, block))
     }
 
     /// Make up a lost packet from what came before. It fades out as this goes on.
     pub fn conceal(&mut self, block: &mut [f32; FRAME]) {
-        let samples = self.opus.decode(&[], FRAME, block);
-        let _ = tame(samples.map_err(|e| fail(&e)), block);
+        let _ = self.guard(block, |opus, block| opus.decode(&[], FRAME, block));
+    }
+
+    /// Whatever a packet does, it is no more than one that cannot be read.
+    fn guard<E: std::fmt::Display>(
+        &mut self,
+        block: &mut [f32; FRAME],
+        work: impl FnOnce(&mut OpusDecoder, &mut [f32]) -> Result<usize, E>,
+    ) -> Result<(), MediaError> {
+        let result = contain(|| work(&mut self.opus, block).map_err(|e| fail(&e)));
+        let samples = result.unwrap_or_else(|why| {
+            tracing::warn!("voix illisible : {why}");
+            *self = Self::new()?;
+            Err(MediaError::Decode("voix : paquet abîmé".into()))
+        });
+        tame(samples, block)
     }
 }
 

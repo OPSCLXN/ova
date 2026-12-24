@@ -7,11 +7,12 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use openh264::decoder::{DecoderConfig, Flush};
 use openh264::encoder::{BitRate, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
 use openh264::formats::{YUVSlices, YUVSource};
 use openh264::OpenH264API;
 
-use super::{Yuv, YuvView};
+use super::{Sequence, Yuv, YuvView};
 use crate::MediaError;
 
 /// What a picture shows, which decides how best to compress it.
@@ -181,9 +182,7 @@ impl Decoder {
     /// If the stream is damaged or its pictures too large. Nothing after it can be
     /// trusted until one that depends on no other.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Decoded<'_>>, MediaError> {
-        if announced(data).any(|size| size.is_none_or(|pixels| pixels > self.largest)) {
-            return Err(MediaError::Decode("image trop grande ou illisible".into()));
-        }
+        check(data, self.largest)?;
         let Some(picture) = self.inner.decode(data).map_err(failed)?.map(Decoded) else {
             return Ok(None);
         };
@@ -191,6 +190,121 @@ impl Decoder {
             Ok(Some(picture))
         } else {
             Err(MediaError::Decode("image H.264 incomplète".into()))
+        }
+    }
+}
+
+/// Refuse pictures of more than `largest` pixels before anything is set aside for
+/// them.
+fn check(data: &[u8], largest: u32) -> Result<(), MediaError> {
+    if announced(data).any(|size| size.is_none_or(|pixels| pixels > largest)) {
+        return Err(MediaError::Decode("image trop grande ou illisible".into()));
+    }
+    Ok(())
+}
+
+/// Decompresses the pictures of a file. There, unlike in a call, some come before
+/// others that are shown first: they are given back in the order they are shown.
+pub struct OrderedDecoder {
+    inner: openh264::decoder::Decoder,
+    largest: u32,
+}
+
+impl std::fmt::Debug for OrderedDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrderedDecoder").finish_non_exhaustive()
+    }
+}
+
+impl OrderedDecoder {
+    /// A decoder for pictures of at most `largest` pixels.
+    ///
+    /// # Errors
+    /// If the codec refuses to start.
+    pub fn new(largest: u32) -> Result<Self, MediaError> {
+        let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+        let api = OpenH264API::from_source();
+        let inner = openh264::decoder::Decoder::with_api_config(api, config).map_err(failed)?;
+        Ok(Self { inner, largest })
+    }
+
+    /// Take in what comes next: a picture shown at `at`, or what those to come have
+    /// in common. Gives back the next picture to show and its time, if it is ready.
+    ///
+    /// # Errors
+    /// If it is damaged, or its pictures too large. Nothing after it can be trusted
+    /// until one that stands alone.
+    #[allow(unsafe_code)]
+    pub fn push(&mut self, data: &[u8], at: i64) -> Result<Option<(i64, YuvView<'_>)>, MediaError> {
+        check(data, self.largest)?;
+        let size = i32::try_from(data.len()).map_err(failed)?;
+        let mut planes = [std::ptr::null_mut::<u8>(); 3];
+        let mut about = openh264_sys2::SBufferInfo {
+            uiInBsTimeStamp: at.cast_unsigned(),
+            ..Default::default()
+        };
+        // SAFETY: the decoder is initialised as long as `inner` lives. It reads `size`
+        // bytes of `data` during the call only, and writes three pointers in `planes`
+        // and what goes with them in `about`, both of the types it expects.
+        let state = unsafe {
+            self.inner.raw_api().decode_frame_no_delay(
+                data.as_ptr(),
+                size,
+                (&raw mut planes).cast(),
+                &raw mut about,
+            )
+        };
+        if state != 0 {
+            return Err(failed(format_args!("image abîmée ({state:#x})")));
+        }
+        if about.iBufferStatus != 1 || planes.iter().any(|p| p.is_null()) {
+            return Ok(None);
+        }
+        // SAFETY: this is the only form that union has, and it was written above.
+        let frame = unsafe { about.UsrData.sSystemBuffer };
+        let side = |n: i32| u32::try_from(n).ok().filter(|n| *n > 0);
+        let (Some(width), Some(height)) = (side(frame.iWidth), side(frame.iHeight)) else {
+            return Ok(None);
+        };
+        let [Some(ys), Some(colours)] = frame.iStride.map(side) else {
+            return Ok(None);
+        };
+        let half = (width.div_ceil(2), height.div_ceil(2));
+        if ys < width || colours < half.0 {
+            return Ok(None);
+        }
+        let plane = |i: usize, stride: u32, (width, height): (u32, u32)| {
+            let len = stride as usize * (height as usize - 1) + width as usize;
+            // SAFETY: the decoder just said that a picture is ready: each of its
+            // planes, none of which is null, has `height` rows of `width` bytes, whose
+            // beginnings are `stride` bytes apart. They are its own memory, left alone
+            // until it is called again: `self` is borrowed for as long as they are.
+            (
+                unsafe { std::slice::from_raw_parts(planes[i], len) },
+                stride as usize,
+            )
+        };
+        let view = YuvView {
+            width,
+            height,
+            planes: [
+                plane(0, ys, (width, height)),
+                plane(1, colours, half),
+                plane(2, colours, half),
+            ],
+        };
+        Ok(Some((about.uiOutYuvTimeStamp.cast_signed(), view)))
+    }
+
+    /// Nothing comes after: `show` the pictures that are left. The decoder must not be
+    /// used again: it does not take back the memory of those.
+    pub fn finish(mut self, mut show: impl FnMut(i64, &YuvView<'_>)) {
+        for picture in self.inner.flush_remaining().unwrap_or_default() {
+            let at = picture.timestamp().as_millis().cast_signed();
+            let picture = Decoded(picture);
+            if picture.view().is_sound() {
+                show(at, &picture.view());
+            }
         }
     }
 }
@@ -227,131 +341,12 @@ fn announced(data: &[u8]) -> impl Iterator<Item = Option<u32>> + '_ {
         let start = unit.iter().position(|b| *b == 1)? + 1;
         let (header, body) = unit.get(start..)?.split_first()?;
         match header & 0x1F {
-            DESCRIBES_SEQUENCE => Some(picture_size(body)),
+            DESCRIBES_SEQUENCE => Some(Sequence::read(body).map(|s| s.pixels)),
             // For streams in several layers, which nobody here makes.
             DESCRIBES_SUBSET => Some(None),
             _ => None,
         }
     })
-}
-
-/// The size, in pixels, found in a sequence parameter set (H.264, 7.3.2.1.1).
-fn picture_size(body: &[u8]) -> Option<u32> {
-    let mut bits = Bits::new(body);
-    let profile = bits.take(8)?;
-    bits.take(16)?; // constraints, level
-    bits.number()?; // its own number
-    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
-        let colours = bits.number()?;
-        if colours == 3 {
-            bits.take(1)?;
-        }
-        bits.number()?; // depths of brightness and colour
-        bits.number()?;
-        bits.take(1)?;
-        if bits.take(1)? == 1 {
-            for list in 0..if colours == 3 { 12 } else { 8 } {
-                if bits.take(1)? == 1 {
-                    skip_scaling_list(&mut bits, if list < 6 { 16 } else { 64 })?;
-                }
-            }
-        }
-    }
-    bits.number()?; // length of picture numbers
-    match bits.number()? {
-        0 => {
-            bits.number()?;
-        }
-        1 => {
-            bits.take(1)?;
-            bits.number()?;
-            bits.number()?;
-            for _ in 0..bits.number().filter(|n| *n < 256)? {
-                bits.number()?;
-            }
-        }
-        2 => {}
-        _ => return None,
-    }
-    bits.number()?; // reference pictures
-    bits.take(1)?;
-    let across = bits.number()?.checked_add(1)?;
-    let down = bits.number()?.checked_add(1)?;
-    let whole_frames = bits.take(1)?;
-    let blocks = across.checked_mul(down)?.checked_mul(2 - whole_frames)?;
-    blocks.checked_mul(256)
-}
-
-fn skip_scaling_list(bits: &mut Bits<'_>, len: usize) -> Option<()> {
-    let (mut last, mut next) = (8i32, 8i32);
-    for _ in 0..len {
-        if next != 0 {
-            let code = bits.number()?;
-            // Signed numbers alternate: 1, -1, 2, -2…
-            let half = i32::try_from(code.div_ceil(2)).ok()?;
-            let delta = if code % 2 == 1 { half } else { -half };
-            next = last.checked_add(delta)?.rem_euclid(256);
-        }
-        if next != 0 {
-            last = next;
-        }
-    }
-    Some(())
-}
-
-/// Reads bits, leaving out the bytes that only keep start codes from appearing.
-struct Bits<'a> {
-    bytes: &'a [u8],
-    /// Zero bytes in a row just before.
-    zeros: usize,
-    current: u8,
-    left: u32,
-}
-
-impl<'a> Bits<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            zeros: 0,
-            current: 0,
-            left: 0,
-        }
-    }
-
-    fn bit(&mut self) -> Option<u32> {
-        if self.left == 0 {
-            if self.zeros >= 2 && self.bytes.first() == Some(&3) {
-                self.bytes = &self.bytes[1..];
-                self.zeros = 0;
-            }
-            let (first, rest) = self.bytes.split_first()?;
-            self.bytes = rest;
-            self.zeros = if *first == 0 { self.zeros + 1 } else { 0 };
-            (self.current, self.left) = (*first, 8);
-        }
-        self.left -= 1;
-        Some(u32::from(self.current >> self.left & 1))
-    }
-
-    fn take(&mut self, count: u32) -> Option<u32> {
-        let mut value = 0;
-        for _ in 0..count {
-            value = value << 1 | self.bit()?;
-        }
-        Some(value)
-    }
-
-    /// A number written with as many leading zeros as digits (Exp-Golomb).
-    fn number(&mut self) -> Option<u32> {
-        let mut zeros = 0;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        Some((1 << zeros) - 1 + self.take(zeros)?)
-    }
 }
 
 #[cfg(test)]
@@ -468,33 +463,5 @@ mod tests {
             Decoder::new(HD).unwrap().decode(&good[40..]),
             Ok(Some(_))
         ));
-    }
-
-    #[test]
-    fn numbers_are_read_as_the_standard_writes_them() {
-        // 1 | 010 | 011 | 00100 | 00111, then the end.
-        let bytes = [0b1010_0110, 0b0100_0011, 0b1000_0000];
-        let mut bits = Bits::new(&bytes);
-        let read: Vec<_> = (0..5).map(|_| bits.number()).collect();
-        assert_eq!(read, [Some(0), Some(1), Some(2), Some(3), Some(6)]);
-        assert_eq!(bits.number(), None);
-        // The third byte of 0 0 3 does not count.
-        let mut bits = Bits::new(&[0, 0, 3, 1]);
-        assert_eq!(bits.take(24), Some(1));
-        assert_eq!(Bits::new(&[0; 9]).number(), None);
-    }
-
-    #[test]
-    fn known_descriptions_are_understood() {
-        // From x264, high profile, 1920×1080 in progressive scan…
-        let high = [
-            0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x44,
-        ];
-        assert_eq!(picture_size(&high), Some(1920 * 1088));
-        // … and baseline, 640×360.
-        let baseline = [0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x2F, 0xF9, 0x61, 0x00];
-        assert_eq!(picture_size(&baseline), Some(640 * 368));
-        assert_eq!(picture_size(&[]), None);
-        assert_eq!(picture_size(&high[..6]), None);
     }
 }

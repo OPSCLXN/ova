@@ -72,6 +72,36 @@ pub enum Matrix {
     Bt709,
 }
 
+impl Matrix {
+    /// The one that films with pictures of so many pixels use when they do not say.
+    #[must_use]
+    pub fn usual_for(pixels: u32) -> Self {
+        if pixels >= 1280 * 720 {
+            Self::Bt709
+        } else {
+            Self::Bt601
+        }
+    }
+}
+
+/// How to find red, green and blue again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Colours {
+    /// Which way they were turned into brightness and the rest.
+    pub matrix: Matrix,
+    /// Whether these use all of a byte, rather than leave some room at both ends.
+    pub full: bool,
+}
+
+impl From<Matrix> for Colours {
+    fn from(matrix: Matrix) -> Self {
+        Self {
+            matrix,
+            full: false,
+        }
+    }
+}
+
 /// A picture in planes: brightness, then two of colour at half the size.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Yuv {
@@ -139,6 +169,20 @@ impl Yuv {
             height,
             data,
         }
+    }
+
+    /// Take planes that follow each other without anything between them. `None` if that
+    /// is not what `data` holds.
+    #[must_use]
+    pub fn from_planes(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
+        let whole = u64::from(width) * u64::from(height) * 3 / 2;
+        let holds = width > 0 && height > 0 && data.len() as u64 == whole;
+        let halves = width.is_multiple_of(2) && height.is_multiple_of(2);
+        (holds && halves).then_some(Self {
+            width,
+            height,
+            data,
+        })
     }
 
     /// Take a picture at the size wanted. `None` if it does not hold what it says.
@@ -213,6 +257,41 @@ impl Yuv {
             planes: [(y, w), (u, w / 2), (v, w / 2)],
         }
     }
+
+    /// The same turned clockwise, so many times by a quarter.
+    #[must_use]
+    pub fn turned(self, quarters: u8) -> Self {
+        let quarters = quarters % 4;
+        if quarters == 0 {
+            return self;
+        }
+        let mut data = Vec::with_capacity(self.data.len());
+        for (plane, w) in self.view().planes {
+            let h = plane.len() / w;
+            match quarters {
+                1 => {
+                    for x in 0..w {
+                        data.extend((0..h).rev().map(|y| plane[y * w + x]));
+                    }
+                }
+                2 => data.extend(plane.iter().rev()),
+                _ => {
+                    for x in (0..w).rev() {
+                        data.extend((0..h).map(|y| plane[y * w + x]));
+                    }
+                }
+            }
+        }
+        let (width, height) = match quarters {
+            2 => (self.width, self.height),
+            _ => (self.height, self.width),
+        };
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
 }
 
 impl YuvView<'_> {
@@ -231,7 +310,13 @@ impl YuvView<'_> {
     /// A copy, for later.
     #[must_use]
     pub fn to_yuv(&self) -> Yuv {
-        let (width, height) = (even(self.width), even(self.height));
+        self.sized((self.width, self.height))
+    }
+
+    /// A copy, at the size wanted.
+    #[must_use]
+    pub fn sized(&self, (width, height): (u32, u32)) -> Yuv {
+        let (width, height) = (even(width), even(height));
         let from = (self.width as usize, self.height as usize);
         let to = (width as usize, height as usize);
         let half = |(w, h): (usize, usize)| (w.div_ceil(2), h.div_ceil(2));
@@ -248,7 +333,8 @@ impl YuvView<'_> {
 
     /// Three bytes per pixel, row by row, at the size wanted.
     #[must_use]
-    pub fn to_rgb(&self, width: u32, height: u32, matrix: Matrix) -> Vec<u8> {
+    pub fn to_rgb(&self, width: u32, height: u32, colours: impl Into<Colours>) -> Vec<u8> {
+        let Colours { matrix, full } = colours.into();
         let from = (self.width as usize, self.height as usize);
         let to = (width as usize, height as usize);
         let half = (from.0.div_ceil(2), from.1.div_ceil(2));
@@ -256,9 +342,12 @@ impl YuvView<'_> {
         let y = scale::<1>(y, ys, from, to);
         let u = scale::<1>(u, us, half, to);
         let v = scale::<1>(v, vs, half, to);
-        let (rv, gu, gv, bu) = match matrix {
-            Matrix::Bt601 => (409, 100, 208, 516),
-            Matrix::Bt709 => (459, 55, 136, 541),
+        let (black, gain) = if full { (0, 256) } else { (16, 298) };
+        let (rv, gu, gv, bu) = match (matrix, full) {
+            (Matrix::Bt601, false) => (409, 100, 208, 516),
+            (Matrix::Bt709, false) => (459, 55, 136, 541),
+            (Matrix::Bt601, true) => (359, 88, 183, 454),
+            (Matrix::Bt709, true) => (403, 48, 120, 475),
         };
         let mut rgb = vec![0; y.len() * 3];
         for (((px, y), u), v) in rgb
@@ -269,7 +358,7 @@ impl YuvView<'_> {
             .zip(&u)
             .zip(&v)
         {
-            let light = (i32::from(*y) - 16) * 298 + 128;
+            let light = (i32::from(*y) - black) * gain + 128;
             let (u, v) = (i32::from(*u) - 128, i32::from(*v) - 128);
             let byte = |v: i32| (v >> 8).clamp(0, 255) as u8;
             *px = [
@@ -431,6 +520,74 @@ mod tests {
         let nv12 = raw(Layout::Nv12, 20, &nv12[..]);
         assert_eq!(Yuv::from_raw(&nv12, (16, 8)).unwrap(), wanted);
         assert_eq!(Yuv::from_raw(&nv12, (8, 4)).unwrap(), Yuv::plain(8, 4, RED));
+    }
+
+    #[test]
+    fn a_picture_can_be_turned() {
+        // Four corners, each of its own colour.
+        let corners = [RED, BLUE, [30, 200, 60], [240, 240, 240]];
+        let (w, h) = (32, 16);
+        let data: Vec<u8> = (0..w * h)
+            .flat_map(|i| corners[(i % w * 2 / w + i / w * 2 / h * 2) as usize])
+            .collect();
+        let raw = Raw {
+            layout: Layout::Rgb,
+            width: w,
+            height: h,
+            stride: w as usize * 3,
+            data: &data,
+        };
+        let yuv = Yuv::from_raw(&raw, (w, h)).unwrap();
+        let seen = |yuv: &Yuv| {
+            let (w, h) = (yuv.width(), yuv.height());
+            let rgb = yuv.view().to_rgb(w, h, Matrix::Bt601);
+            let at = [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)];
+            at.map(|(x, y)| {
+                let px = pixel(&rgb, w, x, y);
+                corners.iter().position(|c| close(px, *c)).unwrap()
+            })
+        };
+        assert_eq!(seen(&yuv), [0, 1, 2, 3]);
+        for (quarters, wanted) in [(1, [2, 0, 3, 1]), (2, [3, 2, 1, 0]), (3, [1, 3, 0, 2])] {
+            let turned = yuv.clone().turned(quarters);
+            let size = if quarters == 2 { (w, h) } else { (h, w) };
+            assert_eq!((turned.width(), turned.height()), size);
+            assert_eq!(seen(&turned), wanted, "{quarters}");
+        }
+        assert_eq!(yuv.clone().turned(4), yuv);
+    }
+
+    #[test]
+    fn every_way_to_write_colours_is_understood() {
+        // White, black and red, as each standard writes them.
+        let red = |matrix, full| match (matrix, full) {
+            (Matrix::Bt601, false) => [81, 90, 240],
+            (Matrix::Bt709, false) => [63, 102, 240],
+            (Matrix::Bt601, true) => [76, 85, 255],
+            (Matrix::Bt709, true) => [54, 99, 255],
+        };
+        for matrix in [Matrix::Bt601, Matrix::Bt709] {
+            for full in [false, true] {
+                let (black, white) = if full { (0, 255) } else { (16, 235) };
+                for (planes, wanted) in [
+                    ([white, 128, 128], [255; 3]),
+                    ([black, 128, 128], [0; 3]),
+                    (red(matrix, full), [255, 0, 0]),
+                ] {
+                    let [y, u, v] = planes.map(|p| [p; 4]);
+                    let view = YuvView {
+                        width: 2,
+                        height: 2,
+                        planes: [(&y, 2), (&u, 1), (&v, 1)],
+                    };
+                    let rgb = view.to_rgb(1, 1, Colours { matrix, full });
+                    let rgb = [rgb[0], rgb[1], rgb[2]];
+                    assert!(close(rgb, wanted), "{matrix:?} {full}: {rgb:?}");
+                }
+            }
+        }
+        assert_eq!(Matrix::usual_for(640 * 360), Matrix::Bt601);
+        assert_eq!(Matrix::usual_for(1920 * 1080), Matrix::Bt709);
     }
 
     #[test]
