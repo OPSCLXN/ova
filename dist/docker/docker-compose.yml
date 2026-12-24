@@ -1,0 +1,24 @@
+# Le serveur d'Ova. Les réglages sont dans reglages.env.
+# Après un changement, ici ou là : docker compose up -d
+services:
+  ova:
+    image: ova-server
+    pull_policy: never # construite sur cette machine : voir docs/SERVEUR.md
+    container_name: ova
+    restart: unless-stopped
+    network_mode: host # il voit ainsi la vraie adresse de chacun, et limite les abus
+    env_file: reglages.env
+    volumes:
+      - donnees:/donnees
+    # Il n'a besoin d'aucun droit sur cette machine.
+    read_only: true
+    tmpfs: /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+volumes:
+  donnees:
+    name: ova-donnees

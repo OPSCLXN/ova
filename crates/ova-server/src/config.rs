@@ -497,6 +497,17 @@ mod tests {
         assert!(script.contains(&format!("cle={key}\n")));
     }
 
+    /// Those given for Docker too, with or without what they suggest.
+    #[test]
+    fn the_settings_for_docker_are_right() {
+        let settings = include_str!("../../../dist/docker/reglages.env");
+        let c = Config::of_the_service(settings).unwrap();
+        assert_eq!(c.addr, Config::of_the_service("").unwrap().addr);
+        assert!(c.settings.open_registration && c.smtp.is_none());
+        let c = Config::of_the_service(&settings.replace("\n#OVA_", "\nOVA_")).unwrap();
+        assert!(!c.settings.open_registration && c.smtp.is_some());
+    }
+
     #[test]
     fn a_typical_mail_setup() {
         let c = read(&[

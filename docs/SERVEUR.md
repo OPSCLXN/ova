@@ -37,14 +37,21 @@ système répond « command not found », écrivez `sudo /usr/local/bin/ova-serv
 
     dist/paquets.sh statique
     docker build -t ova-server -f dist/serveur.Dockerfile target/paquets
-    docker run -d --name ova --restart unless-stopped --network host \
-      -v ova-donnees:/donnees -e OVA_PUBLIC_HOST=ova.exemple.fr ova-server
+    cp -r dist/docker ~/ova-serveur && cd ~/ova-serveur
+    nano reglages.env                # au moins OVA_PUBLIC_HOST
+    docker compose up -d
     docker exec ova ova-server lien
 
-`--network host` : le serveur voit ainsi la vraie adresse de chacun, dont il se sert pour
-limiter les abus. Avec `-p 25565:25565/udp`, tout le monde peut sembler venir de la même,
-et `OVA_MAX_PER_NETWORK` doit alors être augmenté. Pour mettre à jour, on reconstruit
-l'image et on recrée le conteneur : les données sont dans le volume.
+Le conteneur n'a aucun droit sur la machine, et redémarre avec elle. Les autres commandes de
+cette page s'écrivent `docker exec ova ova-server …`, et le journal se lit avec
+`docker logs ova`.
+
+Il se sert du réseau de la machine : le serveur voit ainsi la vraie adresse de chacun, dont
+il a besoin pour limiter les abus. Avec une redirection de port de Docker, tout le monde
+peut sembler venir de la même, et `OVA_MAX_PER_NETWORK` doit alors être augmenté.
+
+Après un changement dans `reglages.env`, ou une nouvelle image, `docker compose up -d`
+suffit : les données sont dans un volume, `ova-donnees`.
 
 ### À la main, ou sous Windows
 
