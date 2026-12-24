@@ -1,21 +1,28 @@
 //! Windows terminal backend via the Win32 console API (VT mode).
+//!
+//! In this mode the console turns keys into the same sequences as other
+//! terminals. They are read as console records rather than as a file: that is
+//! the only way to receive all of Unicode, and changes of size.
 
 use std::io;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ova_core::Size;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Console::{
-    GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetConsoleScreenBufferInfo, GetStdHandle,
-    SetConsoleCP, SetConsoleMode, SetConsoleOutputCP, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO,
-    DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-    ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    FlushConsoleInputBuffer, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+    GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleInputW, SetConsoleCP, SetConsoleMode,
+    SetConsoleOutputCP, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN,
+    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+    INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED, STD_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, WINDOW_BUFFER_SIZE_EVENT,
 };
 use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
-use super::Stream;
+use super::{Stream, Wait};
 
 const CP_UTF8: u32 = 65001;
 
@@ -62,7 +69,8 @@ pub(crate) fn enter_raw() -> io::Result<RawState> {
     let out_cp = unsafe { GetConsoleOutputCP() };
 
     let new_in = (in_mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT))
-        | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        | ENABLE_VIRTUAL_TERMINAL_INPUT
+        | ENABLE_WINDOW_INPUT;
     let new_out = out_mode
         | ENABLE_PROCESSED_OUTPUT
         | ENABLE_VIRTUAL_TERMINAL_PROCESSING
@@ -98,6 +106,8 @@ pub(crate) fn restore(state: &RawState) -> io::Result<()> {
     let hout = std_handle(STD_OUTPUT_HANDLE)?;
     // SAFETY: valid handles; restoring previously captured, valid values.
     unsafe {
+        // A late answer of the terminal must not end up on the command line.
+        FlushConsoleInputBuffer(hin);
         SetConsoleMode(hin, state.in_mode);
         SetConsoleMode(hout, state.out_mode);
         SetConsoleCP(state.in_cp);
@@ -119,6 +129,10 @@ pub(crate) fn size() -> io::Result<Size> {
     Ok(Size::new(w, h))
 }
 
+pub(crate) fn cell_pixels() -> Option<(u16, u16)> {
+    None // the console does not know what the terminal draws; it is asked
+}
+
 pub(crate) fn is_tty(stream: Stream) -> bool {
     let which = match stream {
         Stream::Stdin => STD_INPUT_HANDLE,
@@ -134,47 +148,114 @@ pub(crate) fn is_tty(stream: Stream) -> bool {
     unsafe { GetConsoleMode(h, &mut mode) != 0 }
 }
 
-pub(crate) fn read_timeout(buf: &mut [u8], timeout: Option<Duration>) -> io::Result<usize> {
-    let h = std_handle(STD_INPUT_HANDLE)?;
-    let ms: u32 = match timeout {
-        None => INFINITE,
-        Some(d) => {
-            let m = d.as_millis();
-            // Avoid the INFINITE sentinel for finite waits.
-            if m >= u128::from(INFINITE) {
-                INFINITE - 1
-            } else {
-                m as u32
+/// Turns the UTF-16 units of key records into UTF-8 bytes. Units come one by
+/// one, bytes leave as there is room.
+#[derive(Debug)]
+struct Decoder {
+    /// First half of a character in two units.
+    high: Option<u16>,
+    /// Bytes that did not fit in the last read.
+    ready: Vec<u8>,
+}
+
+static DECODER: Mutex<Decoder> = Mutex::new(Decoder {
+    high: None,
+    ready: Vec::new(),
+});
+
+impl Decoder {
+    fn push(&mut self, unit: u16) {
+        let units = [self.high.take(), Some(unit)];
+        for c in char::decode_utf16(units.into_iter().flatten()) {
+            match c {
+                Ok(c) => {
+                    let mut utf8 = [0; 4];
+                    self.ready.extend(c.encode_utf8(&mut utf8).bytes());
+                }
+                // Wait for the second half; drop anything else.
+                Err(e) if (0xD800..0xDC00).contains(&e.unpaired_surrogate()) => {
+                    self.high = Some(e.unpaired_surrogate());
+                }
+                Err(_) => {}
             }
         }
+    }
+
+    fn take(&mut self, buf: &mut [u8]) -> usize {
+        let n = self.ready.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.ready[..n]);
+        self.ready.drain(..n);
+        n
+    }
+}
+
+fn push_key(decoder: &mut Decoder, key: &KEY_EVENT_RECORD) {
+    const VK_MENU: u16 = 0x12;
+    const VK_SPACE: u16 = 0x20;
+    // SAFETY: both fields of the union are plain integers.
+    let unit = unsafe { key.uChar.UnicodeChar };
+    let pressed = key.bKeyDown != 0;
+    let ctrl = key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
+    let typed = match unit {
+        // Only a key without a character, except this one.
+        0 => pressed && ctrl && key.wVirtualKeyCode == VK_SPACE,
+        // A character composed with Alt and the keypad comes when Alt is let go.
+        _ => pressed || key.wVirtualKeyCode == VK_MENU,
     };
+    if typed {
+        for _ in 0..key.wRepeatCount.max(1) {
+            decoder.push(unit);
+        }
+    }
+}
 
+pub(crate) fn wait_input(buf: &mut [u8], timeout: Option<Duration>) -> io::Result<Wait> {
+    let mut decoder = DECODER.lock().unwrap_or_else(|p| p.into_inner());
+    if !decoder.ready.is_empty() {
+        return Ok(Wait::Bytes(decoder.take(buf)));
+    }
+    let handle = std_handle(STD_INPUT_HANDLE)?;
+    let ms = timeout.map_or(INFINITE, |d| {
+        d.as_millis().min(u128::from(INFINITE - 1)) as u32
+    });
     // SAFETY: valid console input handle.
-    let wait = unsafe { WaitForSingleObject(h, ms) };
-    if wait == WAIT_TIMEOUT {
-        return Ok(0);
+    match unsafe { WaitForSingleObject(handle, ms) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(Wait::Quiet),
+        _ => return Err(io::Error::last_os_error()),
     }
-    if wait != WAIT_OBJECT_0 {
-        // Abandoned / failed: report no data rather than erroring the loop.
-        return Ok(0);
-    }
-
-    let mut read: u32 = 0;
-    let to_read = buf.len().min(u32::MAX as usize) as u32;
-    // SAFETY: `buf` is valid for `to_read` bytes; `read` is a valid out-ptr.
+    // SAFETY: `INPUT_RECORD` is POD; zeroing is a valid start.
+    let mut records: [INPUT_RECORD; 128] = unsafe { std::mem::zeroed() };
+    let mut count = 0;
+    // SAFETY: valid handle; `records` is valid for its length; `count` is a
+    // valid out-pointer. Something is there, so this does not wait.
     let ok = unsafe {
-        ReadFile(
-            h,
-            buf.as_mut_ptr().cast(),
-            to_read,
-            &mut read,
-            std::ptr::null_mut(),
+        ReadConsoleInputW(
+            handle,
+            records.as_mut_ptr(),
+            records.len() as u32,
+            &mut count,
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Ok(Wait::Closed);
     }
-    Ok(read as usize)
+    let mut resized = false;
+    for record in &records[..count as usize] {
+        match u32::from(record.EventType) {
+            // SAFETY: the type says which field of the union is valid.
+            KEY_EVENT => push_key(&mut decoder, unsafe { &record.Event.KeyEvent }),
+            WINDOW_BUFFER_SIZE_EVENT => resized = true,
+            _ => {}
+        }
+    }
+    Ok(if resized {
+        Wait::Resized // the keys, if any, come with the next call
+    } else if decoder.ready.is_empty() {
+        Wait::Quiet // only modifiers, or keys let go
+    } else {
+        Wait::Bytes(decoder.take(buf))
+    })
 }
 
 pub(crate) fn write_stdout(mut bytes: &[u8]) -> io::Result<()> {
@@ -201,4 +282,31 @@ pub(crate) fn write_stdout(mut bytes: &[u8]) -> io::Result<()> {
         bytes = &bytes[written as usize..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_become_utf8_whatever_the_room() {
+        let mut d = Decoder {
+            high: None,
+            ready: Vec::new(),
+        };
+        for unit in "aé日🎉".encode_utf16() {
+            d.push(unit);
+        }
+        let mut out = Vec::new();
+        let mut buf = [0; 3];
+        while let n @ 1.. = d.take(&mut buf) {
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, "aé日🎉".as_bytes());
+        // Halves without their other half are dropped, not what follows.
+        for unit in [0xD83C, 0x61, 0xDF89, 0x62] {
+            d.push(unit);
+        }
+        assert_eq!(d.ready, b"ab");
+    }
 }

@@ -1,59 +1,54 @@
-//! Image-encoder throughput: kitty, sixel and iTerm2 on a mid-size photo-like
-//! image rasterized into a typical cell box. Encoding is not the per-frame hot
-//! path (images are placed occasionally, not every repaint), but these guard
-//! against pathological regressions in the quantizer and the PNG/base64 paths.
+//! Cost of showing a new picture, per protocol: scaling, encoding, placing. Not
+//! the per-frame path for text, but it is for video (15–30 per second).
+
+use std::sync::Arc;
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use ova_term::{
-    CellMetrics, GraphicsEncoder, Iterm2Encoder, KittyEncoder, Rgb, RgbImage, SixelEncoder,
+    CellMetrics, ImageTier, Pixels, Placement, Point, Rect, Renderer, Rgb, RgbImage, Size, Surface,
 };
 
-/// A 256×256 image with smooth gradients and some high-frequency detail, which
-/// stresses the sixel palette quantizer harder than a flat image.
-fn photo(w: u32, h: u32) -> RgbImage {
+/// Smooth gradients and some high-frequency detail, which stresses the sixel
+/// palette quantizer harder than a flat image.
+fn photo(w: u32, h: u32, shift: u32) -> RgbImage {
     RgbImage::from_fn(w, h, |x, y| {
-        let r = (x * 255 / w.max(1)) as u8;
-        let g = (y * 255 / h.max(1)) as u8;
+        let r = ((x + shift) * 255 / w) as u8;
+        let g = (y * 255 / h) as u8;
         let b = (((x ^ y) & 0xFF) as u8).wrapping_add(r);
         Rgb::new(r, g, b)
     })
 }
 
 fn bench_encode(c: &mut Criterion) {
-    let img = photo(256, 256);
-    // ~80×24 cell box at 10×20 px per cell.
-    let (cols, rows) = (80u16, 24u16);
-    let metrics = CellMetrics { w: 10, h: 20 };
-
-    c.bench_function("encode_kitty_80x24", |b| {
-        b.iter(|| {
-            black_box(
-                KittyEncoder
-                    .encode(black_box(&img), cols, rows, metrics)
-                    .len(),
-            )
+    let frames: Vec<_> = (0..8).map(|i| Arc::new(photo(640, 360, i))).collect();
+    for tier in [
+        ImageTier::Kitty,
+        ImageTier::Iterm2,
+        ImageTier::Sixel,
+        ImageTier::HalfBlock,
+    ] {
+        let mut r = Renderer::new();
+        r.set_pixels(Pixels {
+            tier,
+            metrics: CellMetrics { w: 10, h: 20 },
         });
-    });
-
-    c.bench_function("encode_sixel_80x24", |b| {
-        b.iter(|| {
-            black_box(
-                SixelEncoder::default()
-                    .encode(black_box(&img), cols, rows, metrics)
-                    .len(),
-            )
+        let mut s = Surface::new(Size::new(80, 24));
+        let mut i = 0;
+        c.bench_function(&format!("new_picture_{}", tier.label()), |b| {
+            b.iter(|| {
+                i += 1;
+                s.clear();
+                s.add_image(&Placement {
+                    // A copy, as each video frame is another picture.
+                    image: Arc::new(RgbImage::clone(&frames[i % frames.len()])),
+                    full: Size::new(64, 18),
+                    offset: Point::new(0, 0),
+                    rect: Rect::new(0, 0, 64, 18),
+                });
+                black_box(r.render(&mut s).len())
+            });
         });
-    });
-
-    c.bench_function("encode_iterm2_80x24", |b| {
-        b.iter(|| {
-            black_box(
-                Iterm2Encoder
-                    .encode(black_box(&img), cols, rows, metrics)
-                    .len(),
-            )
-        });
-    });
+    }
 }
 
 criterion_group!(benches, bench_encode);

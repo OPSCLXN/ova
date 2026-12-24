@@ -12,41 +12,25 @@
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Base64-encode `data` with padding, appending to `out`.
-pub fn base64_encode_into(data: &[u8], out: &mut String) {
+pub fn base64_into(data: &[u8], out: &mut Vec<u8>) {
     out.reserve(data.len().div_ceil(3) * 4);
+    let digit = |n: u32, shift: u32| B64[(n >> shift) as usize & 63];
     let (chunks, remainder) = data.as_chunks::<3>();
     for c in chunks {
         let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(B64[(n >> 6) as usize & 63] as char);
-        out.push(B64[n as usize & 63] as char);
+        out.extend_from_slice(&[digit(n, 18), digit(n, 12), digit(n, 6), digit(n, 0)]);
     }
     match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
-            out.push(B64[(n >> 18) as usize & 63] as char);
-            out.push(B64[(n >> 12) as usize & 63] as char);
-            out.push('=');
-            out.push('=');
+            out.extend_from_slice(&[digit(n, 18), digit(n, 12), b'=', b'=']);
         }
         [a, b] => {
             let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
-            out.push(B64[(n >> 18) as usize & 63] as char);
-            out.push(B64[(n >> 12) as usize & 63] as char);
-            out.push(B64[(n >> 6) as usize & 63] as char);
-            out.push('=');
+            out.extend_from_slice(&[digit(n, 18), digit(n, 12), digit(n, 6), b'=']);
         }
         _ => {}
     }
-}
-
-/// Base64-encode `data` with padding.
-#[must_use]
-pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    base64_encode_into(data, &mut out);
-    out
 }
 
 /// CRC-32 lookup table (IEEE 802.3, reflected polynomial `0xEDB88320`), built
@@ -117,6 +101,12 @@ pub(crate) fn push_u32(out: &mut Vec<u8>, mut n: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base64_encode(data: &[u8]) -> String {
+        let mut out = Vec::new();
+        base64_into(data, &mut out);
+        String::from_utf8(out).unwrap()
+    }
 
     #[test]
     fn base64_rfc4648_vectors() {

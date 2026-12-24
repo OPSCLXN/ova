@@ -100,6 +100,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # playback pipeline (frame queue, clock, A/V sync) around it. The FFmpeg video
 # backend is a feature-gated seam added when native libs are available (ADR-0028).
 gif = "0.13"
+# Unicode character tables: grapheme clusters and their width in cells.
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 # Unix raw mode + terminal ioctls (FFI). Only used by ova-term/ova-media.
 libc = "0.2"
 # Windows console API (FFI). Only used by ova-term/ova-media.
@@ -108,6 +111,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 # --- dev / tooling ---

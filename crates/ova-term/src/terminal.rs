@@ -1,101 +1,127 @@
-//! [`Terminal`]: the safe, high-level handle to the controlling terminal.
+//! The controlling terminal: [`Terminal`] to draw, [`Input`] to listen.
 //!
-//! It owns raw mode, the alternate screen, capability detection, rendering and
-//! event reading, and — crucially — restores the terminal no matter how the
-//! program ends: on [`Terminal::leave`], on `Drop`, and on a panic (via a hook
-//! that writes the restore sequence straight to the OS).
+//! They are separate so that each can live on its own thread. Listening blocks
+//! until something happens, and so may drawing: a terminal can be slow, above
+//! all through a network. Hence frames are written by a thread, one at a time:
+//! while one is on its way, [`Terminal::is_ready`] says no, and it is the state
+//! of the moment that is drawn when it says yes again. Typing never waits for
+//! the screen.
+//!
+//! The terminal is restored no matter how the program ends: on
+//! [`Terminal::leave`], on `Drop`, and on a panic (via a hook that writes the
+//! restore sequence straight to the OS).
 
 use std::collections::VecDeque;
-use std::io::{self, BufWriter, Stdout, Write};
-use std::sync::{Mutex, Once};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use ova_core::{Error, Point, Result, Size};
+use ova_core::{Error, Result, Size};
 
 use crate::buffer::Surface;
-use crate::caps::{parse_probe, Capabilities, TermEnv};
-use crate::graphics::CellMetrics;
+use crate::caps::{parse_probe, Capabilities, ImageTier, TermEnv, QUERIES};
+use crate::codec::base64_into;
+use crate::graphics::{CellMetrics, Pixels};
 use crate::input::{Event, Parser};
-use crate::platform::{self, RawState, Stream};
+use crate::platform::{self, RawState, Stream, Wait};
 use crate::render::Renderer;
+use crate::text::clusters;
 
 /// Saved raw state for the panic hook to restore. Separate from any [`Terminal`]
 /// so the hook works even while the instance is being torn down.
 static RESTORE: Mutex<Option<RawState>> = Mutex::new(None);
 static PANIC_HOOK: Once = Once::new();
 
-/// Disable every private mode we might have enabled, re-enable auto-wrap, reset
-/// SGR, show the cursor and leave the alternate screen. Emitting a disable for a
-/// mode that was never enabled is harmless.
-const LEAVE: &[u8] = b"\x1b[?2004l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l";
+/// Alternate screen, title saved, no cursor, no auto-wrap while we draw.
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[22;0t\x1b[?25l\x1b[?7l";
 
-/// What to turn on when entering full-screen mode.
-#[derive(Clone, Copy, Debug)]
-pub struct EnterOptions {
-    /// Switch to the alternate screen buffer.
-    pub alt_screen: bool,
-    /// Hide the cursor.
-    pub hide_cursor: bool,
-    /// Enable SGR mouse reporting.
-    pub mouse: bool,
-    /// Enable bracketed paste.
-    pub bracketed_paste: bool,
-    /// Enable focus in/out reporting.
-    pub focus: bool,
+/// Pastes marked as such, focus reported.
+const LISTEN: &[u8] = b"\x1b[?2004h\x1b[?1004h";
+
+/// Tell all key combinations apart, where understood.
+const KEYBOARD: &[u8] = b"\x1b[>1u";
+
+/// Undo everything that might have been enabled. Undoing what was not is
+/// harmless.
+const LEAVE: &[u8] =
+    b"\x1b[<u\x1b[?2004l\x1b[?1004l\x1b[?7h\x1b[0m\x1b[2J\x1b[23;0t\x1b[?1049l\x1b[?25h";
+
+/// How long the terminal may take to answer our questions. All do, at once or
+/// after a round trip; this is for the exception.
+const PROBE: Duration = Duration::from_millis(1500);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-impl Default for EnterOptions {
-    fn default() -> Self {
-        Self {
-            alt_screen: true,
-            hide_cursor: true,
-            mouse: false,
-            bracketed_paste: true,
-            focus: true,
-        }
-    }
-}
-
-/// A handle to the controlling terminal.
+/// A handle to the controlling terminal, to draw on it.
 #[derive(Debug)]
 pub struct Terminal {
-    out: BufWriter<Stdout>,
     caps: Capabilities,
+    /// What pictures can be at best here.
+    best_images: ImageTier,
+    name: String,
     renderer: Renderer,
-    parser: Parser,
-    events: VecDeque<Event>,
-    read_buf: [u8; 4096],
+    writer: Writer,
+    /// Goes out with the next frame.
+    aside: Vec<u8>,
     size: Size,
-    cell_px: Option<(u16, u16)>,
     entered: bool,
 }
 
 impl Terminal {
-    /// Create a handle and detect capabilities from the environment. Does not
-    /// touch terminal modes until [`Terminal::enter`].
+    /// Take over the terminal: raw mode, alternate screen, then ask what it can
+    /// do. `on_ready` is called from another thread each time a frame has been
+    /// written.
     ///
     /// # Errors
-    /// Never currently; returns `Result` for forward compatibility.
-    pub fn new() -> Result<Self> {
-        let caps = Capabilities::from_env(&TermEnv::from_process());
-        let size = platform::size().unwrap_or(Size::new(80, 24));
-        Ok(Self {
-            out: BufWriter::with_capacity(32 * 1024, io::stdout()),
+    /// If this is not a terminal, or it cannot be used.
+    pub fn enter(on_ready: impl Fn() + Send + 'static) -> Result<(Self, Input)> {
+        if !platform::is_tty(Stream::Stdin) || !platform::is_tty(Stream::Stdout) {
+            return Err(Error::Io(io::Error::other(
+                "ce programme s'utilise dans un terminal, sans redirection",
+            )));
+        }
+        let mut caps = Capabilities::from_env(&TermEnv::from_process());
+        let state = platform::enter_raw().map_err(Error::Io)?;
+        *lock(&RESTORE) = Some(state);
+        install_panic_hook();
+        // From here on, `Drop` restores.
+        let mut terminal = Self {
             caps,
+            best_images: caps.image,
+            name: String::new(),
             renderer: Renderer::new(),
+            writer: Writer::start(on_ready)?,
+            aside: Vec::new(),
+            size: platform::size().unwrap_or(Size::new(80, 24)),
+            entered: true,
+        };
+        platform::write_stdout(ENTER).map_err(Error::Io)?;
+        let mut input = Input {
             parser: Parser::new(),
-            events: VecDeque::new(),
-            read_buf: [0; 4096],
-            size,
-            cell_px: None,
-            entered: false,
-        })
-    }
+            queue: VecDeque::new(),
+            buf: [0; 4096],
+            size: terminal.size,
+        };
+        let probe = parse_probe(&input.probe()?);
+        platform::write_stdout(LISTEN).map_err(Error::Io)?;
+        if probe.keyboard {
+            platform::write_stdout(KEYBOARD).map_err(Error::Io)?;
+        }
 
-    /// Whether both stdin and stdout are terminals (so full-screen UI is usable).
-    #[must_use]
-    pub fn is_interactive(&self) -> bool {
-        platform::is_tty(Stream::Stdin) && platform::is_tty(Stream::Stdout)
+        caps.apply_probe(&probe);
+        terminal.caps = caps;
+        terminal.best_images = caps.image;
+        terminal.name = probe.name.unwrap_or_default();
+        terminal.renderer.set_truecolor(caps.truecolor);
+        terminal.renderer.set_pixels(Pixels {
+            tier: caps.image,
+            metrics: CellMetrics::or_fallback(platform::cell_pixels().or(probe.cell_px)),
+        });
+        Ok((terminal, input))
     }
 
     /// The detected capabilities.
@@ -104,172 +130,76 @@ impl Terminal {
         &self.caps
     }
 
-    /// Pixel size of one cell, from the capability probe or a safe fallback.
-    /// Used by the graphics encoders to rasterize at the right resolution.
+    /// What the terminal calls itself, if it says.
     #[must_use]
-    pub fn cell_metrics(&self) -> CellMetrics {
-        CellMetrics::or_fallback(self.cell_px)
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    /// The last known size. Call [`Terminal::refresh_size`] to update it.
+    /// How pictures are shown, to choose their size.
+    #[must_use]
+    pub fn pixels(&self) -> Pixels {
+        self.renderer.pixels()
+    }
+
+    /// Show pictures this way, or in the best way detected if `None`.
+    pub fn set_images(&mut self, tier: Option<ImageTier>) {
+        self.caps.image = tier.unwrap_or(self.best_images);
+        self.caps.video = self.caps.image.can_video();
+        let look = Pixels {
+            tier: self.caps.image,
+            ..self.renderer.pixels()
+        };
+        self.renderer.set_pixels(look);
+    }
+
+    /// The last known size.
     #[must_use]
     pub fn size(&self) -> Size {
         self.size
     }
 
-    /// Re-query the terminal size, updating and returning it.
-    pub fn refresh_size(&mut self) -> Size {
-        if let Ok(s) = platform::size() {
-            self.size = s;
+    /// The window changed size, as [`Event::Resize`] says.
+    pub fn resized(&mut self, size: Size) {
+        self.size = size;
+        // The font may be what changed.
+        if let Some((w, h)) = platform::cell_pixels() {
+            let look = Pixels {
+                metrics: CellMetrics { w, h },
+                ..self.renderer.pixels()
+            };
+            self.renderer.set_pixels(look);
         }
-        self.size
-    }
-
-    /// If the terminal has been resized since the last check, update the stored
-    /// size and return the new value.
-    pub fn poll_resize(&mut self) -> Option<Size> {
-        match platform::size() {
-            Ok(s) if s != self.size => {
-                self.size = s;
-                Some(s)
-            }
-            _ => None,
-        }
-    }
-
-    /// Enter full-screen mode with default options.
-    ///
-    /// # Errors
-    /// If raw mode cannot be set or the terminal cannot be written to.
-    pub fn enter(&mut self) -> Result<()> {
-        self.enter_with(EnterOptions::default())
-    }
-
-    /// Enter full-screen mode with explicit options: raw mode, the requested
-    /// private modes, then a bounded capability probe.
-    ///
-    /// # Errors
-    /// If raw mode cannot be set or the terminal cannot be written to.
-    pub fn enter_with(&mut self, options: EnterOptions) -> Result<()> {
-        if self.entered {
-            return Ok(());
-        }
-
-        let state = platform::enter_raw().map_err(Error::Io)?;
-        if let Ok(mut g) = RESTORE.lock() {
-            *g = Some(state);
-        }
-        install_panic_hook();
-
-        // Base modes first so the probe's replies land on the (soon-cleared)
-        // alternate screen rather than the user's shell.
-        let mut seq: Vec<u8> = Vec::with_capacity(64);
-        if options.alt_screen {
-            seq.extend_from_slice(b"\x1b[?1049h");
-        }
-        if options.hide_cursor {
-            seq.extend_from_slice(b"\x1b[?25l");
-        }
-        seq.extend_from_slice(b"\x1b[?7l"); // auto-wrap off while we draw
-        self.out.write_all(&seq).map_err(Error::Io)?;
-        self.out.flush().map_err(Error::Io)?;
-
-        self.probe_capabilities();
-
-        // Now enable the interactive input modes.
-        seq.clear();
-        if options.mouse {
-            seq.extend_from_slice(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
-        }
-        if options.bracketed_paste {
-            seq.extend_from_slice(b"\x1b[?2004h");
-        }
-        if options.focus {
-            seq.extend_from_slice(b"\x1b[?1004h");
-        }
-        if !seq.is_empty() {
-            self.out.write_all(&seq).map_err(Error::Io)?;
-            self.out.flush().map_err(Error::Io)?;
-        }
-
         self.renderer.invalidate();
-        self.refresh_size();
-        self.entered = true;
-        Ok(())
     }
 
-    /// Leave full-screen mode and restore the terminal. Idempotent.
-    ///
-    /// # Errors
-    /// If the restore sequence cannot be written.
-    pub fn leave(&mut self) -> Result<()> {
-        if !self.entered {
-            return Ok(());
-        }
-        self.entered = false;
-        self.out.write_all(LEAVE).map_err(Error::Io)?;
-        self.out.flush().map_err(Error::Io)?;
-        if let Ok(mut g) = RESTORE.lock() {
-            if let Some(state) = g.take() {
-                platform::restore(&state).map_err(Error::Io)?;
-            }
-        }
-        Ok(())
+    /// Whether the last frame has been written: another can be drawn.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        !self.writer.shared.busy.load(Ordering::Acquire)
     }
 
-    /// Diff `surface` against the screen and write the minimal update.
+    /// Bring the screen to look like `surface`. Does nothing, and says so, if
+    /// the last frame is still on its way.
     ///
     /// # Errors
-    /// If the terminal cannot be written to.
-    pub fn present(&mut self, surface: &Surface) -> Result<()> {
-        let bytes = self.renderer.render(surface);
-        if !bytes.is_empty() {
-            self.out.write_all(bytes).map_err(Error::Io)?;
-            self.out.flush().map_err(Error::Io)?;
+    /// If the terminal cannot be written to any more.
+    pub fn present(&mut self, surface: &mut Surface) -> Result<bool> {
+        if let Some(e) = lock(&self.writer.shared.error).take() {
+            return Err(Error::Io(e));
         }
-        Ok(())
-    }
-
-    /// Read the next input event, waiting at most `timeout` (or forever if
-    /// `None`). Returns `Ok(None)` if the timeout elapsed with no event.
-    ///
-    /// # Errors
-    /// If reading from stdin fails.
-    pub fn read_event(&mut self, timeout: Option<Duration>) -> Result<Option<Event>> {
-        if let Some(e) = self.events.pop_front() {
-            return Ok(Some(e));
+        if !self.is_ready() {
+            return Ok(false);
         }
-        let n = platform::read_timeout(&mut self.read_buf, timeout).map_err(Error::Io)?;
-        let mut decoded = Vec::new();
-        if n > 0 {
-            self.parser.feed(&self.read_buf[..n], &mut decoded);
-        } else {
-            // A quiet moment: resolve a pending lone ESC into the Esc key.
-            self.parser.flush(&mut decoded);
+        let frame = self.renderer.render(surface);
+        if !frame.is_empty() || !self.aside.is_empty() {
+            let mut bytes = std::mem::take(&mut *lock(&self.writer.shared.spare));
+            bytes.clear();
+            bytes.append(&mut self.aside);
+            bytes.extend_from_slice(frame);
+            self.writer.submit(bytes);
         }
-        self.events.extend(decoded);
-        Ok(self.events.pop_front())
-    }
-
-    /// Position the cursor at `at` and write raw bytes out-of-band — the path
-    /// for graphics-protocol sequences (kitty/sixel/iTerm2), which live over the
-    /// top of the cell grid rather than in it. The renderer's model of the
-    /// screen is unaffected; call [`Terminal::invalidate`] if the write disturbs
-    /// cells the renderer owns.
-    ///
-    /// # Errors
-    /// If the terminal cannot be written to.
-    pub fn write_graphics(&mut self, at: Point, bytes: &[u8]) -> Result<()> {
-        let mut seq = Vec::with_capacity(bytes.len() + 16);
-        seq.extend_from_slice(b"\x1b[");
-        crate::codec::push_u32(&mut seq, u32::from(at.y) + 1);
-        seq.push(b';');
-        crate::codec::push_u32(&mut seq, u32::from(at.x) + 1);
-        seq.push(b'H');
-        seq.extend_from_slice(bytes);
-        self.out.write_all(&seq).map_err(Error::Io)?;
-        self.out.flush().map_err(Error::Io)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Force the next [`Terminal::present`] to repaint every cell.
@@ -277,58 +207,199 @@ impl Terminal {
         self.renderer.invalidate();
     }
 
-    /// Send the capability queries and fold the replies into `self.caps`.
-    /// Bounded in time; failures degrade to the environment-based detection.
-    ///
-    /// Queries, in order, so DA1 stays the last-answered sentinel: DECRQM for
-    /// DEC 2026, the two XTWINOPS size reports (for the per-cell pixel size),
-    /// the kitty graphics query, then DA1. All replies land on the alternate
-    /// screen, so a terminal that echoes an unknown query shows nothing.
-    fn probe_capabilities(&mut self) {
-        if !self.is_interactive() {
+    /// Set the window's title.
+    pub fn set_title(&mut self, title: &str) {
+        self.aside.extend_from_slice(b"\x1b]2;");
+        push_plain(&mut self.aside, title);
+        self.aside.extend_from_slice(b"\x1b\\");
+    }
+
+    /// Ask for the user's attention: a sound or a mark, as they set their
+    /// terminal.
+    pub fn bell(&mut self) {
+        self.aside.push(0x07);
+    }
+
+    /// Have the desktop show a notification, where the terminal can.
+    pub fn notify(&mut self, title: &str, body: &str) {
+        let is = |name: &str| self.name.to_ascii_lowercase().starts_with(name);
+        let out = &mut self.aside;
+        if ["kitty", "iterm2", "wezterm", "ghostty"]
+            .into_iter()
+            .any(is)
+        {
+            out.extend_from_slice(b"\x1b]9;");
+            push_plain(out, title);
+            out.extend_from_slice(" — ".as_bytes());
+        } else if ["foot", "contour", "rxvt", "konsole", "vte"]
+            .into_iter()
+            .any(is)
+        {
+            out.extend_from_slice(b"\x1b]777;notify;");
+            // A semicolon would end the title.
+            push_plain(out, &title.replace(';', ","));
+            out.push(b';');
+        } else {
             return;
         }
-        const QUERIES: &[u8] =
-            b"\x1b[?2026$p\x1b[14t\x1b[18t\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
-        if self.out.write_all(QUERIES).is_err() || self.out.flush().is_err() {
+        push_plain(out, body);
+        out.extend_from_slice(b"\x1b\\");
+    }
+
+    /// Put `text` in the clipboard, where the terminal allows it.
+    pub fn copy(&mut self, text: &str) {
+        self.aside.extend_from_slice(b"\x1b]52;c;");
+        base64_into(text.as_bytes(), &mut self.aside);
+        self.aside.extend_from_slice(b"\x1b\\");
+    }
+
+    /// Give the terminal back as it was.
+    pub fn leave(mut self) {
+        self.restore();
+    }
+
+    fn restore(&mut self) {
+        if !std::mem::take(&mut self.entered) {
             return;
         }
-
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let mut acc: Vec<u8> = Vec::with_capacity(64);
-        let mut buf = [0u8; 256];
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match platform::read_timeout(&mut buf, Some(deadline - now)) {
-                Ok(0) => break,
-                Ok(n) => {
-                    acc.extend_from_slice(&buf[..n]);
-                    if acc.len() > 1024 || parse_probe(&acc).da1_seen {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
+        // Not in the middle of a frame — but a terminal that stopped listening
+        // must not keep us either.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.is_ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
         }
-
-        let res = parse_probe(&acc);
-        self.caps.apply_probe(&res);
-        self.cell_px = res.cell_px;
-
-        // Anything the user typed during the probe is recovered here; the device
-        // reports themselves are ignored by the input parser.
-        let mut decoded = Vec::new();
-        self.parser.feed(&acc, &mut decoded);
-        self.events.extend(decoded);
+        if self.is_ready() {
+            let mut out = Vec::new();
+            if self.renderer.pixels().tier == ImageTier::Kitty {
+                out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+            }
+            out.extend_from_slice(LEAVE);
+            let _ = platform::write_stdout(&out);
+        }
+        if let Some(state) = lock(&RESTORE).take() {
+            let _ = platform::restore(&state);
+        }
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.leave();
+        self.restore();
+    }
+}
+
+/// Append text that cannot end the sequence it is put in.
+fn push_plain(out: &mut Vec<u8>, text: &str) {
+    for (cluster, _) in clusters(text).take(200) {
+        out.extend_from_slice(cluster.as_bytes());
+    }
+}
+
+/// The thread frames are written by.
+#[derive(Debug)]
+struct Writer {
+    frames: SyncSender<Vec<u8>>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    /// A frame is on its way.
+    busy: AtomicBool,
+    /// The buffer of the last one, to use again.
+    spare: Mutex<Vec<u8>>,
+    error: Mutex<Option<io::Error>>,
+}
+
+impl Writer {
+    fn start(on_ready: impl Fn() + Send + 'static) -> Result<Self> {
+        let (frames, incoming) = sync_channel::<Vec<u8>>(1);
+        let shared = Arc::new(Shared::default());
+        let mine = shared.clone();
+        std::thread::Builder::new()
+            .name("ecran".into())
+            .spawn(move || {
+                while let Ok(frame) = incoming.recv() {
+                    if let Err(e) = platform::write_stdout(&frame) {
+                        *lock(&mine.error) = Some(e);
+                    }
+                    *lock(&mine.spare) = frame;
+                    mine.busy.store(false, Ordering::Release);
+                    on_ready();
+                }
+            })
+            .map_err(Error::Io)?;
+        Ok(Self { frames, shared })
+    }
+
+    fn submit(&self, frame: Vec<u8>) {
+        self.shared.busy.store(true, Ordering::Release);
+        // Only fails if the thread is gone, which it cannot be before us.
+        let _ = self.frames.send(frame);
+    }
+}
+
+/// What comes from the terminal: keys, pastes, changes of size. To be listened
+/// to on a thread of its own.
+#[derive(Debug)]
+pub struct Input {
+    parser: Parser,
+    queue: VecDeque<Event>,
+    buf: [u8; 4096],
+    size: Size,
+}
+
+impl Input {
+    /// Wait for the next event, as long as it takes. `None` when the terminal is
+    /// gone.
+    ///
+    /// # Errors
+    /// If the terminal cannot be read.
+    pub fn wait(&mut self) -> Result<Option<Event>> {
+        loop {
+            if let Some(e) = self.queue.pop_front() {
+                return Ok(Some(e));
+            }
+            let patience = self.parser.patience();
+            let mut events = Vec::new();
+            match platform::wait_input(&mut self.buf, patience).map_err(Error::Io)? {
+                Wait::Bytes(n) => self.parser.feed(&self.buf[..n], &mut events),
+                Wait::Quiet if patience.is_some() => self.parser.flush(&mut events),
+                Wait::Quiet => {}
+                Wait::Resized => {
+                    let size = platform::size().unwrap_or(self.size);
+                    self.size = size;
+                    events.push(Event::Resize(size));
+                }
+                Wait::Closed => return Ok(None),
+            }
+            self.queue.extend(events);
+        }
+    }
+
+    /// Ask the terminal what it can do; returns all it said within reason. Keys
+    /// typed meanwhile are not lost.
+    fn probe(&mut self) -> Result<Vec<u8>> {
+        platform::write_stdout(QUERIES).map_err(Error::Io)?;
+        let deadline = Instant::now() + PROBE;
+        let mut said = Vec::new();
+        while !parse_probe(&said).da1_seen && said.len() < 4096 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match platform::wait_input(&mut self.buf, Some(left)).map_err(Error::Io)? {
+                Wait::Bytes(n) => said.extend_from_slice(&self.buf[..n]),
+                Wait::Quiet if Instant::now() >= deadline => break,
+                Wait::Quiet => {}
+                Wait::Resized => {
+                    let size = platform::size().unwrap_or(self.size);
+                    self.queue.push_back(Event::Resize(size));
+                }
+                Wait::Closed => break,
+            }
+        }
+        let mut events = Vec::new();
+        self.parser.feed(&said, &mut events);
+        self.queue.extend(events);
+        Ok(said)
     }
 }
 
@@ -336,13 +407,26 @@ fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = platform::write_stdout(LEAVE);
-            if let Ok(mut g) = RESTORE.lock() {
-                if let Some(state) = g.take() {
-                    let _ = platform::restore(&state);
-                }
+            if let Some(state) = lock(&RESTORE).take() {
+                let _ = platform::write_stdout(LEAVE);
+                let _ = platform::restore(&state);
             }
             prev(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_cannot_end_its_sequence() {
+        let mut out = Vec::new();
+        push_plain(&mut out, "a\x1b\\b\x07c\u{9c}d");
+        assert_eq!(out, b"a\\bcd");
+        out.clear();
+        push_plain(&mut out, &"x".repeat(9999));
+        assert_eq!(out.len(), 200);
+    }
 }

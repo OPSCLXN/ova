@@ -18,19 +18,19 @@ fn full_surface(size: Size) -> Surface {
 
 fn bench_render(c: &mut Criterion) {
     let size = Size::new(200, 50);
-    let surf = full_surface(size);
+    let mut surf = full_surface(size);
 
     c.bench_function("render_full_frame_200x50", |b| {
         b.iter(|| {
             let mut r = Renderer::new();
-            black_box(r.render(black_box(&surf)).len())
+            black_box(r.render(black_box(&mut surf)).len())
         });
     });
 
     c.bench_function("render_incremental_one_cell", |b| {
         let mut r = Renderer::new();
         let mut surf = surf.clone();
-        let _ = r.render(&surf); // establish the baseline
+        let _ = r.render(&mut surf); // establish the baseline
         let mut toggle = false;
         b.iter(|| {
             toggle = !toggle;
@@ -40,7 +40,7 @@ fn bench_render(c: &mut Criterion) {
                 25,
                 Cell::styled(ch, Color::Rgb(Rgb::WHITE), Color::Reset, Attrs::NONE),
             );
-            black_box(r.render(&surf).len())
+            black_box(r.render(&mut surf).len())
         });
     });
 }

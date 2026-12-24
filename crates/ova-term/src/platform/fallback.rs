@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ova_core::Size;
 
-use super::Stream;
+use super::{Stream, Wait};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawState;
@@ -17,7 +17,7 @@ pub(crate) struct RawState;
 fn unsupported<T>() -> io::Result<T> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "ova-term: this platform is not supported (only Unix and Windows)",
+        "ce système n'est pas pris en charge (Linux et Windows seulement)",
     ))
 }
 
@@ -30,15 +30,19 @@ pub(crate) fn restore(_state: &RawState) -> io::Result<()> {
 }
 
 pub(crate) fn size() -> io::Result<Size> {
-    Ok(Size::new(80, 24))
+    unsupported()
+}
+
+pub(crate) fn cell_pixels() -> Option<(u16, u16)> {
+    None
 }
 
 pub(crate) fn is_tty(_stream: Stream) -> bool {
     false
 }
 
-pub(crate) fn read_timeout(_buf: &mut [u8], _timeout: Option<Duration>) -> io::Result<usize> {
-    Ok(0)
+pub(crate) fn wait_input(_buf: &mut [u8], _timeout: Option<Duration>) -> io::Result<Wait> {
+    Ok(Wait::Closed)
 }
 
 pub(crate) fn write_stdout(_bytes: &[u8]) -> io::Result<()> {

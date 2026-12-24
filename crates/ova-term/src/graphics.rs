@@ -1,22 +1,29 @@
-//! Out-of-band image encoders for real graphics protocols: kitty, iTerm2 and
-//! sixel.
+//! Pictures above the cell grid, in whatever way the terminal understands.
 //!
-//! Unlike the half-block [`crate::image::HalfBlockSink`] (which writes into the
-//! cell grid), these produce an escape-sequence payload that the caller places
-//! with the cursor and writes straight to the terminal, over the top of the
-//! grid. Each encoder rasterizes the source image to fit a `cols × rows` cell
-//! box, using [`CellMetrics`] to know how many pixels a cell is.
+//! The UI only says which picture goes where ([`Placement`]); this module knows
+//! how to show it, and how to make it go away — which is the harder part:
 //!
-//! Selection is by tier: [`encoder_for`] maps an [`ImageTier`] to the richest
-//! encoder that tier supports (kitty > iTerm2 > sixel); [`ImageTier::HalfBlock`]
-//! and [`ImageTier::None`] have no out-of-band encoder and use the cell grid.
+//! - **kitty**: a picture is sent once, then placed, moved and removed by its
+//!   number;
+//! - **iTerm2** and **sixel**: a picture is painted over the cells, and goes when
+//!   these are painted again;
+//! - **half-blocks**: a picture is made of cells, two pixels in each.
+//!
+//! See docs/DECISIONS.md (ADR-0005, ADR-0013).
 
-use ova_core::Rect;
+use std::sync::Arc;
 
-use crate::caps::{Capabilities, ImageTier};
-use crate::codec::{base64_encode, push_u32};
+use ova_core::{Point, Rect, Size};
+
+use crate::buffer::{Cell, Glyph, Placement, Surface};
+use crate::caps::ImageTier;
+use crate::codec::{base64_into, push_u32};
 use crate::image::RgbImage;
 use crate::{png, sixel};
+
+/// Pixels kept ready, in bytes: enough for a screenful of pictures, scrolled
+/// back and forth.
+const BUDGET: usize = 48 << 20;
 
 /// Pixel dimensions of a single terminal cell, needed to rasterize an image at
 /// the correct resolution for sixel/kitty/iTerm2.
@@ -52,283 +59,448 @@ impl CellMetrics {
     }
 }
 
-/// An image encoder for a particular graphics protocol.
-pub trait GraphicsEncoder {
-    /// Encode `img` to be displayed in a `cols × rows` cell box. The caller
-    /// positions the cursor at the box's top-left cell before writing the bytes.
-    fn encode(&self, img: &RgbImage, cols: u16, rows: u16, metrics: CellMetrics) -> Vec<u8>;
-
-    /// Bytes to emit (at any cursor position) to erase previously placed images
-    /// before re-placing, if the protocol needs it. Empty for most.
-    fn clear(&self) -> Vec<u8> {
-        Vec::new()
-    }
-
-    /// The tier this encoder targets.
-    fn tier(&self) -> ImageTier;
-
-    /// A short label for diagnostics / the status line.
-    fn name(&self) -> &'static str;
+/// How pictures are shown here: what the UI needs to choose their size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pixels {
+    /// The means.
+    pub tier: ImageTier,
+    /// The size of a cell.
+    pub metrics: CellMetrics,
 }
 
-/// The best out-of-band encoder for `tier`, or `None` for half-block / no
-/// images (which render through the cell grid instead).
-#[must_use]
-pub fn encoder_for(tier: ImageTier) -> Option<Box<dyn GraphicsEncoder>> {
-    match tier {
-        ImageTier::Kitty => Some(Box::new(KittyEncoder)),
-        ImageTier::Iterm2 => Some(Box::new(Iterm2Encoder)),
-        ImageTier::Sixel => Some(Box::new(SixelEncoder::default())),
-        ImageTier::HalfBlock | ImageTier::None => None,
-    }
-}
-
-/// The best out-of-band encoder implied by detected `caps`.
-#[must_use]
-pub fn encoder_for_caps(caps: &Capabilities) -> Option<Box<dyn GraphicsEncoder>> {
-    encoder_for(caps.image)
-}
-
-/// The kitty graphics protocol: transmit RGB pixels (base64, chunked at 4096)
-/// and display them scaled into the cell box.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct KittyEncoder;
-
-impl GraphicsEncoder for KittyEncoder {
-    fn encode(&self, img: &RgbImage, cols: u16, rows: u16, metrics: CellMetrics) -> Vec<u8> {
-        let (pw, ph) = metrics.box_pixels(cols, rows);
-        let scaled = img.resized(pw, ph);
-        let b64 = base64_encode(scaled.data());
-
-        let mut out = Vec::with_capacity(b64.len() + 64);
-        let bytes = b64.as_bytes();
-        if bytes.is_empty() {
-            return out;
+impl Pixels {
+    /// The size in cells at which to show a picture of `width × height` pixels
+    /// within `max`: as large as fits, in proportion, but not larger than nature.
+    #[must_use]
+    pub fn fit(self, width: u32, height: u32, max: Size) -> Size {
+        if max.is_empty() || width == 0 || height == 0 {
+            return Size::ZERO;
         }
-        let mut chunks = bytes.chunks(4096).peekable();
-        let mut first = true;
-        while let Some(chunk) = chunks.next() {
-            let more = chunks.peek().is_some();
-            out.extend_from_slice(b"\x1b_G");
-            if first {
-                out.extend_from_slice(b"a=T,f=24,s=");
-                push_u32(&mut out, scaled.width());
-                out.extend_from_slice(b",v=");
-                push_u32(&mut out, scaled.height());
-                out.extend_from_slice(b",c=");
-                push_u32(&mut out, u32::from(cols));
-                out.extend_from_slice(b",r=");
-                push_u32(&mut out, u32::from(rows));
-                out.extend_from_slice(b",m=");
-                first = false;
-            } else {
-                out.extend_from_slice(b"m=");
-            }
-            out.push(if more { b'1' } else { b'0' });
-            out.push(b';');
-            out.extend_from_slice(chunk);
-            out.extend_from_slice(b"\x1b\\");
+        let (cell_w, cell_h) = (f64::from(self.metrics.w), f64::from(self.metrics.h));
+        let (width, height) = (f64::from(width), f64::from(height));
+        // In half-blocks a cell is as wide as one pixel: small pictures need
+        // more cells than their size suggests to be recognisable.
+        let natural = if self.tier > ImageTier::HalfBlock {
+            1.0
+        } else {
+            cell_w
+        };
+        let scale = (f64::from(max.w) * cell_w / width)
+            .min(f64::from(max.h) * cell_h / height)
+            .min(natural);
+        let cells = |pixels: f64, cell: f64, max: u16| {
+            ((pixels * scale / cell).round() as u16).clamp(1, max)
+        };
+        Size::new(cells(width, cell_w, max.w), cells(height, cell_h, max.h))
+    }
+
+    /// The number of pixels actually visible in a box of this size: more is a
+    /// waste of time.
+    #[must_use]
+    pub fn resolution(self, cells: Size) -> (u32, u32) {
+        if self.tier > ImageTier::HalfBlock {
+            self.metrics.box_pixels(cells.w, cells.h)
+        } else {
+            (u32::from(cells.w).max(1), u32::from(cells.h).max(1) * 2)
         }
-        out
-    }
-
-    fn clear(&self) -> Vec<u8> {
-        // Delete all images (visible and stored) so a re-place does not stack.
-        b"\x1b_Ga=d,d=A\x1b\\".to_vec()
-    }
-
-    fn tier(&self) -> ImageTier {
-        ImageTier::Kitty
-    }
-
-    fn name(&self) -> &'static str {
-        "kitty"
     }
 }
 
-/// The iTerm2 inline-image protocol (OSC 1337): a PNG payload sized in cells.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Iterm2Encoder;
+/// A picture scaled for the screen.
+#[derive(Debug)]
+struct Prepared {
+    source: Arc<RgbImage>,
+    full: Size,
+    /// `None` when the source can be used as it is.
+    scaled: Option<RgbImage>,
+    /// Its number in the terminal, once sent (kitty).
+    id: Option<u32>,
+    last_used: u64,
+}
 
-impl GraphicsEncoder for Iterm2Encoder {
-    fn encode(&self, img: &RgbImage, cols: u16, rows: u16, metrics: CellMetrics) -> Vec<u8> {
-        let (pw, ph) = metrics.box_pixels(cols, rows);
-        let png = png::encode_rgb(&img.resized(pw, ph));
-        let b64 = base64_encode(&png);
-
-        let mut out = Vec::with_capacity(b64.len() + 64);
-        out.extend_from_slice(b"\x1b]1337;File=inline=1;size=");
-        push_u32(&mut out, png.len() as u32);
-        out.extend_from_slice(b";width=");
-        push_u32(&mut out, u32::from(cols));
-        out.extend_from_slice(b";height=");
-        push_u32(&mut out, u32::from(rows));
-        out.extend_from_slice(b";preserveAspectRatio=1:");
-        out.extend_from_slice(b64.as_bytes());
-        out.push(0x07); // BEL terminator
-        out
+impl Prepared {
+    fn pixels(&self) -> &RgbImage {
+        self.scaled.as_ref().unwrap_or(&self.source)
     }
 
-    fn tier(&self) -> ImageTier {
-        ImageTier::Iterm2
-    }
-
-    fn name(&self) -> &'static str {
-        "iTerm2"
+    fn weight(&self) -> usize {
+        self.source.data().len() + self.scaled.as_ref().map_or(0, |s| s.data().len())
     }
 }
 
-/// The sixel protocol, via [`crate::sixel`].
-#[derive(Clone, Copy, Debug)]
-pub struct SixelEncoder {
-    /// Palette ceiling for quantization.
-    pub max_colors: usize,
+#[derive(Debug)]
+struct Shown {
+    placement: Placement,
+    /// Picture and placement numbers (kitty).
+    ids: (u32, u32),
 }
 
-impl Default for SixelEncoder {
-    fn default() -> Self {
+/// The pictures on the screen.
+#[derive(Debug)]
+pub(crate) struct Pictures {
+    look: Pixels,
+    prepared: Vec<Prepared>,
+    shown: Vec<Shown>,
+    frame: u64,
+    last_id: u32,
+    /// Whether the terminal may still show pictures by number (kitty).
+    numbered: bool,
+}
+
+impl Pictures {
+    pub(crate) fn new() -> Self {
         Self {
-            max_colors: sixel::DEFAULT_MAX_COLORS,
+            look: Pixels {
+                tier: ImageTier::None,
+                metrics: CellMetrics::FALLBACK,
+            },
+            prepared: Vec::new(),
+            shown: Vec::new(),
+            frame: 0,
+            // Other programs may have pictures in this window: stay away from
+            // the numbers they are likely to use.
+            last_id: 0x4F56_0000 | (std::process::id() & 0xFF) << 8,
+            numbered: false,
+        }
+    }
+
+    pub(crate) fn look(&self) -> Pixels {
+        self.look
+    }
+
+    pub(crate) fn set_look(&mut self, look: Pixels) {
+        if self.look != look {
+            self.look = look;
+            self.prepared.clear();
+        }
+    }
+
+    /// The screen is about to be erased.
+    pub(crate) fn erase(&mut self, out: &mut Vec<u8>) {
+        self.shown.clear();
+        if std::mem::take(&mut self.numbered) {
+            out.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+        }
+    }
+
+    /// What must be done before the text is painted: `front` is what is on the
+    /// screen, `next` what should be.
+    pub(crate) fn before_text(
+        &mut self,
+        out: &mut Vec<u8>,
+        front: &mut Surface,
+        next: &mut Surface,
+    ) {
+        self.frame += 1;
+        match self.look.tier {
+            ImageTier::None => {}
+            ImageTier::HalfBlock => {
+                // The list is put back: it is part of what the caller drew.
+                let images = std::mem::take(&mut next.images);
+                for p in &images {
+                    self.paint_cells(p, next);
+                }
+                next.images = images;
+            }
+            ImageTier::Kitty => self.shown.retain(|s| {
+                let kept = next.images.contains(&s.placement);
+                if !kept {
+                    out.extend_from_slice(b"\x1b_Ga=d,d=i,q=2,i=");
+                    push_u32(out, s.ids.0);
+                    out.extend_from_slice(b",p=");
+                    push_u32(out, s.ids.1);
+                    out.extend_from_slice(b"\x1b\\");
+                }
+                kept
+            }),
+            ImageTier::Iterm2 | ImageTier::Sixel => self.shown.retain(|s| {
+                let rect = s.placement.rect;
+                if !next.images.contains(&s.placement) {
+                    forget(front, rect);
+                    return false;
+                }
+                // Text painted over it would damage it.
+                rows(rect).all(|(y, xs)| {
+                    let row = usize::from(y) * usize::from(next.size.w);
+                    let xs = row + usize::from(xs.start)..row + usize::from(xs.end);
+                    front.cells[xs.clone()] == next.cells[xs]
+                })
+            }),
+        }
+    }
+
+    /// Show the pictures that are not there yet, once the text is painted.
+    pub(crate) fn after_text(&mut self, out: &mut Vec<u8>, next: &Surface) {
+        if self.look.tier > ImageTier::HalfBlock {
+            for p in &next.images {
+                if !self.shown.iter().any(|s| s.placement == *p) {
+                    self.show(out, p, next.size);
+                }
+            }
+        }
+        self.tidy(out);
+    }
+
+    fn show(&mut self, out: &mut Vec<u8>, p: &Placement, screen: Size) {
+        let tier = self.look.tier;
+        let i = self.prepare(p);
+        let mut ids = (0, 0);
+        let mut visible = p.rect;
+        if tier == ImageTier::Sixel && visible.bottom() == screen.h {
+            // Reaching the last line would scroll the screen.
+            visible.h -= 1;
+        }
+        if visible.is_empty() {
+            return;
+        }
+        let pixels = self.prepared[i].pixels();
+        let crop = crop(p, visible.size(), pixels);
+        match tier {
+            ImageTier::Kitty => {
+                let id = match self.prepared[i].id {
+                    Some(id) => id,
+                    None => {
+                        self.last_id += 1;
+                        kitty_send(out, pixels, self.last_id);
+                        self.prepared[i].id = Some(self.last_id);
+                        self.last_id
+                    }
+                };
+                self.last_id += 1;
+                self.numbered = true;
+                ids = (id, self.last_id);
+                move_to(out, visible.origin());
+                kitty_place(out, ids, visible.size(), crop);
+            }
+            ImageTier::Iterm2 => {
+                move_to(out, visible.origin());
+                iterm2(out, &pixels.cropped(crop), visible.size());
+            }
+            _ => {
+                move_to(out, visible.origin());
+                sixel::encode_into(&pixels.cropped(crop), out);
+            }
+        }
+        self.shown.push(Shown {
+            placement: p.clone(),
+            ids,
+        });
+    }
+
+    fn paint_cells(&mut self, p: &Placement, next: &mut Surface) {
+        let i = self.prepare(p);
+        let pixels = self.prepared[i].pixels();
+        for y in 0..p.rect.h {
+            for x in 0..p.rect.w {
+                let px = u32::from(p.offset.x + x);
+                let py = u32::from(p.offset.y + y) * 2;
+                let cell = Cell::half_block(pixels.pixel(px, py), pixels.pixel(px, py + 1));
+                next.set(p.rect.x + x, p.rect.y + y, cell);
+            }
+        }
+    }
+
+    /// Scale a picture, unless it is already done.
+    fn prepare(&mut self, p: &Placement) -> usize {
+        let known = self
+            .prepared
+            .iter()
+            .position(|k| k.full == p.full && Arc::ptr_eq(&k.source, &p.image));
+        let i = known.unwrap_or_else(|| {
+            let (w, h) = self.look.resolution(p.full);
+            let (sw, sh) = (p.image.width(), p.image.height());
+            // These terminals enlarge pictures themselves.
+            let enlarges = matches!(self.look.tier, ImageTier::Kitty | ImageTier::Iterm2);
+            let as_is = (sw, sh) == (w, h) || (enlarges && sw <= w && sh <= h);
+            self.prepared.push(Prepared {
+                source: p.image.clone(),
+                full: p.full,
+                scaled: (!as_is).then(|| p.image.resized(w, h)),
+                id: None,
+                last_used: 0,
+            });
+            self.prepared.len() - 1
+        });
+        self.prepared[i].last_used = self.frame;
+        i
+    }
+
+    /// Let go of the pictures shown longest ago when there are too many.
+    fn tidy(&mut self, out: &mut Vec<u8>) {
+        let mut weight: usize = self.prepared.iter().map(Prepared::weight).sum();
+        while weight > BUDGET {
+            let oldest = self
+                .prepared
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.last_used < self.frame && !self.shown.iter().any(|s| p.id == Some(s.ids.0))
+                })
+                .min_by_key(|(_, p)| p.last_used);
+            let Some((i, _)) = oldest else { return };
+            let gone = self.prepared.swap_remove(i);
+            weight -= gone.weight();
+            if let Some(id) = gone.id {
+                out.extend_from_slice(b"\x1b_Ga=d,d=I,q=2,i=");
+                push_u32(out, id);
+                out.extend_from_slice(b"\x1b\\");
+            }
         }
     }
 }
 
-impl GraphicsEncoder for SixelEncoder {
-    fn encode(&self, img: &RgbImage, cols: u16, rows: u16, metrics: CellMetrics) -> Vec<u8> {
-        let (pw, ph) = metrics.box_pixels(cols, rows);
-        sixel::encode(&img.resized(pw, ph), self.max_colors)
-    }
+/// The rows of a rectangle, with their columns.
+fn rows(rect: Rect) -> impl Iterator<Item = (u16, std::ops::Range<u16>)> {
+    (rect.y..rect.bottom()).map(move |y| (y, rect.x..rect.right()))
+}
 
-    fn tier(&self) -> ImageTier {
-        ImageTier::Sixel
-    }
-
-    fn name(&self) -> &'static str {
-        "sixel"
+/// The cells of `rect` have something else on them: have them repainted.
+fn forget(front: &mut Surface, rect: Rect) {
+    let width = usize::from(front.size.w);
+    for (y, xs) in rows(rect) {
+        for x in xs {
+            let i = usize::from(y) * width + usize::from(x);
+            front.cells[i].glyph = Glyph::UNKNOWN;
+        }
     }
 }
 
-/// Fit `img`'s aspect ratio into `within` (in cells), accounting for the cell
-/// pixel aspect so the displayed image is not stretched. Used by graphics tiers
-/// (whole cells), unlike [`crate::image::fit_within`] which assumes the 2:1
-/// half-block subdivision.
-#[must_use]
-pub fn fit_cells(img_width: u32, img_height: u32, within: Rect, metrics: CellMetrics) -> Rect {
-    if within.is_empty() || img_width == 0 || img_height == 0 {
-        return Rect::new(within.x, within.y, 0, 0);
-    }
-    // Work in pixels: a cell is metrics.w × metrics.h px.
-    let avail_w = f64::from(within.w) * f64::from(metrics.w);
-    let avail_h = f64::from(within.h) * f64::from(metrics.h);
-    let scale = (avail_w / f64::from(img_width)).min(avail_h / f64::from(img_height));
-    let px_w = f64::from(img_width) * scale;
-    let px_h = f64::from(img_height) * scale;
+/// The pixels of a prepared picture that `visible` cells of a placement show.
+fn crop(p: &Placement, visible: Size, pixels: &RgbImage) -> Rect32 {
+    let along = |from: u16, len: u16, cells: u16, pixels: u32| {
+        let at = |c: u16| (u64::from(c) * u64::from(pixels) / u64::from(cells.max(1))) as u32;
+        let start = at(from).min(pixels.saturating_sub(1));
+        (start, (at(from + len).min(pixels) - start).max(1))
+    };
+    let (x, w) = along(p.offset.x, visible.w, p.full.w, pixels.width());
+    let (y, h) = along(p.offset.y, visible.h, p.full.h, pixels.height());
+    Rect32 { x, y, w, h }
+}
 
-    let cols = ((px_w / f64::from(metrics.w)).round() as u16).clamp(1, within.w);
-    let rows = ((px_h / f64::from(metrics.h)).round() as u16).clamp(1, within.h);
-    let x = within.x + (within.w - cols) / 2;
-    let y = within.y + (within.h - rows) / 2;
-    Rect::new(x, y, cols, rows)
+/// A rectangle of pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rect32 {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+fn move_to(out: &mut Vec<u8>, at: Point) {
+    out.extend_from_slice(b"\x1b[");
+    push_u32(out, u32::from(at.y) + 1);
+    out.push(b';');
+    push_u32(out, u32::from(at.x) + 1);
+    out.push(b'H');
+}
+
+/// Send a picture under a number, without showing it.
+fn kitty_send(out: &mut Vec<u8>, img: &RgbImage, id: u32) {
+    // 3072 bytes make a 4096-character chunk, the most allowed.
+    let mut chunks = img.data().chunks(3072).peekable();
+    let mut first = true;
+    while let Some(chunk) = chunks.next() {
+        out.extend_from_slice(b"\x1b_G");
+        if first {
+            out.extend_from_slice(b"a=t,f=24,q=2,i=");
+            push_u32(out, id);
+            out.extend_from_slice(b",s=");
+            push_u32(out, img.width());
+            out.extend_from_slice(b",v=");
+            push_u32(out, img.height());
+            out.push(b',');
+            first = false;
+        }
+        out.extend_from_slice(if chunks.peek().is_some() {
+            b"m=1;"
+        } else {
+            b"m=0;"
+        });
+        base64_into(chunk, out);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// Show part of a picture already sent, at the cursor.
+fn kitty_place(out: &mut Vec<u8>, (id, slot): (u32, u32), cells: Size, crop: Rect32) {
+    out.extend_from_slice(b"\x1b_Ga=p,C=1,q=2");
+    for (key, value) in [
+        (b'i', id),
+        (b'p', slot),
+        (b'c', u32::from(cells.w)),
+        (b'r', u32::from(cells.h)),
+        (b'x', crop.x),
+        (b'y', crop.y),
+        (b'w', crop.w),
+        (b'h', crop.h),
+    ] {
+        out.extend_from_slice(&[b',', key, b'=']);
+        push_u32(out, value);
+    }
+    out.extend_from_slice(b"\x1b\\");
+}
+
+/// Show a picture at the cursor, as a PNG file.
+fn iterm2(out: &mut Vec<u8>, img: &RgbImage, cells: Size) {
+    let png = png::encode_rgb(img);
+    out.extend_from_slice(b"\x1b]1337;File=inline=1;size=");
+    push_u32(out, png.len() as u32);
+    out.extend_from_slice(b";width=");
+    push_u32(out, u32::from(cells.w));
+    out.extend_from_slice(b";height=");
+    push_u32(out, u32::from(cells.h));
+    out.extend_from_slice(b";preserveAspectRatio=0;doNotMoveCursor=1:");
+    base64_into(&png, out);
+    out.push(0x07);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ova_core::Rgb;
 
-    fn img() -> RgbImage {
-        RgbImage::from_fn(4, 4, |x, y| Rgb::new(x as u8 * 60, y as u8 * 60, 128))
-    }
-
-    #[test]
-    fn selection_follows_tier() {
-        assert_eq!(encoder_for(ImageTier::Kitty).unwrap().name(), "kitty");
-        assert_eq!(encoder_for(ImageTier::Iterm2).unwrap().name(), "iTerm2");
-        assert_eq!(encoder_for(ImageTier::Sixel).unwrap().name(), "sixel");
-        assert!(encoder_for(ImageTier::HalfBlock).is_none());
-        assert!(encoder_for(ImageTier::None).is_none());
+    fn look(tier: ImageTier) -> Pixels {
+        Pixels {
+            tier,
+            metrics: CellMetrics { w: 10, h: 20 },
+        }
     }
 
     #[test]
     fn cell_metrics_fallback() {
-        assert_eq!(CellMetrics::or_fallback(None), CellMetrics::FALLBACK);
-        assert_eq!(
-            CellMetrics::or_fallback(Some((0, 10))),
-            CellMetrics::FALLBACK
-        );
-        assert_eq!(
-            CellMetrics::or_fallback(Some((7, 15))),
-            CellMetrics { w: 7, h: 15 }
-        );
+        let known = CellMetrics::or_fallback(Some((7, 15)));
+        assert_eq!(known, CellMetrics { w: 7, h: 15 });
+        for unknown in [None, Some((0, 10))] {
+            assert_eq!(CellMetrics::or_fallback(unknown), CellMetrics::FALLBACK);
+        }
     }
 
     #[test]
-    fn kitty_golden_single_chunk() {
-        // Encode a 1x1 red image into a 1x1 cell box with 1x1 px cells → one RGB
-        // triple, base64 "/wAA", single chunk.
-        let one = RgbImage::from_fn(1, 1, |_, _| Rgb::new(255, 0, 0));
-        let out = KittyEncoder.encode(&one, 1, 1, CellMetrics { w: 1, h: 1 });
-        let s = String::from_utf8(out).unwrap();
-        assert_eq!(s, "\x1b_Ga=T,f=24,s=1,v=1,c=1,r=1,m=0;/wAA\x1b\\");
+    fn pictures_fit_in_proportion() {
+        let max = Size::new(80, 24);
+        let kitty = look(ImageTier::Kitty);
+        assert_eq!(kitty.fit(4000, 3000, max), Size::new(64, 24));
+        assert_eq!(kitty.fit(4000, 400, max), Size::new(80, 4));
+        // An icon stays small, unless a cell is all the pixels there are.
+        assert_eq!(kitty.fit(40, 40, max), Size::new(4, 2));
+        let blocks = look(ImageTier::HalfBlock);
+        assert_eq!(blocks.fit(40, 40, max), Size::new(40, 20));
+        assert_eq!(kitty.fit(1, 9000, max), Size::new(1, 24));
+        assert_eq!(kitty.fit(0, 5, max), Size::ZERO);
     }
 
     #[test]
-    fn kitty_chunks_large_payloads() {
-        // A box of 64x32 px = 6144 RGB bytes → 8192 base64 chars → 2 chunks.
-        let out = KittyEncoder.encode(&img(), 64, 32, CellMetrics { w: 1, h: 1 });
-        let s = String::from_utf8(out).unwrap();
-        assert_eq!(
-            s.matches("\x1b_G").count(),
-            2,
-            "payload should split in two"
-        );
-        assert!(s.contains(",m=1;"), "first chunk flags more to come");
-        assert!(s.contains("m=0;"), "last chunk flags the end");
-        assert!(s.ends_with("\x1b\\"));
-    }
-
-    #[test]
-    fn kitty_clear_deletes_all() {
-        assert_eq!(KittyEncoder.clear(), b"\x1b_Ga=d,d=A\x1b\\");
-    }
-
-    #[test]
-    fn iterm2_wraps_png_in_osc1337() {
-        let out = Iterm2Encoder.encode(&img(), 4, 2, CellMetrics { w: 2, h: 4 });
-        let s = String::from_utf8(out).unwrap();
-        assert!(s.starts_with("\x1b]1337;File=inline=1;size="));
-        assert!(s.contains(";width=4;height=2;preserveAspectRatio=1:"));
-        assert!(s.ends_with('\u{07}'));
-        // The declared size must equal the base64-decoded payload length (the PNG).
-        let size: usize = s["\x1b]1337;File=inline=1;size=".len()..]
-            .split(';')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let payload = s.rsplit(':').next().unwrap().trim_end_matches('\u{07}');
-        assert_eq!((payload.len() / 4) * 3 - payload.matches('=').count(), size);
-    }
-
-    #[test]
-    fn sixel_encoder_emits_dcs() {
-        let out = SixelEncoder::default().encode(&img(), 4, 4, CellMetrics { w: 1, h: 1 });
-        assert!(out.starts_with(b"\x1bPq"));
-        assert!(out.ends_with(b"\x1b\\"));
-    }
-
-    #[test]
-    fn fit_cells_preserves_square_with_square_cells() {
-        // Square image, square cells, wide box → limited by height.
-        let r = fit_cells(
-            100,
-            100,
-            Rect::new(0, 0, 40, 10),
-            CellMetrics { w: 10, h: 10 },
-        );
-        assert_eq!(r.h, 10);
-        assert_eq!(r.w, 10);
-        assert_eq!(r.y, 0);
-        assert_eq!(r.x, 15); // centered: (40-10)/2
+    fn a_crop_follows_the_cells() {
+        let img = RgbImage::new(100, 50);
+        let p = Placement {
+            image: Arc::new(RgbImage::new(1, 1)),
+            full: Size::new(10, 5),
+            offset: Point::new(2, 1),
+            rect: Rect::new(0, 0, 8, 3),
+        };
+        let all = crop(&p, p.rect.size(), &img);
+        assert_eq!((all.x, all.y, all.w, all.h), (20, 10, 80, 30));
+        // A picture smaller than its box still yields at least a pixel.
+        let tiny = crop(&p, Size::new(1, 1), &RgbImage::new(2, 2));
+        assert_eq!((tiny.x, tiny.y, tiny.w, tiny.h), (0, 0, 1, 1));
     }
 }

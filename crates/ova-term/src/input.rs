@@ -2,16 +2,22 @@
 //!
 //! An incremental state machine drives everything: keys with modifiers, UTF-8
 //! text, SGR (1006) mouse reports, bracketed paste (2004) and focus (1004). It
-//! is fed whatever bytes a read produced and never blocks. Decoding a keystroke
+//! understands the classic encodings and the kitty keyboard protocol. It is fed
+//! whatever bytes a read produced and never blocks. Decoding a keystroke
 //! allocates nothing; only a *paste* allocates (its payload is arbitrary).
 //!
 //! Bounded by construction (anti-DoS, per docs/PLAN.md §11): an over-long
 //! escape sequence is abandoned rather than buffered without limit, and a paste
 //! payload is capped.
 //!
-//! The classic lone-`ESC` ambiguity (is it the Esc key, or the start of a
-//! sequence?) is resolved by [`Parser::flush`], which the terminal calls when a
-//! read times out: a pending `ESC` then becomes the Esc key.
+//! What the terminal answers to our questions comes mixed with what the user
+//! types: it is recognised and swallowed, never taken for keystrokes.
+//!
+//! The same bytes can be a key alone or the start of something longer (Esc, or
+//! Alt with `[`). [`Parser::patience`] says how long to wait for the rest before
+//! [`Parser::flush`] settles the matter.
+
+use std::time::Duration;
 
 use ova_core::Size;
 
@@ -64,8 +70,6 @@ pub enum KeyCode {
     Enter,
     /// Tab.
     Tab,
-    /// Shift-Tab (back-tab).
-    BackTab,
     /// Backspace.
     Backspace,
     /// Escape.
@@ -185,7 +189,10 @@ enum State {
     Esc,
     Csi,
     Ss3,
-    Osc,
+    /// After `ESC [ [`: a function key of the Linux console.
+    Console,
+    /// Something the terminal says, up to its terminator.
+    Reply,
     Paste,
 }
 
@@ -198,7 +205,11 @@ pub struct Parser {
     utf8: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
-    osc_saw_esc: bool,
+    /// The next key was preceded by `ESC`: Alt is held.
+    alt: bool,
+    /// The key that, with Alt, looks like the reply just begun.
+    opener: Option<u8>,
+    reply_saw_esc: bool,
     paste: Vec<u8>,
     paste_tail: [u8; 6],
 }
@@ -220,7 +231,9 @@ impl Parser {
             utf8: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
-            osc_saw_esc: false,
+            alt: false,
+            opener: None,
+            reply_saw_esc: false,
             paste: Vec::new(),
             paste_tail: [0; 6],
         }
@@ -233,19 +246,67 @@ impl Parser {
         }
     }
 
-    /// Resolve pending ambiguous state at a read boundary (timeout): a lone
-    /// `ESC` becomes the Esc key, and an incomplete UTF-8 sequence becomes the
-    /// replacement character. In-flight escape/paste sequences are left intact
-    /// to continue on the next read.
+    /// How long to wait for more bytes before calling [`Parser::flush`]; `None`
+    /// when nothing is pending.
+    #[must_use]
+    pub fn patience(&self) -> Option<Duration> {
+        // Long enough for a sequence cut in two on its way through a network,
+        // short enough for the Esc key to feel immediate.
+        const KEY: Duration = Duration::from_millis(40);
+        const REST: Duration = Duration::from_millis(500);
+        const PASTE: Duration = Duration::from_secs(3);
+        match self.state {
+            State::Ground if self.utf8_need == 0 => None,
+            State::Ground | State::Esc | State::Ss3 | State::Console => Some(KEY),
+            State::Csi if self.seq_len == 0 => Some(KEY),
+            State::Reply if self.opener.is_some() => Some(KEY),
+            State::Csi | State::Reply => Some(REST),
+            State::Paste => Some(PASTE),
+        }
+    }
+
+    /// Nothing more is coming: settle what is pending. A lone `ESC` becomes the
+    /// Esc key, an incomplete character the replacement character, and a paste
+    /// whose end was lost ends here.
     pub fn flush(&mut self, out: &mut Vec<Event>) {
         if self.utf8_need > 0 {
-            out.push(Event::Key(Key::char(REPLACEMENT)));
             self.reset_utf8();
+            self.key(KeyCode::Char(REPLACEMENT), Modifiers::NONE, out);
         }
-        if self.state == State::Esc {
-            push_key(out, KeyCode::Esc, Modifiers::NONE);
-            self.state = State::Ground;
+        let state = std::mem::replace(&mut self.state, State::Ground);
+        let opener = self.opener.take();
+        let alone = match state {
+            State::Ground | State::Console => None,
+            State::Esc => {
+                self.key(KeyCode::Esc, Modifiers::NONE, out);
+                None
+            }
+            State::Csi => (self.seq_len == 0).then_some(b'['),
+            State::Ss3 => Some(b'O'),
+            State::Reply => opener,
+            State::Paste => {
+                let received = self.paste.len();
+                self.finish_paste(received, out);
+                None
+            }
+        };
+        self.seq_len = 0;
+        if let Some(b) = alone {
+            self.key(KeyCode::Char(char::from(b)), Modifiers::ALT, out);
         }
+    }
+
+    /// Report a key press, in its one canonical form.
+    fn key(&mut self, code: KeyCode, mods: Modifiers, out: &mut Vec<Event>) {
+        let mut mods = mods;
+        if std::mem::take(&mut self.alt) {
+            mods = mods.with(Modifiers::ALT);
+        }
+        // A character already says whether Shift was held.
+        if matches!(code, KeyCode::Char(_)) && mods == Modifiers::SHIFT {
+            mods = Modifiers::NONE;
+        }
+        out.push(Event::Key(Key::new(code, mods)));
     }
 
     fn byte(&mut self, b: u8, out: &mut Vec<Event>) {
@@ -254,7 +315,13 @@ impl Parser {
             State::Esc => self.esc(b, out),
             State::Csi => self.csi(b, out),
             State::Ss3 => self.ss3(b, out),
-            State::Osc => self.osc(b),
+            State::Console => {
+                self.state = State::Ground;
+                if let b'A'..=b'E' = b {
+                    self.key(KeyCode::F(b - b'A' + 1), Modifiers::NONE, out);
+                }
+            }
+            State::Reply => self.reply(b, out),
             State::Paste => self.paste_byte(b, out),
         }
     }
@@ -270,36 +337,29 @@ impl Parser {
                 return;
             }
             // Invalid continuation: flush a replacement and reprocess `b`.
-            out.push(Event::Key(Key::char(REPLACEMENT)));
             self.reset_utf8();
+            self.key(KeyCode::Char(REPLACEMENT), Modifiers::NONE, out);
         }
 
-        match b {
-            0x1b => self.state = State::Esc,
-            0x00 => push_key(out, KeyCode::Char(' '), Modifiers::CTRL), // Ctrl-Space
-            0x08 | 0x7f => push_key(out, KeyCode::Backspace, Modifiers::NONE),
-            0x09 => push_key(out, KeyCode::Tab, Modifiers::NONE),
-            0x0a | 0x0d => push_key(out, KeyCode::Enter, Modifiers::NONE),
-            0x01..=0x1a => {
-                // Ctrl-A..Ctrl-Z (the special ones above are handled already).
-                push_key(
-                    out,
-                    KeyCode::Char(char::from(b - 1 + b'a')),
-                    Modifiers::CTRL,
-                );
+        let (code, mods) = match b {
+            0x1b => {
+                self.state = State::Esc;
+                return;
             }
-            0x1c..=0x1f => {
-                let c = match b {
-                    0x1c => '\\',
-                    0x1d => ']',
-                    0x1e => '^',
-                    _ => '_',
-                };
-                push_key(out, KeyCode::Char(c), Modifiers::CTRL);
+            0x00 => (KeyCode::Char(' '), Modifiers::CTRL),
+            0x08 | 0x7f => (KeyCode::Backspace, Modifiers::NONE),
+            0x09 => (KeyCode::Tab, Modifiers::NONE),
+            0x0d => (KeyCode::Enter, Modifiers::NONE),
+            // Ctrl-A..Ctrl-Z; Ctrl-J is not Enter, which sends 0x0d.
+            0x01..=0x1a => (KeyCode::Char(char::from(b - 1 + b'a')), Modifiers::CTRL),
+            0x1c..=0x1f => (KeyCode::Char(char::from(b + 0x40)), Modifiers::CTRL),
+            0x20..=0x7e => (KeyCode::Char(char::from(b)), Modifiers::NONE),
+            0x80..=0xff => {
+                self.begin_utf8(b, out);
+                return;
             }
-            0x20..=0x7e => push_key(out, KeyCode::Char(char::from(b)), Modifiers::NONE),
-            0x80..=0xff => self.begin_utf8(b, out),
-        }
+        };
+        self.key(code, mods, out);
     }
 
     fn begin_utf8(&mut self, b: u8, out: &mut Vec<Event>) {
@@ -309,7 +369,7 @@ impl Parser {
             0xF0..=0xF7 => 4,
             _ => {
                 // Stray continuation or invalid lead byte.
-                out.push(Event::Key(Key::char(REPLACEMENT)));
+                self.key(KeyCode::Char(REPLACEMENT), Modifiers::NONE, out);
                 return;
             }
         };
@@ -319,15 +379,12 @@ impl Parser {
     }
 
     fn emit_utf8(&mut self, out: &mut Vec<Event>) {
-        match std::str::from_utf8(&self.utf8[..self.utf8_len]) {
-            Ok(s) => {
-                if let Some(c) = s.chars().next() {
-                    push_key(out, KeyCode::Char(c), Modifiers::NONE);
-                }
-            }
-            Err(_) => out.push(Event::Key(Key::char(REPLACEMENT))),
-        }
+        let c = std::str::from_utf8(&self.utf8[..self.utf8_len])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .unwrap_or(REPLACEMENT);
         self.reset_utf8();
+        self.key(KeyCode::Char(c), Modifiers::NONE, out);
     }
 
     fn reset_utf8(&mut self) {
@@ -336,144 +393,115 @@ impl Parser {
     }
 
     fn esc(&mut self, b: u8, out: &mut Vec<Event>) {
-        match b {
-            b'[' => {
-                self.state = State::Csi;
-                self.seq_len = 0;
+        self.seq_len = 0;
+        self.state = match b {
+            b'[' => State::Csi,
+            b'O' => State::Ss3,
+            // OSC, DCS, APC, PM, SOS.
+            b']' | b'P' | b'_' | b'^' | b'X' => {
+                self.opener = Some(b);
+                self.reply_saw_esc = false;
+                State::Reply
             }
-            b'O' => {
-                self.state = State::Ss3;
-                self.seq_len = 0;
-            }
-            b']' => {
-                self.state = State::Osc;
-                self.osc_saw_esc = false;
-            }
-            0x1b => push_key(out, KeyCode::Esc, Modifiers::NONE), // stay in Esc
-            0x7f => {
-                push_key(out, KeyCode::Backspace, Modifiers::ALT);
-                self.state = State::Ground;
-            }
-            0x20..=0x7e => {
-                push_key(out, KeyCode::Char(char::from(b)), Modifiers::ALT);
-                self.state = State::Ground;
-            }
-            0x01..=0x1a => {
-                push_key(
-                    out,
-                    KeyCode::Char(char::from(b - 1 + b'a')),
-                    Modifiers::ALT.with(Modifiers::CTRL),
-                );
-                self.state = State::Ground;
+            0x1b => {
+                self.key(KeyCode::Esc, Modifiers::NONE, out);
+                State::Esc
             }
             _ => {
-                // Unrecognized: treat ESC as standalone, reprocess `b`.
-                push_key(out, KeyCode::Esc, Modifiers::NONE);
+                self.alt = true;
+                self.state = State::Ground;
+                self.ground(b, out);
+                return;
+            }
+        };
+    }
+
+    fn csi(&mut self, b: u8, out: &mut Vec<Event>) {
+        match b {
+            0x1b => self.state = State::Esc, // a new sequence interrupts this one
+            b'[' if self.seq_len == 0 => self.state = State::Console,
+            0x40..=0x7e => {
+                self.state = State::Ground;
+                let n = std::mem::take(&mut self.seq_len);
+                self.dispatch_csi(b, n, out);
+            }
+            0x20..=0x3f if self.seq_len < MAX_SEQ => {
+                self.seq[self.seq_len] = b;
+                self.seq_len += 1;
+            }
+            0x20..=0x3f => self.seq_len = MAX_SEQ + 1, // over-long: to be ignored
+            _ => {
+                // Control byte mid-sequence: malformed. Abandon and reprocess.
                 self.state = State::Ground;
                 self.ground(b, out);
             }
         }
     }
 
-    fn csi(&mut self, b: u8, out: &mut Vec<Event>) {
-        if b == 0x1b {
-            // A new escape interrupts this one.
-            self.state = State::Esc;
-            self.seq_len = 0;
-            return;
-        }
-        if (0x40..=0x7e).contains(&b) {
-            let n = self.seq_len;
-            self.state = State::Ground;
-            self.seq_len = 0;
-            self.dispatch_csi(b, n, out);
-        } else if (0x20..=0x3f).contains(&b) {
-            if self.seq_len < self.seq.len() {
-                self.seq[self.seq_len] = b;
-                self.seq_len += 1;
-            } else {
-                // Over-long sequence: abandon it.
-                self.state = State::Ground;
-                self.seq_len = 0;
-            }
-        } else {
-            // Control byte mid-sequence: malformed. Abandon and reprocess.
-            self.state = State::Ground;
-            self.seq_len = 0;
-            self.ground(b, out);
-        }
-    }
-
-    fn dispatch_csi(&mut self, final_byte: u8, n: usize, out: &mut Vec<Event>) {
-        let first = if n > 0 { self.seq[0] } else { 0 };
-
-        if first == b'<' {
-            // SGR (1006) mouse: `<cb;col;row` then 'M' (press) / 'm' (release).
-            if final_byte == b'M' || final_byte == b'm' {
-                let params = Params::parse(&self.seq[1..n]);
-                emit_sgr_mouse(&params, final_byte == b'M', out);
-            }
-            return;
-        }
-        if first == b'?' {
-            // Device reports (DA1 'c', DECRPM 'y', …): not user input.
-            return;
-        }
-
-        let params = Params::parse(&self.seq[..n]);
-        let mods = mods_from_param(params.get(1, 1));
-        match final_byte {
-            b'A' => push_key(out, KeyCode::Up, mods),
-            b'B' => push_key(out, KeyCode::Down, mods),
-            b'C' => push_key(out, KeyCode::Right, mods),
-            b'D' => push_key(out, KeyCode::Left, mods),
-            b'H' => push_key(out, KeyCode::Home, mods),
-            b'F' => push_key(out, KeyCode::End, mods),
-            b'Z' => push_key(out, KeyCode::BackTab, Modifiers::SHIFT),
-            b'I' => out.push(Event::FocusGained),
-            b'O' => out.push(Event::FocusLost),
-            b'u' => {
-                if let Some(c) = char::from_u32(u32::from(params.get(0, 0))) {
-                    push_key(out, KeyCode::Char(c), mods);
+    fn dispatch_csi(&mut self, last: u8, n: usize, out: &mut Vec<Event>) {
+        let seq = self.seq;
+        let Some(seq) = seq.get(..n) else { return };
+        match seq.first() {
+            Some(b'<') => {
+                // SGR (1006) mouse: `<cb;col;row` then 'M' (press) / 'm' (release).
+                if last == b'M' || last == b'm' {
+                    emit_sgr_mouse(&Params::parse(&seq[1..]), last == b'M', out);
                 }
-            }
-            b'~' => self.dispatch_tilde(params.get(0, 0), mods, out),
-            _ => {}
-        }
-    }
-
-    fn dispatch_tilde(&mut self, n: u16, mods: Modifiers, out: &mut Vec<Event>) {
-        let code = match n {
-            1 | 7 => KeyCode::Home,
-            2 => KeyCode::Insert,
-            3 => KeyCode::Delete,
-            4 | 8 => KeyCode::End,
-            5 => KeyCode::PageUp,
-            6 => KeyCode::PageDown,
-            11 => KeyCode::F(1),
-            12 => KeyCode::F(2),
-            13 => KeyCode::F(3),
-            14 => KeyCode::F(4),
-            15 => KeyCode::F(5),
-            17 => KeyCode::F(6),
-            18 => KeyCode::F(7),
-            19 => KeyCode::F(8),
-            20 => KeyCode::F(9),
-            21 => KeyCode::F(10),
-            23 => KeyCode::F(11),
-            24 => KeyCode::F(12),
-            200 => {
-                self.state = State::Paste;
-                self.paste.clear();
-                self.paste_tail = [0; 6];
                 return;
             }
-            _ => return, // includes a stray 201 (paste end with no begin)
+            // The terminal's replies: DA1, DECRPM, keyboard flags…
+            Some(b'?' | b'>' | b'=') => return,
+            _ => {}
+        }
+        if seq.iter().any(|b| (0x20..0x30).contains(b)) {
+            return; // no key is encoded with intermediate bytes
+        }
+        let params = Params::parse(seq);
+        if params.sub(1) == 3 {
+            return; // a key was released
+        }
+        let mods = mods_from_param(params.get(1, 1));
+        let code = match last {
+            b'A' => KeyCode::Up,
+            b'B' => KeyCode::Down,
+            b'C' => KeyCode::Right,
+            b'D' => KeyCode::Left,
+            b'H' => KeyCode::Home,
+            b'F' => KeyCode::End,
+            b'P'..=b'S' => KeyCode::F(last - b'P' + 1),
+            b'Z' => return self.key(KeyCode::Tab, Modifiers::SHIFT, out),
+            // rxvt: Shift and an arrow.
+            b'a'..=b'd' => return self.key(arrow(last), Modifiers::SHIFT, out),
+            b'I' => return out.push(Event::FocusGained),
+            b'O' => return out.push(Event::FocusLost),
+            b'u' => match unicode_key(params.get(0, 0)) {
+                Some(code) => code,
+                None => return,
+            },
+            b'~' => match params.get(0, 0) {
+                // xterm: any key with modifiers, `27;mods;code`.
+                27 => match unicode_key(params.get(2, 0)) {
+                    Some(code) => code,
+                    None => return,
+                },
+                200 => {
+                    self.state = State::Paste;
+                    self.paste.clear();
+                    self.paste_tail = [0; 6];
+                    return;
+                }
+                n => match tilde_key(n) {
+                    Some(code) => code,
+                    None => return,
+                },
+            },
+            _ => return,
         };
-        push_key(out, code, mods);
+        self.key(code, mods, out);
     }
 
     fn ss3(&mut self, b: u8, out: &mut Vec<Event>) {
+        self.state = State::Ground;
         let code = match b {
             b'A' => KeyCode::Up,
             b'B' => KeyCode::Down,
@@ -481,34 +509,29 @@ impl Parser {
             b'D' => KeyCode::Left,
             b'H' => KeyCode::Home,
             b'F' => KeyCode::End,
-            b'P' => KeyCode::F(1),
-            b'Q' => KeyCode::F(2),
-            b'R' => KeyCode::F(3),
-            b'S' => KeyCode::F(4),
-            _ => {
-                self.state = State::Ground;
-                return;
-            }
+            b'M' => KeyCode::Enter,
+            b'P'..=b'S' => KeyCode::F(b - b'P' + 1),
+            // rxvt: Ctrl and an arrow.
+            b'a'..=b'd' => return self.key(arrow(b), Modifiers::CTRL, out),
+            _ => return,
         };
-        push_key(out, code, Modifiers::NONE);
-        self.state = State::Ground;
+        self.key(code, Modifiers::NONE, out);
     }
 
-    fn osc(&mut self, b: u8) {
-        // Consume an OSC string until BEL or ST (ESC \); it is a terminal reply,
-        // not user input.
-        if self.osc_saw_esc {
-            self.osc_saw_esc = false;
-            if b == b'\\' {
-                self.state = State::Ground;
-            } else if b == 0x1b {
-                self.osc_saw_esc = true;
+    /// Swallow a reply until BEL or ST (`ESC \`).
+    fn reply(&mut self, b: u8, out: &mut Vec<Event>) {
+        self.opener = None;
+        if std::mem::take(&mut self.reply_saw_esc) {
+            self.state = State::Ground;
+            if b != b'\\' {
+                // Cut short by another sequence.
+                self.esc(b, out);
             }
             return;
         }
         match b {
-            0x07 => self.state = State::Ground,
-            0x1b => self.osc_saw_esc = true,
+            0x07 | 0x18 | 0x1a => self.state = State::Ground,
+            0x1b => self.reply_saw_esc = true,
             _ => {}
         }
     }
@@ -521,53 +544,100 @@ impl Parser {
         }
         if b == b'~' && self.paste_tail == *PASTE_END {
             let strip = PASTE_END.len().min(self.paste.len());
-            let end = self.paste.len() - strip;
-            let content = String::from_utf8_lossy(&self.paste[..end]).into_owned();
-            out.push(Event::Paste(content));
-            self.paste.clear();
-            self.paste_tail = [0; 6];
             self.state = State::Ground;
+            self.finish_paste(self.paste.len() - strip, out);
+        }
+    }
+
+    fn finish_paste(&mut self, len: usize, out: &mut Vec<Event>) {
+        let text = String::from_utf8_lossy(&self.paste[..len]);
+        // Terminals paste line ends as if Enter had been pressed.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.paste = Vec::new();
+        if !text.is_empty() {
+            out.push(Event::Paste(text));
         }
     }
 }
 
-fn push_key(out: &mut Vec<Event>, code: KeyCode, mods: Modifiers) {
-    out.push(Event::Key(Key::new(code, mods)));
+fn arrow(b: u8) -> KeyCode {
+    match b {
+        b'a' => KeyCode::Up,
+        b'b' => KeyCode::Down,
+        b'c' => KeyCode::Right,
+        _ => KeyCode::Left,
+    }
 }
 
-/// The modifier encoding used by CSI sequences: `1 + bitmask`.
-fn mods_from_param(param: u16) -> Modifiers {
-    let bits = param.saturating_sub(1);
-    let mut m = Modifiers::NONE;
-    if bits & 1 != 0 {
-        m = m.with(Modifiers::SHIFT);
-    }
-    if bits & 2 != 0 {
-        m = m.with(Modifiers::ALT);
-    }
-    if bits & 4 != 0 {
-        m = m.with(Modifiers::CTRL);
-    }
-    if bits & 8 != 0 {
-        m = m.with(Modifiers::SUPER);
-    }
-    m
+/// The key of `CSI n ~`.
+fn tilde_key(n: u32) -> Option<KeyCode> {
+    Some(match n {
+        1 | 7 => KeyCode::Home,
+        2 => KeyCode::Insert,
+        3 => KeyCode::Delete,
+        4 | 8 => KeyCode::End,
+        5 => KeyCode::PageUp,
+        6 => KeyCode::PageDown,
+        11..=15 => KeyCode::F((n - 10) as u8),
+        17..=21 => KeyCode::F((n - 11) as u8),
+        23 | 24 => KeyCode::F((n - 12) as u8),
+        _ => return None, // includes a stray 201 (paste end with no begin)
+    })
+}
+
+/// The key of `CSI n u`: a character, or a number the kitty protocol gives to
+/// keys that have none.
+fn unicode_key(n: u32) -> Option<KeyCode> {
+    Some(match n {
+        9 => KeyCode::Tab,
+        13 | 57414 => KeyCode::Enter,
+        27 => KeyCode::Esc,
+        8 | 127 => KeyCode::Backspace,
+        // The numeric keypad.
+        57399..=57408 => KeyCode::Char(char::from(b'0' + (n - 57399) as u8)),
+        57409 => KeyCode::Char('.'),
+        57410 => KeyCode::Char('/'),
+        57411 => KeyCode::Char('*'),
+        57412 => KeyCode::Char('-'),
+        57413 => KeyCode::Char('+'),
+        57415 => KeyCode::Char('='),
+        57416 => KeyCode::Char(','),
+        57417 => KeyCode::Left,
+        57418 => KeyCode::Right,
+        57419 => KeyCode::Up,
+        57420 => KeyCode::Down,
+        57421 => KeyCode::PageUp,
+        57422 => KeyCode::PageDown,
+        57423 => KeyCode::Home,
+        57424 => KeyCode::End,
+        57425 => KeyCode::Insert,
+        57426 => KeyCode::Delete,
+        // Modifiers alone, media keys…
+        0xE000..=0xF8FF => return None,
+        _ => KeyCode::Char(char::from_u32(n).filter(|c| !c.is_control())?),
+    })
+}
+
+/// The modifier encoding used by CSI sequences: `1 + bitmask`. Caps Lock and Num
+/// Lock, further up, do not matter.
+fn mods_from_param(param: u32) -> Modifiers {
+    Modifiers((param.saturating_sub(1) & 0xF) as u8)
 }
 
 fn emit_sgr_mouse(params: &Params, press: bool, out: &mut Vec<Event>) {
     let cb = params.get(0, 0);
-    let col = params.get(1, 1).saturating_sub(1);
-    let row = params.get(2, 1).saturating_sub(1);
+    let cell = |i| params.get(i, 1).saturating_sub(1).min(u32::from(u16::MAX)) as u16;
+    let (col, row) = (cell(1), cell(2));
 
     let mut mods = Modifiers::NONE;
-    if cb & 4 != 0 {
-        mods = mods.with(Modifiers::SHIFT);
-    }
-    if cb & 8 != 0 {
-        mods = mods.with(Modifiers::ALT);
-    }
-    if cb & 16 != 0 {
-        mods = mods.with(Modifiers::CTRL);
+    for (bit, held) in [
+        (4, Modifiers::SHIFT),
+        (8, Modifiers::ALT),
+        (16, Modifiers::CTRL),
+    ] {
+        if cb & bit != 0 {
+            mods = mods.with(held);
+        }
     }
 
     let (kind, button) = if cb & 64 != 0 {
@@ -585,16 +655,11 @@ fn emit_sgr_mouse(params: &Params, press: bool, out: &mut Vec<Event>) {
             2 => MouseButton::Right,
             _ => MouseButton::None,
         };
-        let kind = if cb & 32 != 0 {
-            if button == MouseButton::None {
-                MouseKind::Moved
-            } else {
-                MouseKind::Drag
-            }
-        } else if press {
-            MouseKind::Down
-        } else {
-            MouseKind::Up
+        let kind = match (cb & 32 != 0, button, press) {
+            (true, MouseButton::None, _) => MouseKind::Moved,
+            (true, _, _) => MouseKind::Drag,
+            (false, _, true) => MouseKind::Down,
+            (false, _, false) => MouseKind::Up,
         };
         (kind, button)
     };
@@ -608,55 +673,35 @@ fn emit_sgr_mouse(params: &Params, press: bool, out: &mut Vec<Event>) {
     }));
 }
 
-/// Up to eight numeric CSI parameters, tracking which were explicitly present.
-#[derive(Clone, Copy, Debug)]
+/// Up to eight numeric CSI parameters, each with its first sub-parameter
+/// (`a:b;c`), where given.
+#[derive(Clone, Copy, Debug, Default)]
 struct Params {
-    vals: [u16; 8],
-    present: [bool; 8],
-    count: usize,
+    vals: [[Option<u32>; 2]; 8],
 }
 
 impl Params {
     fn parse(bytes: &[u8]) -> Self {
-        let mut vals = [0u16; 8];
-        let mut present = [false; 8];
-        let mut idx = 0usize;
-        let mut cur = 0u32;
-        let mut has = false;
-
-        for &b in bytes {
-            if b == b';' {
-                if idx < 8 {
-                    vals[idx] = cur.min(u32::from(u16::MAX)) as u16;
-                    present[idx] = has;
+        let mut params = Self::default();
+        for (param, field) in params.vals.iter_mut().zip(bytes.split(|b| *b == b';')) {
+            for (val, digits) in param.iter_mut().zip(field.split(|b| *b == b':')) {
+                for d in digits.iter().filter(|b| b.is_ascii_digit()) {
+                    let n = val.unwrap_or(0);
+                    *val = Some(n.saturating_mul(10).saturating_add(u32::from(d - b'0')));
                 }
-                idx += 1;
-                cur = 0;
-                has = false;
-            } else if b.is_ascii_digit() {
-                cur = (cur * 10 + u32::from(b - b'0')).min(u32::from(u16::MAX));
-                has = true;
             }
-            // Non-digit, non-';' bytes (intermediates like '$') are ignored.
         }
-        if idx < 8 {
-            vals[idx] = cur.min(u32::from(u16::MAX)) as u16;
-            present[idx] = has;
-        }
-        Self {
-            vals,
-            present,
-            count: (idx + 1).min(8),
-        }
+        params
     }
 
     /// The `idx`-th parameter if present, else `default`.
-    fn get(&self, idx: usize, default: u16) -> u16 {
-        if idx < self.count && self.present[idx] {
-            self.vals[idx]
-        } else {
-            default
-        }
+    fn get(&self, idx: usize, default: u32) -> u32 {
+        self.vals[idx][0].unwrap_or(default)
+    }
+
+    /// The sub-parameter of the `idx`-th parameter, or 0.
+    fn sub(&self, idx: usize) -> u32 {
+        self.vals[idx][1].unwrap_or(0)
     }
 }
 
@@ -686,7 +731,7 @@ mod tests {
     #[test]
     fn control_keys() {
         assert_eq!(parse(b"\r"), vec![key(KeyCode::Enter, Modifiers::NONE)]);
-        assert_eq!(parse(b"\n"), vec![key(KeyCode::Enter, Modifiers::NONE)]);
+        assert_eq!(parse(b"\n"), vec![key(KeyCode::Char('j'), Modifiers::CTRL)]);
         assert_eq!(parse(b"\t"), vec![key(KeyCode::Tab, Modifiers::NONE)]);
         assert_eq!(
             parse(b"\x7f"),
@@ -782,10 +827,7 @@ mod tests {
             vec![key(KeyCode::PageUp, Modifiers::NONE)]
         );
         assert_eq!(parse(b"\x1b[H"), vec![key(KeyCode::Home, Modifiers::NONE)]);
-        assert_eq!(
-            parse(b"\x1b[Z"),
-            vec![key(KeyCode::BackTab, Modifiers::SHIFT)]
-        );
+        assert_eq!(parse(b"\x1b[Z"), vec![key(KeyCode::Tab, Modifiers::SHIFT)]);
     }
 
     #[test]
@@ -887,11 +929,10 @@ mod tests {
         bytes.extend(std::iter::repeat_n(b'1', MAX_SEQ * 2));
         bytes.push(b'A');
         bytes.extend_from_slice(b"b");
-        // Must not panic; the giant sequence is dropped. The trailing 'b' may or
-        // may not survive depending on where truncation lands — we only assert
-        // no panic and that we did not emit a bogus Up.
-        let out = parse(&bytes);
-        assert!(!out.contains(&key(KeyCode::Up, Modifiers::NONE)));
+        assert_eq!(
+            parse(&bytes),
+            vec![key(KeyCode::Char('b'), Modifiers::NONE)]
+        );
     }
 
     #[test]
@@ -906,5 +947,152 @@ mod tests {
                 key(KeyCode::Char('c'), Modifiers::NONE),
             ]
         );
+    }
+
+    /// Parse `bytes`, then let time pass.
+    fn parse_all(bytes: &[u8]) -> Vec<Event> {
+        let mut p = Parser::new();
+        let mut out = Vec::new();
+        p.feed(bytes, &mut out);
+        assert_eq!(
+            p.patience().is_none(),
+            p.state == State::Ground && p.utf8_need == 0
+        );
+        p.flush(&mut out);
+        assert_eq!(p.patience(), None, "{bytes:?} leaves nothing pending");
+        out
+    }
+
+    #[test]
+    fn alt_goes_with_any_key() {
+        use KeyCode::{Backspace, Char, Enter, Esc, Tab};
+        const ALT: Modifiers = Modifiers::ALT;
+        for (bytes, code, mods) in [
+            ("\x1b\r", Enter, ALT),
+            ("\x1b\t", Tab, ALT),
+            ("\x1b\x7f", Backspace, ALT),
+            ("\x1b\x01", Char('a'), ALT.with(Modifiers::CTRL)),
+            ("\x1bé", Char('é'), ALT),
+            ("\x1b日", Char('日'), ALT),
+            // These begin longer sequences, when something follows.
+            ("\x1b[", Char('['), ALT),
+            ("\x1b]", Char(']'), ALT),
+            ("\x1bO", Char('O'), ALT),
+            ("\x1bP", Char('P'), ALT),
+            ("\x1b_", Char('_'), ALT),
+            ("\x1b", Esc, Modifiers::NONE),
+        ] {
+            assert_eq!(parse_all(bytes.as_bytes()), [key(code, mods)], "{bytes:?}");
+        }
+        // Alt does not stick to the next key.
+        assert_eq!(
+            parse(b"\x1bab"),
+            [key(Char('a'), ALT), key(Char('b'), Modifiers::NONE)]
+        );
+    }
+
+    #[test]
+    fn answers_to_questions_are_not_keystrokes() {
+        for reply in [
+            &b"\x1b_Gi=31;OK\x1b\\"[..],
+            b"\x1bP>|kitty(0.40)\x1b\\",
+            b"\x1bP1$r0m\x1b\\",
+            b"\x1b]52;c;YWJj\x07",
+            b"\x1b[6;20;10t",
+            b"\x1b[?0u",
+            b"\x1b[?62;4c",
+        ] {
+            let mut bytes = reply.to_vec();
+            bytes.push(b'x');
+            assert_eq!(
+                parse(&bytes),
+                [key(KeyCode::Char('x'), Modifiers::NONE)],
+                "{:?}",
+                String::from_utf8_lossy(reply)
+            );
+            // Cut anywhere, nothing leaks either.
+            for cut in 3..reply.len() {
+                assert!(parse_all(&reply[..cut]).is_empty(), "{cut} of {reply:?}");
+            }
+        }
+        // A reply cut short by a key.
+        assert_eq!(
+            parse(b"\x1b]11;rgb\x1b[A"),
+            [key(KeyCode::Up, Modifiers::NONE)]
+        );
+    }
+
+    #[test]
+    fn the_kitty_protocol_and_its_elders() {
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, Tab, F};
+        const NONE: Modifiers = Modifiers::NONE;
+        const SHIFT: Modifiers = Modifiers::SHIFT;
+        const CTRL: Modifiers = Modifiers::CTRL;
+        for (bytes, code, mods) in [
+            ("\x1b[27u", Esc, NONE),
+            ("\x1b[13;2u", Enter, SHIFT),
+            ("\x1b[9;5u", Tab, CTRL),
+            ("\x1b[127;5u", Backspace, CTRL),
+            ("\x1b[97;5u", Char('a'), CTRL),
+            ("\x1b[97;6u", Char('a'), CTRL.with(SHIFT)),
+            // Alternate keys, event types, Num Lock.
+            ("\x1b[97:65;5:1u", Char('a'), CTRL),
+            ("\x1b[97;133u", Char('a'), CTRL),
+            ("\x1b[128512u", Char('😀'), NONE),
+            ("\x1b[57400u", Char('1'), NONE),
+            ("\x1b[57417;5u", Left, CTRL),
+            ("\x1b[1;5P", F(1), CTRL),
+            ("\x1b[15;5~", F(5), CTRL),
+            // xterm's modifyOtherKeys.
+            ("\x1b[27;2;13~", Enter, SHIFT),
+            // The Linux console.
+            ("\x1b[[B", F(2), NONE),
+            // rxvt.
+            ("\x1b[b", Down, SHIFT),
+            ("\x1bOd", Left, CTRL),
+        ] {
+            assert_eq!(parse(bytes.as_bytes()), [key(code, mods)], "{bytes:?}");
+        }
+        for ignored in [
+            "\x1b[97;5:3u",
+            "\x1b[57441;2u",
+            "\x1b[1u",
+            "\x1b[9999999999u",
+        ] {
+            assert!(parse(ignored.as_bytes()).is_empty(), "{ignored:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_is_text_whatever_happens() {
+        assert_eq!(
+            parse(b"\x1b[200~a\r\nb\rc\x1b[A\x1b[201~d"),
+            [
+                Event::Paste("a\nb\nc\x1b[A".into()),
+                key(KeyCode::Char('d'), Modifiers::NONE)
+            ]
+        );
+        // Its end never came: the keyboard must not stay dead.
+        assert_eq!(parse_all(b"\x1b[200~abc"), [Event::Paste("abc".into())]);
+        assert!(parse(b"\x1b[200~\x1b[201~").is_empty());
+    }
+
+    #[test]
+    fn any_bytes_at_all_are_survived() {
+        // A poor man's fuzzer; the real one is in fuzz/.
+        let mut x: u32 = 1;
+        let mut p = Parser::new();
+        let mut out = Vec::new();
+        for i in 0..200_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let bytes = b"\x1b[]OP_\\<;:?0123456789~uMm\x07\xc3\xa9A$";
+            let b = bytes[(x >> 16) as usize % bytes.len()];
+            p.feed(&[b], &mut out);
+            if i % 97 == 0 {
+                p.flush(&mut out);
+                assert_eq!(p.patience(), None);
+            }
+            out.clear();
+        }
     }
 }

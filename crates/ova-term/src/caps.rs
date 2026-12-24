@@ -1,17 +1,19 @@
 //! Terminal capability detection.
 //!
-//! Two sources, combined. First, **environment heuristics** ([`TermEnv`] →
-//! [`Capabilities::from_env`]): cheap, synchronous, and enough to pick a safe
-//! baseline. Second, a bounded **query/response probe**: Ova writes a couple of
-//! standard requests (DECRQM for DEC 2026, then DA1 as a sentinel) and parses
-//! the replies with [`parse_probe`] to refine sixel support and Synchronized
-//! Output. The probe *I/O* lives in [`crate::terminal`]; the parsing here is
-//! pure and tested.
+//! The terminal is asked, in standard ways, what it can do ([`QUERIES`], whose
+//! answers [`parse_probe`] understands). Every real terminal answers the last
+//! question, so that waiting for it tells when all has been said. The answers
+//! are then the truth: environment variables ([`TermEnv`]) go through `ssh` and
+//! `tmux` where graphics may not, and only serve when nothing is answered.
 //!
-//! As of M1 the probe also sends, behind the alternate screen, the kitty
-//! graphics query and the two XTWINOPS size reports (to derive the per-cell
-//! pixel size the sixel/kitty/iTerm2 encoders rasterize against). See
-//! docs/DECISIONS.md (ADR-0005).
+//! The probe *I/O* lives in [`crate::terminal`]; the parsing here is pure and
+//! tested. See docs/DECISIONS.md (ADR-0005).
+
+/// The questions, the last being the one every terminal answers: synchronized
+/// output, size in pixels of a cell and of the whole, in cells of the whole,
+/// name, keyboard protocol, kitty graphics, primary attributes.
+pub(crate) const QUERIES: &[u8] = b"\x1b[?2026$p\x1b[16t\x1b[14t\x1b[18t\x1b[>q\x1b[?u\
+    \x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
 
 /// How richly this terminal can display images, from least to most capable.
 ///
@@ -35,8 +37,8 @@ impl ImageTier {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            ImageTier::None => "none",
-            ImageTier::HalfBlock => "half-block",
+            ImageTier::None => "aucune",
+            ImageTier::HalfBlock => "blocs",
             ImageTier::Sixel => "sixel",
             ImageTier::Iterm2 => "iTerm2",
             ImageTier::Kitty => "kitty",
@@ -49,14 +51,11 @@ impl ImageTier {
         !matches!(self, ImageTier::None)
     }
 
-    /// Whether inline video is practical — i.e. a real graphics protocol, not
-    /// the (degraded) half-block fallback.
+    /// Whether inline video is worth showing. Even half-blocks are enough to
+    /// recognise a face.
     #[must_use]
     pub const fn can_video(self) -> bool {
-        matches!(
-            self,
-            ImageTier::Sixel | ImageTier::Iterm2 | ImageTier::Kitty
-        )
+        self.can_image()
     }
 }
 
@@ -73,6 +72,8 @@ pub struct Capabilities {
     pub mouse: bool,
     /// Whether Synchronized Output (DEC 2026) is honored.
     pub sync_output: bool,
+    /// Whether all key combinations can be told apart (kitty keyboard protocol).
+    pub keyboard: bool,
 }
 
 impl Capabilities {
@@ -85,6 +86,7 @@ impl Capabilities {
             truecolor: false,
             mouse: false,
             sync_output: false,
+            keyboard: false,
         }
     }
 
@@ -99,23 +101,17 @@ impl Capabilities {
             return Self::headless();
         }
 
-        // Modern terminals are overwhelmingly truecolor; only a dumb/empty TERM
-        // is treated as not. On a 256-color-only terminal, 24-bit SGR is
-        // approximated by the emulator — acceptable degradation (ADR-0004).
-        let truecolor = !term.is_empty()
-            || env.colorterm.is_some()
-            || env.term_program.is_some()
-            || env.kitty_window_id.is_some()
-            || env.wt_session.is_some();
-
-        // Half-block is the baseline on any truecolor terminal; a detected
-        // graphics protocol upgrades from there (and does not need truecolor).
-        let base = if truecolor {
-            ImageTier::HalfBlock
-        } else {
-            ImageTier::None
+        // Modern terminals are overwhelmingly truecolor, but rarely say so
+        // through ssh. Two still in use are known not to be (ADR-0004).
+        let limited = (term.starts_with("screen") && !env.tmux)
+            || env.term_program.as_deref() == Some("Apple_Terminal");
+        let truecolor = match env.colorterm.as_deref() {
+            Some("truecolor" | "24bit") => true,
+            _ => !limited && !term.is_empty() || env.wt_session.is_some(),
         };
-        let image = base.max(graphics_tier(env, term));
+
+        // Half-blocks are the baseline: 256 colours are enough for them.
+        let image = ImageTier::HalfBlock.max(graphics_tier(env, term));
 
         Self {
             image,
@@ -123,20 +119,36 @@ impl Capabilities {
             truecolor,
             mouse: true,
             sync_output: is_modern(env, term),
+            keyboard: false,
         }
     }
 
-    /// Fold a probe result into the capabilities (strengthening, never
-    /// weakening, what the environment suggested).
+    /// Correct what the environment suggested by what the terminal said.
     pub fn apply_probe(&mut self, probe: &ProbeResult) {
         if let Some(sync) = probe.sync {
             self.sync_output = sync;
         }
-        if probe.sixel {
-            self.image = self.image.max(ImageTier::Sixel);
-        }
-        if probe.kitty_graphics {
-            self.image = self.image.max(ImageTier::Kitty);
+        self.keyboard = probe.keyboard;
+        let name = probe.name.as_deref().unwrap_or("");
+        let iterm2 = self.image == ImageTier::Iterm2
+            || name.starts_with("iTerm2")
+            || name.starts_with("mintty");
+        let said = if probe.kitty_graphics {
+            ImageTier::Kitty
+        } else if iterm2 && !name.starts_with("tmux") {
+            ImageTier::Iterm2
+        } else if probe.sixel {
+            ImageTier::Sixel
+        } else {
+            ImageTier::HalfBlock
+        };
+        if self.image.can_image() {
+            // Without the last answer, others may be missing too.
+            self.image = if probe.da1_seen {
+                said
+            } else {
+                said.max(self.image)
+            };
         }
         self.video = self.image.can_video();
     }
@@ -160,6 +172,9 @@ pub struct TermEnv {
     pub wezterm_pane: Option<String>,
     /// `KONSOLE_VERSION` (presence implies Konsole).
     pub konsole_version: Option<String>,
+    /// Whether `TMUX` is set: the variables above describe the terminal around
+    /// tmux, which does not let graphics through.
+    pub tmux: bool,
     /// Whether stdout is a terminal.
     pub is_tty: bool,
 }
@@ -177,6 +192,7 @@ impl TermEnv {
             wt_session: get("WT_SESSION"),
             wezterm_pane: get("WEZTERM_PANE"),
             konsole_version: get("KONSOLE_VERSION"),
+            tmux: get("TMUX").is_some(),
             is_tty: crate::platform::is_tty(crate::platform::Stream::Stdout),
         }
     }
@@ -185,6 +201,9 @@ impl TermEnv {
 /// The graphics protocol implied by the environment, or [`ImageTier::None`] for
 /// "no upgrade beyond the baseline".
 fn graphics_tier(env: &TermEnv, term: &str) -> ImageTier {
+    if env.tmux {
+        return ImageTier::None;
+    }
     if env.kitty_window_id.is_some() || env.wezterm_pane.is_some() {
         return ImageTier::Kitty;
     }
@@ -196,10 +215,6 @@ fn graphics_tier(env: &TermEnv, term: &str) -> ImageTier {
     }
     if term.contains("kitty") || term.contains("ghostty") {
         return ImageTier::Kitty;
-    }
-    // Sixel-capable families.
-    if env.wt_session.is_some() || env.konsole_version.is_some() {
-        return ImageTier::Sixel;
     }
     if term.starts_with("foot") || term.contains("sixel") {
         return ImageTier::Sixel;
@@ -237,7 +252,7 @@ fn is_modern(env: &TermEnv, term: &str) -> bool {
 }
 
 /// Parsed results of the capability probe.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbeResult {
     /// The DA1 (Primary Device Attributes) reply was seen — the probe is done.
     pub da1_seen: bool,
@@ -251,8 +266,13 @@ pub struct ProbeResult {
     pub text_area_px: Option<(u16, u16)>,
     /// Text-area size in cells `(cols, rows)`, from XTWINOPS report `8;rows;cols`.
     pub text_area_cells: Option<(u16, u16)>,
-    /// Pixel size of one cell `(w, h)`, derived from the two reports above.
+    /// Pixel size of one cell `(w, h)`, from XTWINOPS report `6;h;w` or derived
+    /// from the two reports above.
     pub cell_px: Option<(u16, u16)>,
+    /// The kitty keyboard protocol is understood.
+    pub keyboard: bool,
+    /// The terminal's name and version (XTVERSION).
+    pub name: Option<String>,
 }
 
 /// Parse a buffer of terminal replies. Tolerant of interleaving and of partial
@@ -280,8 +300,8 @@ pub fn parse_probe(bytes: &[u8]) -> ProbeResult {
                 handle_csi(&bytes[start..j], bytes[j], &mut res);
                 i = j + 1;
             }
-            b'_' => {
-                // APC (kitty graphics replies): until BEL or ST (ESC \).
+            kind @ (b'_' | b'P') => {
+                // APC (kitty graphics) and DCS (name): until BEL or ST (ESC \).
                 let start = i + 2;
                 let mut j = start;
                 let mut term = None;
@@ -299,7 +319,13 @@ pub fn parse_probe(bytes: &[u8]) -> ProbeResult {
                 match term {
                     Some((end, next)) => {
                         let content = &bytes[start..end];
-                        if content.first() == Some(&b'G') && contains_subslice(content, b"OK") {
+                        if kind == b'P' {
+                            if let Some(name) = content.strip_prefix(b">|") {
+                                res.name = Some(String::from_utf8_lossy(name).into_owned());
+                            }
+                        } else if content.first() == Some(&b'G')
+                            && contains_subslice(content, b"OK")
+                        {
                             res.kitty_graphics = true;
                         }
                         i = next;
@@ -311,7 +337,8 @@ pub fn parse_probe(bytes: &[u8]) -> ProbeResult {
         }
     }
     // Derive per-cell pixels once both window reports are in.
-    if let (Some((w, h)), Some((c, r))) = (res.text_area_px, res.text_area_cells) {
+    if let (None, Some((w, h)), Some((c, r))) = (res.cell_px, res.text_area_px, res.text_area_cells)
+    {
         if c > 0 && r > 0 {
             res.cell_px = Some((w / c, h / r));
         }
@@ -341,7 +368,9 @@ fn handle_csi(params: &[u8], final_byte: u8, res: &mut ProbeResult) {
                 res.sync = Some(value.is_some_and(|v| v != 0));
             }
         }
-        // XTWINOPS report: `4;H;W` (pixels) or `8;rows;cols` (cells). No `?`.
+        b'u' if params.first() == Some(&b'?') => res.keyboard = true,
+        // XTWINOPS report: `4;H;W` (pixels), `6;h;w` (pixels of a cell) or
+        // `8;rows;cols` (cells). No `?`.
         b't' => {
             let mut it = params.split(|&b| b == b';');
             let kind = it.next().and_then(parse_ascii_u32);
@@ -350,6 +379,9 @@ fn handle_csi(params: &[u8], final_byte: u8, res: &mut ProbeResult) {
             match (kind, a, b) {
                 (Some(4), Some(h), Some(w)) => {
                     res.text_area_px = Some((w as u16, h as u16));
+                }
+                (Some(6), Some(h), Some(w)) if h > 0 && w > 0 => {
+                    res.cell_px = Some((w as u16, h as u16));
                 }
                 (Some(8), Some(r), Some(c)) => {
                     res.text_area_cells = Some((c as u16, r as u16));
@@ -415,8 +447,7 @@ mod tests {
     fn plain_terminal_gets_halfblock_baseline() {
         let caps = Capabilities::from_env(&tty_env());
         assert_eq!(caps.image, ImageTier::HalfBlock);
-        assert!(caps.truecolor);
-        assert!(!caps.video); // half-block is not a video tier
+        assert!(caps.truecolor && caps.video);
     }
 
     #[test]
@@ -431,13 +462,22 @@ mod tests {
     }
 
     #[test]
-    fn windows_terminal_gets_sixel() {
-        let env = TermEnv {
-            wt_session: Some("abc".into()),
-            term: Some("xterm-256color".into()),
-            ..tty_env()
+    fn colours_are_assumed_except_where_known_missing() {
+        let with = |term: &str, change: fn(&mut TermEnv)| {
+            let mut env = TermEnv {
+                term: Some(term.into()),
+                ..tty_env()
+            };
+            change(&mut env);
+            Capabilities::from_env(&env).truecolor
         };
-        assert_eq!(Capabilities::from_env(&env).image, ImageTier::Sixel);
+        assert!(with("xterm-256color", |_| {}));
+        assert!(with("screen-256color", |e| e.tmux = true));
+        assert!(!with("screen.xterm-256color", |_| {}));
+        assert!(with("screen", |e| e.colorterm = Some("truecolor".into())));
+        assert!(!with("xterm-256color", |e| {
+            e.term_program = Some("Apple_Terminal".into());
+        }));
     }
 
     #[test]
@@ -462,15 +502,43 @@ mod tests {
     }
 
     #[test]
-    fn probe_does_not_downgrade_kitty() {
+    fn what_the_terminal_says_wins_over_the_environment() {
         let env = TermEnv {
             kitty_window_id: Some("1".into()),
             ..tty_env()
         };
+        // Inside tmux, inside kitty: pictures do not get through.
         let mut caps = Capabilities::from_env(&env);
-        // A DA1 reply with no sixel attribute must not reduce kitty.
-        caps.apply_probe(&parse_probe(b"\x1b[?62c"));
+        caps.apply_probe(&parse_probe(b"\x1bP>|tmux 3.4\x1b\\\x1b[?62c"));
+        assert_eq!(caps.image, ImageTier::HalfBlock);
+        let mut caps = Capabilities::from_env(&TermEnv {
+            tmux: true,
+            ..env.clone()
+        });
+        caps.apply_probe(&ProbeResult::default());
+        assert_eq!(caps.image, ImageTier::HalfBlock);
+        // No answer at all, on a slow link: the environment is all there is.
+        let mut caps = Capabilities::from_env(&env);
+        caps.apply_probe(&ProbeResult::default());
         assert_eq!(caps.image, ImageTier::Kitty);
+    }
+
+    #[test]
+    fn names_tell_what_cannot_be_asked() {
+        let mut caps = Capabilities::from_env(&tty_env());
+        let probe = parse_probe(b"\x1bP>|iTerm2 3.5.0\x1b\\\x1b[?1u\x1b[6;18;9t\x1b[?62;4c");
+        assert_eq!(probe.name.as_deref(), Some("iTerm2 3.5.0"));
+        assert_eq!(probe.cell_px, Some((9, 18)));
+        caps.apply_probe(&probe);
+        assert_eq!(caps.image, ImageTier::Iterm2);
+        assert!(caps.keyboard);
+    }
+
+    #[test]
+    fn a_pipe_shows_nothing_whatever_is_answered() {
+        let mut caps = Capabilities::headless();
+        caps.apply_probe(&parse_probe(b"\x1b[?62;4c"));
+        assert_eq!(caps.image, ImageTier::None);
     }
 
     #[test]

@@ -22,6 +22,11 @@ pub const DEFAULT_MAX_COLORS: usize = 256;
 const DCS: &[u8] = b"\x1bP";
 const ST: &[u8] = b"\x1b\\";
 
+/// Append `img` as a complete sixel sequence, with the usual palette.
+pub(crate) fn encode_into(img: &RgbImage, out: &mut Vec<u8>) {
+    out.extend_from_slice(&encode(img, DEFAULT_MAX_COLORS));
+}
+
 /// Encode `img` as a complete sixel sequence (DCS … ST), quantized to at most
 /// `max_colors` palette entries.
 #[must_use]
