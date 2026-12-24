@@ -10,7 +10,7 @@ use ova_client::app::{App, AppEvent, Effect, Renewal, Setup};
 use ova_client::keymap::parse_key;
 use ova_client::{Config, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
-use ova_server::{serve, Capacity, Db, LogMailer, Service, Settings};
+use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
 use ova_store::BlobStore;
 use ova_term::{
     CellMetrics, Event, ImageTier, Key, KeyCode, Modifiers, Pixels, Placement, Rect, Rgb, Size,
@@ -27,6 +27,8 @@ pub const PASSWORD: &str = "un bon mot de passe";
 
 const SOON: Duration = Duration::from_secs(10);
 
+type Serving = JoinHandle<Result<(), ServerError>>;
+
 pub struct TestServer {
     pub identity: Identity,
     pub mailer: Arc<LogMailer>,
@@ -34,7 +36,7 @@ pub struct TestServer {
     pub db: Db,
     pub addr: ServerAddr,
     local: SocketAddr,
-    running: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    running: Option<(oneshot::Sender<()>, Serving)>,
     dir: PathBuf,
 }
 
@@ -93,7 +95,7 @@ impl TestServer {
     pub async fn stop(&mut self) {
         let (stop, task) = self.running.take().unwrap();
         let _ = stop.send(());
-        timeout(SOON, task).await.unwrap().unwrap();
+        timeout(SOON, task).await.unwrap().unwrap().unwrap();
     }
 
     /// Its address and fingerprint, as given to people.

@@ -180,9 +180,8 @@ impl Crowd {
                 let stop = async {
                     let _ = stopped.await;
                 };
-                tokio::spawn(serve(server, service, capacity, stop))
-                    .await
-                    .unwrap();
+                let serving = tokio::spawn(serve(server, service, capacity, stop));
+                serving.await.unwrap().unwrap();
             });
             let _ = std::fs::remove_dir_all(dir);
         });

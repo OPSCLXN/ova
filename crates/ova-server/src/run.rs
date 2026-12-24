@@ -25,6 +25,7 @@ use ova_proto::{decode_payload, encode_payload, ClientFrame, ServerFrameRef};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::error::ServerError;
 use crate::hub::{Download, Link, Outgoing};
 use crate::limits::network_of;
 use crate::service::{ConnState, Service};
@@ -79,25 +80,28 @@ impl Default for Capacity {
 }
 
 /// Serve connections until `stop` resolves, then say goodbye to everyone.
+///
+/// # Errors
+/// If the socket is lost: whoever watches over the server should start it again.
 pub async fn serve(
     server: Server,
     service: Service,
     capacity: Capacity,
     stop: impl Future<Output = ()>,
-) {
+) -> Result<(), ServerError> {
     let gate = Gate::new(capacity);
     let mut connections = JoinSet::new();
     let mut chores = tokio::time::interval(HOUSEKEEPING);
     tokio::pin!(stop);
-    loop {
+    let end = loop {
         tokio::select! {
-            () = &mut stop => break,
+            () = &mut stop => break Ok(()),
             _ = chores.tick() => {
                 let service = service.clone();
                 tokio::spawn(async move { service.housekeeping().await });
             }
             incoming = server.accept() => {
-                let Some(incoming) = incoming else { break };
+                let Some(incoming) = incoming else { break Err(ServerError::SocketLost) };
                 if !incoming.is_validated() && gate.is_busy() {
                     incoming.demand_proof();
                     continue;
@@ -113,11 +117,12 @@ pub async fn serve(
             // Collect finished connections as they end.
             Some(_) = connections.join_next() => {}
         }
-    }
+    };
     service.close_all();
     let everyone_left = async { while connections.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(FAREWELL, everyone_left).await;
     server.shutdown().await;
+    end
 }
 
 /// Counts connections.

@@ -9,7 +9,7 @@ use ova_auth::SecretKey;
 use ova_client::remote::{NetEvent, Remote, TransferError};
 use ova_net::{tls, Client, Identity, NetError, Server, ServerAddr};
 use ova_proto::{ClientMsg, ErrorCode, MessageTarget, Secret, ServerInfo, ServerMsg};
-use ova_server::{serve, Capacity, Db, LogMailer, Service, Settings};
+use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
 use ova_store::BlobStore;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -18,12 +18,14 @@ use tokio::time::timeout;
 const SOON: Duration = Duration::from_secs(10);
 const PASSWORD: &str = "un bon mot de passe";
 
+type Serving = JoinHandle<Result<(), ServerError>>;
+
 struct TestServer {
     identity: Identity,
     service: Service,
     addr: ServerAddr,
     local: SocketAddr,
-    running: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    running: Option<(oneshot::Sender<()>, Serving)>,
     dir: PathBuf,
 }
 
@@ -83,7 +85,7 @@ impl TestServer {
     async fn stop(&mut self) {
         let (stop, task) = self.running.take().unwrap();
         let _ = stop.send(());
-        timeout(SOON, task).await.unwrap().unwrap();
+        timeout(SOON, task).await.unwrap().unwrap().unwrap();
     }
 
     fn client(&self, token: Option<String>) -> Peer {

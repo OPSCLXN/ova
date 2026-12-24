@@ -23,6 +23,10 @@ pub enum ServerError {
     #[error(transparent)]
     Store(#[from] ova_store::StoreError),
 
+    /// The system took the server's socket away: nobody can reach it any more.
+    #[error("le système a fermé la prise réseau du serveur")]
+    SocketLost,
+
     /// Anything else, with context.
     #[error("{0}")]
     Other(String),

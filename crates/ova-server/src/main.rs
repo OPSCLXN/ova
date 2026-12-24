@@ -230,7 +230,7 @@ async fn run(config: Config) -> Result<(), ServerError> {
     }
     tell_the_system_we_are_ready();
     let service = Service::new(db, store, mailer, keys.master, config.settings);
-    serve(server, service, config.capacity, stop_signal()).await;
+    serve(server, service, config.capacity, stop_signal()).await?;
     tracing::info!("arrêté");
     Ok(())
 }

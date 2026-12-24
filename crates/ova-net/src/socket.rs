@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::io::{self, IoSliceMut};
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use quinn::udp::{RecvMeta, Transmit, BATCH_SIZE};
@@ -50,34 +50,40 @@ fn lock(arrived: &Mutex<Arrived>) -> MutexGuard<'_, Arrived> {
 
 impl EagerSocket {
     pub(crate) fn new(socket: UdpSocket) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()?;
-        let socket = {
-            // Told first when something arrives.
-            let _there = runtime.enter();
-            TokioRuntime.wrap_udp_socket(socket)?
-        };
         let arrived = Arc::new(Mutex::new(Arrived {
             room: ROOM,
             ..Arrived::default()
         }));
+        let to = arrived.clone();
         let (reading, stop) = oneshot::channel();
-        let (from, to) = (socket.clone(), arrived.clone());
+        let (ready, opened) = mpsc::channel();
         std::thread::Builder::new()
             .name("ova-prise".into())
             .spawn(move || {
-                runtime.block_on(async {
-                    tokio::select! {
-                        _ = stop => {}
-                        () = empty(&*from, &to) => {}
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build();
+                let runtime = match runtime {
+                    Ok(runtime) => runtime,
+                    Err(e) => return drop(ready.send(Err(e))),
+                };
+                runtime.block_on(async move {
+                    // Here, so that this thread is the one told when something arrives.
+                    let from = match TokioRuntime.wrap_udp_socket(socket) {
+                        Ok(from) => from,
+                        Err(e) => return drop(ready.send(Err(e))),
+                    };
+                    if ready.send(Ok(from.clone())).is_ok() {
+                        tokio::select! {
+                            _ = stop => {}
+                            () = empty(&*from, &to) => {}
+                        }
                     }
                 });
-                // Before the runtime it is registered with.
-                drop(from);
             })?;
+        let gone = |_| Err(io::Error::other("the thread of the socket stopped"));
         Ok(Self {
-            socket,
+            socket: opened.recv().unwrap_or_else(gone)?,
             arrived,
             _reading: reading,
         })

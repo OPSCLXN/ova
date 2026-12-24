@@ -14,7 +14,7 @@ use ova_proto::{
     decode_payload, encode_payload, Attachment, ClientFrame, ClientMsg, MessageTarget, ServerFrame,
     ServerMsg,
 };
-use ova_server::{serve, Capacity, Db, LogMailer, Service, Settings};
+use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
 use ova_store::BlobStore;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -26,7 +26,7 @@ const PASSWORD: &str = "un bon mot de passe";
 struct Running {
     addr: ServerAddr,
     stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
+    task: JoinHandle<Result<(), ServerError>>,
     dir: std::path::PathBuf,
 }
 
@@ -34,6 +34,10 @@ impl Running {
     fn start(capacity: Capacity) -> Self {
         let id = tls::self_signed(vec!["ova".into()]).unwrap();
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+        Self::with(server, &id, capacity)
+    }
+
+    fn with(server: Server, id: &tls::Identity, capacity: Capacity) -> Self {
         let mut addr = ServerAddr::new("127.0.0.1", server.local_addr().unwrap().port());
         addr.fingerprint = Some(id.fingerprint());
         let dir = std::env::temp_dir().join(format!(
@@ -71,6 +75,17 @@ impl Drop for Running {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_watches_knows_that_the_socket_was_lost() {
+    let id = tls::self_signed(vec!["ova".into()]).unwrap();
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
+    // As if the system had taken it away.
+    server.shutdown().await;
+    let mut server = Running::with(server, &id, Capacity::default());
+    let ended = timeout(SOON, &mut server.task).await.unwrap().unwrap();
+    assert!(matches!(ended, Err(ServerError::SocketLost)), "{ended:?}");
 }
 
 struct Wire {
@@ -361,7 +376,8 @@ async fn stopping_says_goodbye() {
     let (a, _, _) = Wire::user(&server, "alice").await;
     server.stop.take().unwrap().send(()).unwrap();
     assert!(closed_for(&a.ending().await, CloseCode::Shutdown));
-    timeout(SOON, &mut server.task).await.unwrap().unwrap();
+    let ended = timeout(SOON, &mut server.task).await.unwrap();
+    ended.unwrap().unwrap();
 }
 
 #[tokio::test]
