@@ -11,6 +11,8 @@
 pub enum Layout {
     /// Red, green, blue.
     Rgb,
+    /// Blue, green, red.
+    Bgr,
     /// Red, green, blue, and a byte that says nothing.
     Rgbx,
     /// Blue, green, red, and a byte that says nothing.
@@ -45,7 +47,7 @@ impl Raw<'_> {
             return false;
         }
         let row = match self.layout {
-            Layout::Rgb => w * 3,
+            Layout::Rgb | Layout::Bgr => w * 3,
             Layout::Rgbx | Layout::Bgrx => w * 4,
             Layout::Yuyv => w.next_multiple_of(2) * 2,
             Layout::Nv12 => w.next_multiple_of(2),
@@ -140,6 +142,9 @@ impl Yuv {
         let data = match raw.layout {
             Layout::Rgb => {
                 from_rgb::<3>(&scale::<3>(raw.data, raw.stride, from, to), to, [0, 1, 2])
+            }
+            Layout::Bgr => {
+                from_rgb::<3>(&scale::<3>(raw.data, raw.stride, from, to), to, [2, 1, 0])
             }
             Layout::Rgbx => {
                 from_rgb::<4>(&scale::<4>(raw.data, raw.stride, from, to), to, [0, 1, 2])
@@ -413,6 +418,7 @@ mod tests {
                 let [r, g, b] = if x < w / 2 { RED } else { BLUE };
                 match layout {
                     Layout::Rgb => data.extend([r, g, b]),
+                    Layout::Bgr => data.extend([b, g, r]),
                     Layout::Rgbx => data.extend([r, g, b, 99]),
                     _ => data.extend([b, g, r, 99]),
                 }
@@ -427,7 +433,12 @@ mod tests {
 
     #[test]
     fn colours_survive_the_round_trip_in_every_layout() {
-        for (layout, bytes) in [(Layout::Rgb, 3), (Layout::Rgbx, 4), (Layout::Bgrx, 4)] {
+        for (layout, bytes) in [
+            (Layout::Rgb, 3),
+            (Layout::Bgr, 3),
+            (Layout::Rgbx, 4),
+            (Layout::Bgrx, 4),
+        ] {
             let data = halves(64, 32, layout);
             let raw = Raw {
                 layout,

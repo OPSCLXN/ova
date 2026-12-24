@@ -26,9 +26,16 @@ openh264-sys2.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+edgefirst-v4l2.workspace = true
+futures-core.workspace = true
 futures-executor.workspace = true
+kodecs-pipewire.workspace = true
 libc.workspace = true
 pulseaudio.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+x11rb.workspace = true
+zbus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cpal.workspace = true

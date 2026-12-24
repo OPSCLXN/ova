@@ -252,8 +252,9 @@ impl Work {
                 (wish, _) = figures(self.source, quality);
                 // A camera has to be set again. Not a screen: it is seen whole
                 // anyway, and the system might ask the user which one again.
-                if self.source == VideoSource::Camera {
-                    film = None;
+                match self.source {
+                    VideoSource::Camera => film = None,
+                    VideoSource::Screen => film.iter_mut().for_each(|f| f.set_rate(wish.rate)),
                 }
             }
             let film = match &mut film {
@@ -263,9 +264,10 @@ impl Work {
             let period = Duration::from_secs(1) / wish.rate;
             let mut picture = None;
             film.next(PATIENCE, &mut |raw| {
-                // Cameras often give more than is asked for.
+                // Cameras often give more than is asked for. Screens keep to it, and
+                // may not say again what is left out.
                 let now = begun.elapsed();
-                if now + period / 4 >= due {
+                if now + period / 4 >= due || self.source == VideoSource::Screen {
                     due = (due + period).max(now);
                     picture = Yuv::from_raw(raw, fitted((raw.width, raw.height), wish.size));
                 }

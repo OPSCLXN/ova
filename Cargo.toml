@@ -112,6 +112,15 @@ openh264-sys2 = { version = "0.9.10", default-features = false }
 # PipeWire speaks too, and WASAPI. No C library either.
 pulseaudio = "0.3"
 futures-executor = "0.3"
+# Cameras and screens — rented (§0, ADR-0036): the kernel's own interface on Linux,
+# without any C library to install.
+edgefirst-v4l2 = "0.2.3"
+x11rb = { version = "0.13", features = ["composite", "randr", "xfixes"] }
+# Under Wayland the system films the screen itself, once the user agreed: it is asked
+# through D-Bus, and answers through PipeWire, whose library is opened when needed.
+zbus = { version = "6.8", default-features = false, features = ["tokio"] }
+kodecs-pipewire = "0.2.0"
+futures-core = "0.3"
 cpal = { version = "0.18", default-features = false }
 # Structured logging for the server.
 tracing = "0.1"

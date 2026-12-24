@@ -7,6 +7,19 @@
 //! it, which asks for pictures one after the other: a system that is slow slows
 //! nothing else down.
 
+#[cfg(target_os = "linux")]
+mod jpeg;
+#[cfg(target_os = "linux")]
+mod mode;
+#[cfg(target_os = "linux")]
+mod place;
+#[cfg(target_os = "linux")]
+mod v4l;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+mod x11;
+
 use std::time::Duration;
 
 use crate::video::Raw;
@@ -33,7 +46,16 @@ pub trait Film {
         patience: Duration,
         seen: &mut dyn FnMut(&Raw<'_>),
     ) -> Result<bool, MediaError>;
+
+    /// Change how many pictures a second are wanted of a screen, which is not opened
+    /// again for that: the system might ask the user to choose again. Cameras do not
+    /// change while they work.
+    fn set_rate(&mut self, _rate: u32) {}
 }
+
+/// The id of a screen that is not known yet: once filmed, the system asks the user
+/// what to show, in a window of its own.
+pub const SYSTEM_ASKS: &str = "portail";
 
 /// A way to see.
 pub trait Sight: Send + Sync + std::fmt::Debug {
@@ -55,7 +77,9 @@ pub trait Sight: Send + Sync + std::fmt::Debug {
     /// [`MediaError::Device`] if it cannot be used.
     fn film_camera(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError>;
 
-    /// Film a screen, by its id; empty for the usual one.
+    /// Film a screen, by its id; empty for the usual one. It gives a picture when
+    /// something changed, never more often than wished, and never leaves out the last
+    /// change.
     ///
     /// # Errors
     /// [`MediaError::Device`] if it cannot be seen.
@@ -66,6 +90,39 @@ pub trait Sight: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemSight;
 
+#[cfg(target_os = "linux")]
+impl Sight for SystemSight {
+    fn cameras(&self) -> Result<Vec<Device>, MediaError> {
+        v4l::cameras()
+    }
+
+    fn screens(&self) -> Result<Vec<Device>, MediaError> {
+        if wayland::is_there() {
+            Ok(wayland::screens())
+        } else if x11::is_there() {
+            x11::screens()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn film_camera(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+        v4l::film(id, wish)
+    }
+
+    fn film_screen(&self, id: &str, wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+        if wayland::is_there() {
+            wayland::film(wish)
+        } else if x11::is_there() {
+            x11::film(id, wish)
+        } else {
+            Err(MediaError::Device("aucun écran".into()))
+        }
+    }
+}
+
+/// Elsewhere, nothing can be seen.
+#[cfg(not(target_os = "linux"))]
 impl Sight for SystemSight {
     fn cameras(&self) -> Result<Vec<Device>, MediaError> {
         Ok(Vec::new())
@@ -75,11 +132,11 @@ impl Sight for SystemSight {
         Ok(Vec::new())
     }
 
-    fn film_camera(&self, _id: &str, _wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+    fn film_camera(&self, _: &str, _: Wish) -> Result<Box<dyn Film>, MediaError> {
         Err(MediaError::Device("aucune caméra".into()))
     }
 
-    fn film_screen(&self, _id: &str, _wish: Wish) -> Result<Box<dyn Film>, MediaError> {
+    fn film_screen(&self, _: &str, _: Wish) -> Result<Box<dyn Film>, MediaError> {
         Err(MediaError::Device("aucun écran".into()))
     }
 }
