@@ -56,7 +56,9 @@ rand = "0.8"
 blake3 = "1"
 # AEAD for encrypting the TOTP secret at rest (§11 "secret chiffré au repos").
 chacha20poly1305 = "0.10"
-# Async runtime + QUIC/TLS transport — rented (§0). ring provider (no C toolchain).
+# Async runtime + QUIC/TLS transport — rented (§0). The cryptography is AWS-LC's: what
+# rustls recommends, and able to exchange keys that quantum computers will not find out
+# later (ADR-0047).
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -68,7 +70,7 @@ tokio = { version = "1", features = [
 ] }
 quinn = { version = "0.11", default-features = false, features = [
     "runtime-tokio",
-    "rustls-ring",
+    "rustls-aws-lc-rs",
 ] }
 # Its protocol half, for the one thing quinn does not re-export: connection ids
 # that stay recognisable when the server restarts.
@@ -79,11 +81,14 @@ socket2 = "0.6"
 # Zero-copy byte buffer — quinn's datagram API takes/returns `bytes::Bytes`.
 # Rented (§0); already in the tree transitively via quinn.
 bytes = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "std",
+] }
 # Self-signed certificate generation for the QUIC endpoint.
-rcgen = "0.13"
-# SHA-256 certificate fingerprints; already in the tree as rustls' provider.
-ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+# Fingerprints of certificates and files; already in the tree as rustls' provider.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # New versions (ADR-0039): fetched over HTTPS, with the same TLS as everything else and
 # the certificates the system trusts; their signature is minisign's, a known format.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
@@ -96,14 +101,14 @@ minisign = "0.11"
 # (the uninitialised page-cache read via a crafted sibling -wal). cargo-deny is
 # a release gate, and security advisories are never waived — see ADR-0021.
 rusqlite = { version = "0.41", features = ["bundled"] }
-# E-mail over SMTP — rented (§0). TLS through the same rustls + ring as QUIC, and
+# E-mail over SMTP — rented (§0). TLS through the same rustls as QUIC, and
 # the system's certificate store, so a private mail server's CA works too.
 lettre = { version = "0.11", default-features = false, features = [
     "builder",
     "hostname",
     "smtp-transport",
     "tokio1-rustls",
-    "ring",
+    "aws-lc-rs",
     "rustls-native-certs",
 ] }
 # Voices — rented (§0). Opus as a pure-Rust port of libopus, so that no C

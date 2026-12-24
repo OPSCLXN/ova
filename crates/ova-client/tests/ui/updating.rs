@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use minisign::{KeyAlgorithm, KeyPair};
-use ova_client::app::{Effect, Renewal};
+#[cfg(unix)]
+use ova_client::app::Effect;
+use ova_client::app::Renewal;
 use ova_client::{Config, State};
 use ova_net::update::{file_name, Release, Updates, Version, SIGNATURE, SUMS};
 use ova_term::Size;
@@ -36,7 +38,7 @@ impl Publisher {
     fn publish(&self, version: Version) {
         let program = format!("#!/bin/sh\necho ova {version}\n");
         let name = file_name("ova");
-        let sum = ring::digest::digest(&ring::digest::SHA256, program.as_bytes());
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, program.as_bytes());
         std::fs::write(self.at.join(&name), program).unwrap();
         let list = Release::list(version, &[(name, sum.as_ref().try_into().unwrap())]);
         let signature = minisign::sign(None, &self.keys.sk, list.as_bytes(), None, None);
