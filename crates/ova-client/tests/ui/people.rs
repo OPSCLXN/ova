@@ -467,6 +467,16 @@ impl Person {
     pub fn files(&self) -> Paths {
         Paths::within(&self.dir)
     }
+
+    /// Wait for what is kept from one time to the next.
+    pub async fn remembers(&mut self, wanted: impl Fn(&State) -> bool) {
+        let path = self.files().state;
+        let end = Instant::now() + SOON;
+        while !State::load(&path).is_ok_and(|s| wanted(&s)) {
+            assert!(Instant::now() < end, "{:?}", State::load(&path));
+            self.wait(50).await;
+        }
+    }
 }
 
 /// A picture file.

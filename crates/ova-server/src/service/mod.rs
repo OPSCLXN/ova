@@ -427,8 +427,8 @@ impl Service {
             M::Typing { target } => self.typing(st.caller()?, target).await,
 
             // --- Attachments
-            M::AttachOffer { hash, size } => self.attach_offer(st, hash, size),
-            M::AttachProof { hash, window } => self.attach_proof(st, hash, &window),
+            M::AttachOffer { hash, size } => self.attach_offer(st, hash, size).await,
+            M::AttachProof { hash, window } => self.attach_proof(st, hash, window).await,
             M::AttachUpload { hash, bytes } => self.attach_upload(st, hash, bytes).await,
             M::AttachFetch { message, hash } => self.attach_fetch(st, message, hash).await,
 

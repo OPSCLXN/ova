@@ -18,6 +18,7 @@ mod emoji;
 mod files;
 mod forms;
 mod lists;
+mod memory;
 mod net;
 mod pictures;
 mod player;
@@ -47,6 +48,7 @@ use ova_proto::{
 use ova_term::{Event, ImageTier, Key, KeyCode, Modifiers, Pixels, RgbImage, Size};
 use ova_ui::Theme;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinHandle;
 
 use crate::config::{self, Config, Notifications, Paths, State};
 use crate::keymap::{key_name, parse_key, Action, Keymap};
@@ -60,6 +62,7 @@ use chat::{ChatView, Look};
 use command::{BrowseKind, Command, FormKind, Question};
 use compose::{Composer, Mode, Person, Staged, StagedState, MAX_FILES};
 use dialog::{Dialog, Layer, Page};
+use memory::Memory;
 pub use net::explain;
 use net::Link;
 use pictures::{Pictures, Preview, Shown};
@@ -111,6 +114,8 @@ pub enum AppEvent {
     FilmLost(u64, String),
     /// Something about new versions of Ova.
     Update(update::UpdateEvent),
+    /// What Ova remembers could not be written.
+    Forgotten(String),
 }
 
 /// Something to be done outside, by whoever runs the application.
@@ -286,6 +291,7 @@ pub struct App {
     fetching: Arc<Semaphore>,
     notified: HashMap<MessageTarget, Instant>,
     next_stats: Instant,
+    memory: Memory,
     state_changed: bool,
     update: Update,
 }
@@ -408,6 +414,7 @@ impl App {
         let theme = setup.config.palette();
         let update = Update::new(setup.renewal, setup.state.looked);
         let mut app = Self {
+            memory: Memory::at(setup.paths.state.clone()),
             paths: setup.paths,
             state: setup.state,
             update,
@@ -520,10 +527,11 @@ impl App {
         self.trial = None;
         self.ringer = None;
         self.layers.clear();
-        self.write_state();
+        let written = self.write_state();
         if let Some(link) = self.link.take() {
             link.remote.close().await;
         }
+        let _ = written.await;
     }
 
     // --- What happens ----------------------------------------------------
@@ -579,6 +587,9 @@ impl App {
             AppEvent::Picture => {} // whoever draws takes the latest one
             AppEvent::FilmLost(id, why) => self.film_lost(id, &why),
             AppEvent::Update(event) => self.on_update(event),
+            AppEvent::Forgotten(why) => {
+                self.complain(format!("Impossible de retenir vos réglages : {why}"));
+            }
         }
         self.settle_down();
     }
@@ -2070,12 +2081,16 @@ impl App {
         self.write_state();
     }
 
-    fn write_state(&mut self) {
+    fn write_state(&mut self) -> JoinHandle<()> {
         self.state_changed = false;
-        if let Err(e) = self.state.save(&self.paths.state) {
-            tracing::warn!("{e}");
-            self.complain(format!("Impossible de retenir vos réglages : {e}"));
-        }
+        self.memory.set(self.state.clone());
+        let (memory, events) = (self.memory.clone(), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = memory.write() {
+                tracing::warn!("{e}");
+                let _ = events.try_send(AppEvent::Forgotten(e.to_string()));
+            }
+        })
     }
 
     fn show_profile(&mut self, user: u64, server: Option<ServerId>) {

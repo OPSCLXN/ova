@@ -279,6 +279,6 @@ async fn how_loud_someone_is() {
     bob.press("enter");
     bob.see("Volume (0 %)").await;
     bob.press("esc");
-    let state = std::fs::read_to_string(bob.files().state).unwrap();
-    assert!(state.contains("volumes"), "{state}");
+    bob.remembers(|state| !state.servers[0].volumes.is_empty())
+        .await;
 }

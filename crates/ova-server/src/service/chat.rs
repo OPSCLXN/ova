@@ -305,10 +305,10 @@ impl Service {
             )?;
         }
         limited(self.limits.messages.take(&me.user))?;
-        let attachments = attachments
-            .into_iter()
-            .map(|a| self.accept_attachment(files, a))
-            .collect::<Result<_, _>>()?;
+        let mut accepted = Vec::with_capacity(attachments.len());
+        for a in attachments {
+            accepted.push(self.accept_attachment(files, a).await?);
+        }
 
         let msg = self
             .db
@@ -319,7 +319,7 @@ impl Service {
                     mentions: mentions(&body, MAX_MENTIONS),
                     body,
                     reply_to,
-                    attachments,
+                    attachments: accepted,
                 },
                 now_ms(),
             )
@@ -354,7 +354,11 @@ impl Service {
 
     /// Check that an attachment was really received or proven, and describe it
     /// with what the server knows rather than what the client says.
-    fn accept_attachment(&self, files: &ConnFiles, a: Attachment) -> Result<Attachment, Fail> {
+    async fn accept_attachment(
+        &self,
+        files: &ConnFiles,
+        a: Attachment,
+    ) -> Result<Attachment, Fail> {
         let missing = || {
             fail(
                 ErrorCode::NotFound,
@@ -364,8 +368,15 @@ impl Service {
         if !files.is_ready(&a.hash) {
             return Err(missing());
         }
-        // Keeps the cleaner away until the message refers to it.
-        self.store.touch(&a.hash).map_err(|_| missing())?;
+        let name = a.hash.clone();
+        let size = self
+            .on_disk(move |store| {
+                // Keeps the cleaner away until the message refers to it.
+                store.touch(&name)?;
+                store.size(&name)
+            })
+            .await
+            .map_err(|_| missing())?;
         let mime = a.mime.trim().to_ascii_lowercase();
         let valid = mime.len() <= 100
             && mime.split('/').count() == 2
@@ -373,7 +384,7 @@ impl Service {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/.+-_".contains(&b));
         Ok(Attachment {
-            size: self.store.size(&a.hash)?,
+            size,
             name: clean_file_name(&a.name, 120),
             mime: if valid {
                 mime

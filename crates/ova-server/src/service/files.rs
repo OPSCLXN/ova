@@ -97,7 +97,20 @@ impl ConnFiles {
 }
 
 impl Service {
-    pub(super) fn attach_offer(&self, st: &ConnState, hash: String, size: u64) -> Reply {
+    /// Work on the stored files, on a thread that may wait for the disk: those of
+    /// the network must not, or every voice would wait with them.
+    pub(super) async fn on_disk<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&BlobStore) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, Fail> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || work(&store))
+            .await
+            .map_err(|e| internal("stockage", &e))?
+            .map_err(Fail::from)
+    }
+
+    pub(super) async fn attach_offer(&self, st: &ConnState, hash: String, size: u64) -> Reply {
         let me = st.caller()?;
         limited(self.limits.uploads.take(&me.user))?;
         if !BlobStore::is_valid_hash(&hash) {
@@ -113,45 +126,60 @@ impl Service {
                 format!("fichier trop volumineux ({} Mo au plus)", max >> 20),
             ));
         }
-        if st.files.is_ready(&hash) && self.store.exists(&hash) {
+        let name = hash.clone();
+        let here = self
+            .on_disk(move |store| match store.issue_challenge(&name) {
+                Ok(challenge) => Ok(Some(challenge)),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            })
+            .await?;
+        let Some(challenge) = here else {
+            let ticket = st.files.grant(hash.clone(), size)?;
+            return Ok(ServerMsg::AttachNeedUpload { hash, ticket });
+        };
+        if st.files.is_ready(&hash) {
             return Ok(ServerMsg::AttachReady { hash });
         }
-        match self.store.issue_challenge(&hash) {
-            Ok(challenge) => {
-                let mut g = st.files.lock();
-                if g.challenges.len() >= MAX_PENDING {
-                    g.challenges.clear();
-                }
-                g.challenges.insert(hash.clone(), challenge);
-                Ok(ServerMsg::AttachChallenge {
-                    hash,
-                    offset: challenge.offset,
-                    len: challenge.len,
-                })
-            }
-            Err(StoreError::NotFound(_)) => {
-                let ticket = st.files.grant(hash.clone(), size)?;
-                Ok(ServerMsg::AttachNeedUpload { hash, ticket })
-            }
-            Err(e) => Err(e.into()),
+        let mut g = st.files.lock();
+        if g.challenges.len() >= MAX_PENDING {
+            g.challenges.clear();
         }
+        g.challenges.insert(hash.clone(), challenge);
+        Ok(ServerMsg::AttachChallenge {
+            hash,
+            offset: challenge.offset,
+            len: challenge.len,
+        })
     }
 
-    pub(super) fn attach_proof(&self, st: &ConnState, hash: String, window: &[u8]) -> Reply {
+    pub(super) async fn attach_proof(
+        &self,
+        st: &ConnState,
+        hash: String,
+        window: Vec<u8>,
+    ) -> Reply {
         st.caller()?;
         // One try per challenge: a wrong answer means starting over.
         let challenge = st.files.lock().challenges.remove(&hash);
-        match challenge {
-            Some(c) if self.store.verify_possession(&hash, c, window) => {
-                self.store.touch(&hash)?;
-                st.files.set_ready(hash.clone());
-                Ok(ServerMsg::AttachReady { hash })
-            }
-            _ => Err(fail(
+        let name = hash.clone();
+        let proven = self
+            .on_disk(move |store| {
+                let proven = challenge.is_some_and(|c| store.verify_possession(&name, c, &window));
+                if proven {
+                    store.touch(&name)?;
+                }
+                Ok(proven)
+            })
+            .await?;
+        if !proven {
+            return Err(fail(
                 ErrorCode::Forbidden,
                 "le fichier a changé pendant l'envoi : recommencez",
-            )),
+            ));
         }
+        st.files.set_ready(hash.clone());
+        Ok(ServerMsg::AttachReady { hash })
     }
 
     pub(super) async fn attach_upload(
@@ -166,10 +194,9 @@ impl Service {
         {
             return Err(fail(ErrorCode::Protocol, "envoi non demandé"));
         }
-        let (store, name) = (self.store.clone(), hash.clone());
-        tokio::task::spawn_blocking(move || store.write(&name, &bytes))
-            .await
-            .map_err(|e| internal("stockage", &e))??;
+        let name = hash.clone();
+        self.on_disk(move |store| store.write(&name, &bytes))
+            .await?;
         st.files.set_ready(hash.clone());
         Ok(ServerMsg::AttachReady { hash })
     }
@@ -188,7 +215,8 @@ impl Service {
             .await?
             .ok_or_else(unknown)?;
         self.place(me.user, target).await.map_err(|_| unknown())?;
-        self.store.size(&hash)?; // still there?
+        let name = hash.clone();
+        self.on_disk(move |store| store.size(&name)).await?; // still there?
         let ticket = st.files.next_ticket();
         if !st.link.send_file(Download {
             ticket,
@@ -238,8 +266,9 @@ impl Service {
     ) -> Result<(), StoreError> {
         // The disk works on its own thread, a few pieces behind the network.
         let (tx, rx) = mpsc::channel::<Bytes>(8);
-        let writer = self.store.begin(hash, size)?;
-        let writing = tokio::task::spawn_blocking(move || write_pieces(writer, rx));
+        let (store, name) = (self.store.clone(), hash.to_owned());
+        let writing =
+            tokio::task::spawn_blocking(move || write_pieces(store.begin(&name, size)?, rx));
         while let Ok(Ok(Some(piece))) = tokio::time::timeout(STALLED, data.read()).await {
             if tx.send(piece).await.is_err() {
                 break; // the disk gave up: its error follows

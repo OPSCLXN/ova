@@ -124,12 +124,11 @@ async fn a_film_is_watched_from_the_keyboard() {
     })
     .await;
     // Next time, as loud as last time.
+    bob.remembers(|state| state.volume == Some(70)).await;
     bob.press("v");
     bob.see("♪ 70 %").await;
     bob.press("up up up esc");
-    bob.wait(2100).await;
-    let state = std::fs::read_to_string(bob.files().state).unwrap();
-    assert!(!state.contains("volume ="), "as usual: {state}");
+    bob.remembers(|state| state.volume.is_none()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
