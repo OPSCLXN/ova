@@ -1,17 +1,23 @@
 //! The call the user is in.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use ova_proto::{CallEnd, ClientMsg, MessageTarget, ServerMsg, UserId, VideoSource};
 
-use super::command::{Command, MenuItem};
+use super::command::{Command, FormKind, Items, MenuItem};
 use super::{App, Effect};
+use crate::config::Notifications;
+use crate::live::{Chime, Live, Outlet, Ringer};
 
 /// How long a call cut off by the network is resumed when it comes back.
 const RESUME: Duration = Duration::from_secs(120);
 
 /// How long a call rings.
 const RING: Duration = Duration::from_secs(40);
+
+/// With more people than that, they come and go without a sound.
+const CROWD: usize = 12;
 
 /// The call the user is in, on this device.
 #[derive(Debug)]
@@ -30,6 +36,10 @@ pub struct Call {
     pub screen: bool,
     /// Since when it is cut off by the network, if it is.
     pub paused: Option<Instant>,
+    /// Who can be heard speaking, the user included.
+    pub speaking: BTreeSet<UserId>,
+    /// The microphone and the speakers, at work as long as this is there.
+    pub live: Live,
 }
 
 /// Someone is calling.
@@ -48,7 +58,8 @@ pub struct Ringing {
 impl App {
     /// Join a call, or leave it if the user is in it.
     pub(super) fn toggle_call(&mut self, target: MessageTarget) {
-        if self.call.as_ref().is_some_and(|c| c.target == target) {
+        let joining = self.joining.is_some_and(|(_, t)| t == target);
+        if joining || self.call.as_ref().is_some_and(|c| c.target == target) {
             self.hang_up();
         } else {
             self.join_call(target);
@@ -58,42 +69,89 @@ impl App {
     /// Join the call of a conversation, or start it.
     pub(super) fn join_call(&mut self, target: MessageTarget) {
         self.ringing = self.ringing.filter(|r| r.target != target);
-        self.ask(
-            ClientMsg::JoinVoice { target },
-            move |app, answer| match answer {
+        // Go there, unless the user is in the middle of something.
+        if self.current != Some(target) && self.layers.is_empty() {
+            self.open(target);
+        }
+        self.enter_call(target);
+    }
+
+    fn enter_call(&mut self, target: MessageTarget) {
+        self.last_request += 1;
+        let attempt = (self.last_request, target);
+        self.joining = Some(attempt);
+        self.ask(ClientMsg::JoinVoice { target }, move |app, answer| {
+            if app.joining != Some(attempt) {
+                return; // given up meanwhile
+            }
+            app.joining = None;
+            match answer {
                 Ok(_) => app.joined(target),
+                Err(e) if e.lost && app.call.is_some() => {} // at the next connection
                 Err(e) => {
                     app.hang_up_locally();
                     app.complain(e.text);
                 }
-            },
-        );
+            }
+        });
     }
 
     fn joined(&mut self, target: MessageTarget) {
+        let Some(link) = &self.link else { return };
+        let remote = link.remote.clone();
         self.model.in_call = Some(target);
-        let before = self.call.take().filter(|c| c.target == target);
-        let (muted, deafened) = before
-            .as_ref()
-            .map_or((false, false), |c| (c.muted, c.deafened));
-        self.call = Some(Call {
-            target,
-            since: before.map_or_else(Instant::now, |c| c.since),
-            muted,
-            deafened,
-            camera: false,
-            screen: false,
-            paused: None,
-        });
+        self.ringing = None;
+        // Whoever cut their microphone in a call did not mean only that one.
+        let was = self.call.as_ref();
+        let (muted, deafened) = was.map_or((false, false), |c| (c.muted, c.deafened));
+        match self.call.as_mut().filter(|c| c.target == target) {
+            // Back after a break of the network: everything is still there.
+            Some(call) => {
+                call.paused = None;
+                (call.camera, call.screen) = (false, false);
+            }
+            None => {
+                // The one before, if any, must be over first.
+                self.call = None;
+                let live = self.go_live(Outlet::Call(remote), self.config.audio.clone());
+                live.set_muted(muted);
+                live.set_deafened(deafened);
+                let known = self.state.servers.first();
+                for (user, percent) in known.iter().flat_map(|s| &s.volumes) {
+                    live.set_volume_of(*user, *percent);
+                }
+                live.chime(Chime::Arrival);
+                self.call = Some(Call {
+                    target,
+                    since: Instant::now(),
+                    muted,
+                    deafened,
+                    camera: false,
+                    screen: false,
+                    paused: None,
+                    speaking: BTreeSet::new(),
+                    live,
+                });
+                self.show_call = true;
+            }
+        }
+        if let Some(call) = &self.call {
+            call.live.set_people(&self.people_in(target));
+        }
         if muted {
             self.quiet(ClientMsg::SetMute { muted });
         }
-        self.show_call = true;
+    }
+
+    /// Who is in the call of a conversation.
+    fn people_in(&self, target: MessageTarget) -> BTreeSet<UserId> {
+        let people = self.model.calls.get(&target);
+        people.into_iter().flatten().map(|p| p.user).collect()
     }
 
     /// Leave the call.
     pub(super) fn hang_up(&mut self) {
-        if self.call.is_some() {
+        if self.call.is_some() || self.joining.is_some() {
             self.quiet(ClientMsg::LeaveVoice);
             self.hang_up_locally();
         }
@@ -101,6 +159,7 @@ impl App {
 
     /// Stop everything about the call on this device.
     pub(super) fn hang_up_locally(&mut self) {
+        self.joining = None;
         self.call = None;
         self.model.in_call = None;
         self.show_call = false;
@@ -129,7 +188,7 @@ impl App {
         let recent = call.paused.is_none_or(|p| p.elapsed() < RESUME);
         let target = call.target;
         if recent && self.model.knows(target) {
-            self.join_call(target);
+            self.enter_call(target);
         } else {
             self.hang_up_locally();
         }
@@ -145,6 +204,8 @@ impl App {
         // Speaking to people one does not hear makes no sense.
         call.deafened &= call.muted;
         let muted = call.muted;
+        call.live.set_muted(muted);
+        call.live.set_deafened(call.deafened);
         self.quiet(ClientMsg::SetMute { muted });
     }
 
@@ -158,6 +219,8 @@ impl App {
         let change = call.muted != call.deafened;
         call.muted = call.deafened;
         let muted = call.muted;
+        call.live.set_muted(muted);
+        call.live.set_deafened(call.deafened);
         if change {
             self.quiet(ClientMsg::SetMute { muted });
         }
@@ -173,13 +236,34 @@ impl App {
 
     /// Whether someone can be heard right now.
     pub(super) fn is_speaking(&self, target: MessageTarget, user: UserId) -> bool {
-        let _ = (target, user);
-        false
+        self.call
+            .as_ref()
+            .is_some_and(|c| c.target == target && c.paused.is_none() && c.speaking.contains(&user))
     }
 
     /// What can be done about someone in a call.
     pub(super) fn talker_menu(&self, target: MessageTarget, user: UserId) -> Vec<MenuItem> {
-        self.member_menu(user, self.model.server_of(target))
+        let mut items = Items(Vec::new());
+        let here = self.call.as_ref().is_some_and(|c| c.target == target);
+        let me = user == self.model.my_id();
+        if here && me {
+            let muted = self.call.as_ref().is_some_and(|c| c.muted);
+            let label = if muted {
+                "Rouvrir mon micro"
+            } else {
+                "Couper mon micro"
+            };
+            let act = Command::Act(crate::keymap::Action::ToggleMute);
+            items.add(true, 'c', label, act);
+            items.add(true, 's', "Réglages du son", Command::Sound);
+        }
+        let volume = format!("Volume ({} %)", self.volume_of(user));
+        let form = Command::Form(FormKind::Volume(user));
+        items.add(here && !me, 'v', volume, form);
+        items
+            .0
+            .extend(self.member_menu(user, self.model.server_of(target)));
+        items.0
     }
 
     /// Someone is calling.
@@ -198,7 +282,11 @@ impl App {
         });
         let name = self.model.name_of(user, None);
         self.notify("Ova", &format!("{name} vous appelle"));
-        self.effects.push(Effect::Bell);
+        if self.config.notifications != Notifications::Aucune {
+            let audio = &self.config.audio;
+            let ringer = Ringer::start(self.sound.clone(), audio.output.clone(), audio.volume);
+            self.ringer = Some(ringer);
+        }
     }
 
     /// Ring again, or stop.
@@ -216,7 +304,10 @@ impl App {
             }
         } else if ringing.rang.elapsed() > Duration::from_secs(3) {
             ringing.rang = Instant::now();
-            self.effects.push(Effect::Bell);
+            // Without speakers, there is still the terminal's bell.
+            if self.ringer.as_ref().is_some_and(|r| !r.is_heard()) {
+                self.effects.push(Effect::Bell);
+            }
         }
     }
 
@@ -232,11 +323,30 @@ impl App {
 
     /// Take in what concerns calls.
     pub(super) fn call_event(&mut self, msg: &ServerMsg) {
-        if let ServerMsg::VoiceLeft { target, reason } = msg {
-            let mine = self.call.as_ref().map(|c| c.target);
-            if mine.is_some() && (target.is_none() || *target == mine) {
+        let Some(call) = &self.call else { return };
+        match msg {
+            ServerMsg::VoiceLeft { target, reason }
+                if target.is_none_or(|target| target == call.target) =>
+            {
                 self.call_ended(*reason);
             }
+            ServerMsg::VoiceState {
+                target,
+                participants,
+            } if *target == call.target => {
+                let me = self.model.my_id();
+                let before = self.people_in(*target);
+                let now: BTreeSet<UserId> = participants.iter().map(|p| p.user).collect();
+                call.live.set_people(&now);
+                let changed = |a: &BTreeSet<UserId>, b| a.difference(b).any(|p| *p != me);
+                if now.len() > CROWD || call.paused.is_some() {
+                } else if changed(&now, &before) {
+                    call.live.chime(Chime::Arrival);
+                } else if changed(&before, &now) {
+                    call.live.chime(Chime::Departure);
+                }
+            }
+            _ => {}
         }
     }
 }

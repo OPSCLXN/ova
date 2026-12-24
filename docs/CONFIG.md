@@ -42,6 +42,9 @@ output = ""                 # sortie ; vide : celle du système
 volume = 100                # volume des autres, en %
 gain = 100                  # volume de votre micro, en %
 gate = true                 # ne rien envoyer pendant vos silences
+echo = true                 # effacer l'écho de vos haut-parleurs
+noise = true                # effacer les bruits autour de vous
+level = true                # garder votre voix à un niveau égal
 
 [video]
 camera = ""                 # caméra ; vide : la première

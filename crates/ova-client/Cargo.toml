@@ -36,6 +36,7 @@ qrcode.workspace = true
 # Test-only: the end-to-end tests drive a real in-process server over loopback.
 # These never become part of the shipped client (layering, §4).
 [dev-dependencies]
+ova-media = { workspace = true, features = ["testing"] }
 ova-server.workspace = true
 ova-auth.workspace = true
 ova-store.workspace = true

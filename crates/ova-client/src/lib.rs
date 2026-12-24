@@ -3,6 +3,7 @@
 //! - [`remote`]: the link to the server, kept alive in the background;
 //! - [`model`]: a local copy of what the user may see;
 //! - [`app`]: what the user sees and does, without a terminal;
+//! - [`live`]: what a call sends and receives, on threads of its own;
 //! - [`run()`]: the same in a real terminal;
 //! - [`config`] and [`keymap`]: what the user chose.
 //!
@@ -15,6 +16,7 @@ pub mod app;
 pub mod config;
 pub mod desktop;
 pub mod keymap;
+pub mod live;
 pub mod markup;
 pub mod model;
 pub mod remote;

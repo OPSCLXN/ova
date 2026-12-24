@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::sound::Studio;
+
 pub const PASSWORD: &str = "un bon mot de passe";
 
 const SOON: Duration = Duration::from_secs(10);
@@ -133,6 +135,7 @@ pub struct Person {
     /// What was asked of the terminal so far.
     pub effects: Vec<Effect>,
     pub dir: PathBuf,
+    pub studio: Studio,
 }
 
 impl Drop for Person {
@@ -153,17 +156,20 @@ impl Person {
         let config = Config::load(&paths.config).unwrap();
         let state = State::load(&paths.state).unwrap();
         let (tx, events) = mpsc::channel(1024);
+        let studio = Studio::default();
         let mut p = Self {
             app: App::new(Setup {
                 paths,
                 config,
                 state,
+                sound: Arc::new(studio.clone()),
                 events: tx,
             }),
             events,
             surface: Surface::new(size),
             effects: Vec::new(),
             dir,
+            studio,
         };
         p.tier(ImageTier::Kitty);
         p

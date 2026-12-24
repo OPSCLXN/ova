@@ -5,6 +5,8 @@
 //! order: the echo of the others is taken out, then the noise, the level is
 //! evened out, and only what is a voice is sent.
 
+use std::time::Duration;
+
 use nnnoiseless::DenoiseState;
 use sonora::config::{
     AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, MaxProcessingRate, Pipeline,
@@ -21,6 +23,11 @@ const HOP: usize = 480;
 
 /// Blocks of voice in a row, while muted, that are worth a warning: 0.6 s.
 const TALKING: u32 = 30;
+
+/// Samples the microphone may be off the clock: between sentences, where setting
+/// it right goes unnoticed, and within one, where only a real gap is worth it.
+const OFF_BETWEEN: u32 = 960;
+const OFF_WITHIN: u32 = 19_200;
 
 /// How to treat the user's voice.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +72,31 @@ fn processing(config: Config) -> Box<AudioProcessing> {
     };
     let builder = AudioProcessing::builder().config(config);
     Box::new(builder.capture_config(format).render_config(format).build())
+}
+
+fn echo_canceller(settings: &VoiceSettings) -> Box<AudioProcessing> {
+    processing(Config {
+        high_pass_filter: Some(HighPassFilter::default()),
+        echo_canceller: settings.echo.then(EchoCanceller::default),
+        ..Config::default()
+    })
+}
+
+fn level_control(settings: &VoiceSettings) -> Option<Box<AudioProcessing>> {
+    let control = GainController2 {
+        adaptive_digital: Some(AdaptiveDigital {
+            initial_gain_db: 4.0,
+            max_gain_db: 24.0,
+            ..AdaptiveDigital::default()
+        }),
+        ..GainController2::default()
+    };
+    settings.level.then(|| {
+        processing(Config {
+            gain_controller2: Some(control),
+            ..Config::default()
+        })
+    })
 }
 
 /// Turns the user's voice into packets.
@@ -116,28 +148,10 @@ impl Talker {
     /// # Errors
     /// [`MediaError::Decode`] if the codec refuses to start.
     pub fn new(settings: VoiceSettings) -> Result<Self, MediaError> {
-        let echo = processing(Config {
-            high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: settings.echo.then(EchoCanceller::default),
-            ..Config::default()
-        });
-        let level = settings.level.then(|| {
-            processing(Config {
-                gain_controller2: Some(GainController2 {
-                    adaptive_digital: Some(AdaptiveDigital {
-                        initial_gain_db: 4.0,
-                        max_gain_db: 24.0,
-                        ..AdaptiveDigital::default()
-                    }),
-                    ..GainController2::default()
-                }),
-                ..Config::default()
-            })
-        });
         Ok(Self {
-            echo,
+            echo: echo_canceller(&settings),
             noise: DenoiseState::new(),
-            level,
+            level: level_control(&settings),
             limiter: Limiter::default(),
             gate: Gate::default(),
             encoder: VoiceEncoder::new(settings.bitrate)?,
@@ -156,9 +170,15 @@ impl Talker {
         })
     }
 
-    /// Change the loudness, 1 being as it is.
-    pub fn set_gain(&mut self, gain: f32) {
-        self.settings.gain = gain;
+    /// Treat the voice another way from now on.
+    pub fn set_settings(&mut self, settings: VoiceSettings) {
+        if settings.echo != self.settings.echo {
+            self.echo = echo_canceller(&settings);
+        }
+        if settings.level != self.settings.level {
+            self.level = level_control(&settings);
+        }
+        self.settings = settings;
     }
 
     /// Whether to send nothing at all.
@@ -204,8 +224,10 @@ impl Talker {
         self.played.drain(..whole);
     }
 
-    /// Take in what the microphone heard, and give what is to be sent to `send`.
-    pub fn hear(&mut self, samples: &[f32], mut send: impl FnMut(MediaPacket)) {
+    /// Take in what the microphone heard until `now`, on a clock that never goes
+    /// back, and give what is to be sent to `send`.
+    pub fn hear(&mut self, samples: &[f32], now: Duration, mut send: impl FnMut(MediaPacket)) {
+        self.keep_time(samples.len(), now);
         let sane = |s: &f32| {
             if s.is_finite() {
                 s.clamp(-1.0, 1.0)
@@ -226,6 +248,22 @@ impl Talker {
             }
         }
         self.heard.extend_from_slice(rest);
+    }
+
+    /// Packets are dated by counting samples, which is smooth, but a microphone
+    /// that was unplugged for a while counts none: then the clock is right.
+    fn keep_time(&mut self, new: usize, now: Duration) {
+        let clock = (now.as_secs_f64() * f64::from(SAMPLE_RATE)) as u64 as u32;
+        let counted = self.heard.len() + self.block.len() + new;
+        let off = clock.wrapping_sub(self.clock.wrapping_add(counted as u32)) as i32;
+        let bearable = if self.sending {
+            OFF_WITHIN
+        } else {
+            OFF_BETWEEN
+        };
+        if off.unsigned_abs() > bearable {
+            self.clock = self.clock.wrapping_add_signed(off);
+        }
     }
 
     /// Clean 10 ms of sound.
@@ -329,8 +367,11 @@ mod tests {
 
     fn say(talker: &mut Talker, sound: &[f32]) -> Vec<MediaPacket> {
         let mut sent = Vec::new();
-        for piece in sound.chunks(441) {
-            talker.hear(piece, |p| sent.push(p));
+        let begun = talker.clock;
+        for (i, piece) in sound.chunks(441).enumerate() {
+            let samples = f64::from(begun) + (i * 441 + piece.len()) as f64;
+            let now = Duration::from_secs_f64(samples / 48_000.0);
+            talker.hear(piece, now, |p| sent.push(p));
         }
         sent
     }
@@ -424,9 +465,10 @@ mod tests {
             };
             let mut talker = Talker::new(settings).unwrap();
             let mut sent = Vec::new();
-            for (played, heard) in far.chunks(480).zip(mic.chunks(480)) {
+            for (i, (played, heard)) in far.chunks(480).zip(mic.chunks(480)).enumerate() {
                 talker.play(played);
-                talker.hear(heard, |p| sent.push(p));
+                let now = Duration::from_millis(10 * (i as u64 + 1));
+                talker.hear(heard, now, |p| sent.push(p));
             }
             decibels(&decode(&sent)[48_000 * 4..])
         };
@@ -467,6 +509,46 @@ mod tests {
         talker.set_muted(false);
         assert!(!talker.speaks_unheard());
         assert!(say(&mut talker, &sound)[0].marker);
+    }
+
+    #[test]
+    fn a_microphone_plugged_back_in_is_on_time() {
+        let sound = voice(1.0, 140.0, false);
+        let settings = VoiceSettings {
+            gate: false,
+            ..VoiceSettings::default()
+        };
+        let mut talker = Talker::new(settings).unwrap();
+        let mut sent = Vec::new();
+        for from in [0, 7000] {
+            for (i, piece) in sound.chunks(480).enumerate() {
+                let now = Duration::from_millis(from + 10 * (i as u64 + 1));
+                talker.hear(piece, now, |p| sent.push(p));
+            }
+        }
+        let gap = sent[50].timestamp - sent[49].timestamp;
+        assert!(gap.abs_diff(6 * 48_000 + 960) < 960, "{gap}");
+        for pair in [&sent[..50], &sent[50..]].iter().flat_map(|s| s.windows(2)) {
+            assert_eq!(pair[1].timestamp - pair[0].timestamp, 960);
+        }
+    }
+
+    #[test]
+    fn settings_change_without_a_break() {
+        let sound = voice(1.0, 140.0, false);
+        let mut talker = Talker::new(VoiceSettings::default()).unwrap();
+        let mut sent = say(&mut talker, &sound);
+        talker.set_settings(VoiceSettings {
+            echo: false,
+            level: false,
+            noise: false,
+            gain: 0.5,
+            ..VoiceSettings::default()
+        });
+        sent.extend(say(&mut talker, &sound));
+        for pair in sent.windows(2) {
+            assert_eq!(pair[1].seq, pair[0].seq + 1);
+        }
     }
 
     #[test]

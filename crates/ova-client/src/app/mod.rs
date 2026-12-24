@@ -22,6 +22,7 @@ mod net;
 mod pictures;
 mod screen;
 mod side;
+mod sound;
 mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ova_media::sound::{Devices, Sound};
 use ova_net::{Fingerprint, ServerAddr};
 use ova_proto::{
     Attachment, ClientMsg, ErrorCode, MessageId, MessageTarget, Permissions, ReadState,
@@ -42,6 +44,7 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::{self, Config, Notifications, Paths, State};
 use crate::keymap::{key_name, parse_key, Action, Keymap};
+use crate::live::{LiveEvent, Ringer};
 use crate::model::{Alert, Consequence, Model};
 use crate::remote::{free_path, NetEvent, RequestId, TransferError};
 use crate::when;
@@ -55,6 +58,7 @@ pub use net::explain;
 use net::Link;
 use pictures::{Pictures, Preview, Shown};
 use side::{Members, Sidebar};
+use sound::Trial;
 
 /// Messages asked for at a time.
 const PAGE: u16 = 50;
@@ -86,6 +90,10 @@ pub enum AppEvent {
     Saving(u64, String),
     /// Files were saved, or not.
     Saved(u64, Result<PathBuf, String>),
+    /// The microphones and speakers there are.
+    Devices(u64, Result<Devices, String>),
+    /// Something happened in this call.
+    Live(u64, LiveEvent),
 }
 
 /// Something to be done outside, by whoever runs the application.
@@ -171,6 +179,8 @@ pub struct Setup {
     pub config: Config,
     /// What it remembers.
     pub state: State,
+    /// Microphones and speakers.
+    pub sound: Arc<dyn Sound>,
     /// Where tasks report. Whoever runs the application gives what comes there
     /// to [`App::on_event`].
     pub events: mpsc::Sender<AppEvent>,
@@ -227,9 +237,17 @@ pub struct App {
     pictures: Pictures,
 
     // Calls.
+    sound: Arc<dyn Sound>,
     call: Option<Call>,
+    /// The last request to join a call, still unanswered.
+    joining: Option<(u64, MessageTarget)>,
     ringing: Option<Ringing>,
+    ringer: Option<Ringer>,
     show_call: bool,
+    /// The user is listening to themselves.
+    trial: Option<Trial>,
+    /// The last request for the list of devices.
+    listing_devices: u64,
 
     // Tasks.
     last_request: u64,
@@ -380,9 +398,14 @@ impl App {
             title: String::new(),
             terminal: TerminalLook::default(),
             pictures: Pictures::default(),
+            sound: setup.sound,
             call: None,
+            joining: None,
             ringing: None,
+            ringer: None,
             show_call: false,
+            trial: None,
+            listing_devices: 0,
             last_request: 0,
             last_folder: None,
             // The server accepts four at once; one stays free for what the user
@@ -435,6 +458,10 @@ impl App {
 
     /// Say goodbye to the server and remember what must be.
     pub async fn finish(&mut self) {
+        // The microphone first.
+        self.call = None;
+        self.trial = None;
+        self.ringer = None;
         self.write_state();
         if let Some(link) = self.link.take() {
             link.remote.close().await;
@@ -488,6 +515,8 @@ impl App {
                     Err(why) => self.complain(format!("Enregistrement impossible : {why}")),
                 }
             }
+            AppEvent::Devices(request, found) => self.devices_listed(request, found),
+            AppEvent::Live(id, event) => self.on_live(id, event),
         }
         self.settle_down();
     }
@@ -525,6 +554,10 @@ impl App {
     /// After anything: what follows from the new state.
     fn settle_down(&mut self) {
         self.update_reading();
+        self.end_trial();
+        if self.ringing.is_none() {
+            self.ringer = None;
+        }
         let title = self.window_title();
         if title != self.title {
             self.effects.push(Effect::Title(title.clone()));
@@ -1701,6 +1734,7 @@ impl App {
                 Err(e) => app.complain(e.text),
             }),
             Command::Call(target) => self.toggle_call(target),
+            Command::Sound => self.open_sound(),
             Command::Profile(user, server) => self.show_profile(user, server),
             Command::Mention(user) => {
                 if let Some(handle) = self.model.users.get(&user).map(|u| u.handle.clone()) {
@@ -1847,6 +1881,13 @@ impl App {
         config.save(&self.paths.config).map_err(|e| e.to_string())?;
         if config.images != self.config.images {
             self.effects.push(Effect::Images(config.image_tier()));
+        }
+        if let Some(call) = self
+            .call
+            .as_ref()
+            .filter(|_| config.audio != self.config.audio)
+        {
+            call.live.set_audio(config.audio.clone());
         }
         self.keymap = keymap;
         self.theme = config.palette();

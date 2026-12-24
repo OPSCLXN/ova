@@ -301,6 +301,7 @@ impl App {
             ("Insérer un émoji", Command::Browse(BrowseKind::Emojis)),
             ("Tout marquer comme lu", Command::MarkRead(None)),
             ("Réglages", Command::Form(FormKind::Settings)),
+            ("Réglages du son : micro, casque, volume", Command::Sound),
             ("Changer les touches", Command::Browse(BrowseKind::Keys)),
         ] {
             all.push(entry(text, "", command));

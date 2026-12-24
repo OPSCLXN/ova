@@ -50,12 +50,18 @@ pub(crate) fn decibels(samples: &[f32]) -> f32 {
     10.0 * power.max(1e-12).log10()
 }
 
-/// Sounds for the tests.
-#[cfg(test)]
-pub(crate) mod sample {
+/// Sounds for the tests, here and in the programs that make calls.
+#[cfg(any(test, feature = "testing"))]
+#[allow(
+    missing_docs,
+    clippy::should_implement_trait,
+    clippy::must_use_candidate
+)]
+pub mod sample {
     use super::SAMPLE_RATE;
 
     /// Repeatable noise between -1 and 1.
+    #[derive(Debug)]
     pub struct Noise(pub u32);
 
     impl Noise {

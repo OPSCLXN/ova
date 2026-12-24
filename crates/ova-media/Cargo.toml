@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Sounds and pictures made up for the tests of whoever uses this crate.
+testing = []
+
 [dependencies]
 thiserror.workspace = true
 gif.workspace = true

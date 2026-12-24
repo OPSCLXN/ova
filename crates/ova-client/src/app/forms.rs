@@ -275,6 +275,8 @@ impl App {
                 .button("Désactiver"),
 
             FormKind::Settings => self.settings_form(),
+            FormKind::Sound(devices) => self.sound_form(devices),
+            FormKind::Volume(user) => self.volume_form(*user),
             FormKind::Question(q) => {
                 let style = if q.danger { plain.fg(self.theme.warn) } else { plain };
                 let mut form = Form::new(q.title.clone())
@@ -389,6 +391,7 @@ impl App {
             .text("dossier", "Dossier des fichiers reçus", &c.downloads, 400)
             .hint(&crate::config::short_path(&self.paths.downloads))
             .button("Enregistrer")
+            .button("Son…")
             .button("Touches…")
     }
 
@@ -464,6 +467,11 @@ impl App {
                 if self.model.me.is_none() && self.layers.is_empty() =>
             {
                 self.open_form(FormKind::Login);
+            }
+            FormKind::Volume(user) => {
+                if let Some(call) = &self.call {
+                    call.live.set_volume_of(*user, self.volume_of(*user));
+                }
             }
             _ => {}
         }
@@ -848,8 +856,21 @@ impl App {
 
             FormKind::Settings if button == 0 => self.save_settings(form),
             FormKind::Settings => {
-                self.run(Command::Browse(super::command::BrowseKind::Keys));
+                self.run(if button == 1 {
+                    Command::Sound
+                } else {
+                    Command::Browse(super::command::BrowseKind::Keys)
+                });
                 true
+            }
+            FormKind::Sound(devices) if button == 0 => self.save_sound(form, devices),
+            FormKind::Sound(devices) => {
+                self.toggle_trial(form, devices);
+                true
+            }
+            FormKind::Volume(user) => {
+                self.save_volume(*user, form);
+                false
             }
             FormKind::Question(q) => {
                 if button == 0 {

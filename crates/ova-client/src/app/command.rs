@@ -4,6 +4,7 @@
 //! the user is allowed to do: the server checks anyway, but a refusal helps no
 //! one.
 
+use ova_media::sound::Devices;
 use ova_net::ServerAddr;
 use ova_proto::{
     Attachment, Channel, ChannelId, ChannelKind, ClientMsg, DmId, MessageId, MessageTarget,
@@ -37,6 +38,8 @@ pub enum Command {
     Do(Box<ClientMsg>, String),
     /// Join, or leave, the call of this conversation.
     Call(MessageTarget),
+    /// Choose the microphone and the speakers.
+    Sound,
     /// Everything about someone.
     Profile(UserId, Option<ServerId>),
     /// Write someone's handle in the message.
@@ -150,6 +153,10 @@ pub enum FormKind {
     TotpDisable,
     /// Preferences.
     Settings,
+    /// Microphone and speakers, among these.
+    Sound(Box<Devices>),
+    /// How loud someone is.
+    Volume(UserId),
     /// Yes or no.
     Question(Box<Question>),
 }
@@ -231,10 +238,10 @@ impl Command {
     }
 }
 
-struct Items(Vec<MenuItem>);
+pub(super) struct Items(pub Vec<MenuItem>);
 
 impl Items {
-    fn add(&mut self, wanted: bool, key: char, label: impl Into<String>, command: Command) {
+    pub fn add(&mut self, wanted: bool, key: char, label: impl Into<String>, command: Command) {
         if wanted {
             self.0.push(MenuItem {
                 key,

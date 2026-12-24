@@ -38,6 +38,10 @@ const NONSENSE: f32 = 10_000.0;
 /// So many packets too late in a row mean the same.
 const TOO_LATE_IN_A_ROW: u32 = 25;
 
+/// So many blocks skipped in a row mean that the sender's clock was put back, a
+/// computer woken from sleep for instance.
+const SKIPPED_IN_A_ROW: u32 = 25;
+
 /// A block louder than this, in decibels, is someone speaking.
 const SPEAKING: f32 = -46.0;
 
@@ -132,6 +136,8 @@ pub struct Listener {
     ready: VecDeque<f32>,
     /// Blocks made up for a packet still awaited.
     made_up: u32,
+    /// Blocks not played because far too late.
+    skipped: u32,
     /// Milliseconds asked for at a time.
     appetite: f32,
     /// Samples during which the person still shows as speaking.
@@ -160,6 +166,7 @@ impl Listener {
             ending: false,
             ready: VecDeque::with_capacity(4 * FRAME),
             made_up: 0,
+            skipped: 0,
             appetite: 10.0,
             speaking: 0,
             stats: ListenerStats::default(),
@@ -319,8 +326,16 @@ impl Listener {
         self.stats.delay_ms = lag;
         self.scratch.clear();
         if over > 12.0 * FRAME_MS {
-            return; // hopelessly late: skip it
-        } else if over > 5.0 * FRAME_MS {
+            // Hopelessly late: skip it, unless it is time that is wrong.
+            self.skipped += 1;
+            if self.skipped > SKIPPED_IN_A_ROW {
+                self.network = Network::default();
+                self.skipped = 0;
+            }
+            return;
+        }
+        self.skipped = 0;
+        if over > 5.0 * FRAME_MS {
             stretch::shorten(block, true, &mut self.scratch);
         } else if over > 0.75 * FRAME_MS {
             stretch::shorten(block, false, &mut self.scratch);
@@ -505,6 +520,24 @@ mod tests {
         assert!(heard[48 * 750..].iter().all(|s| *s == 0.0));
         let end = decibels(&heard[48 * 620..48 * 650]);
         assert!(end < -30.0, "{end} dB at the end");
+    }
+
+    #[test]
+    fn a_sender_whose_clock_was_put_back_is_heard_again() {
+        let sound = voice(3.0, 130.0, false);
+        let mut p = packets(&sound, 0);
+        let n = p.len() as u16;
+        // The clock says that no time has passed; five seconds have.
+        let mut second = packets(&sound, n);
+        for q in &mut second {
+            q.timestamp = q.timestamp.wrapping_add(u32::from(n) * FRAME as u32);
+        }
+        let mut arrivals: Vec<_> = regular(p.len()).map(|t| Some(t + 20.0)).collect();
+        arrivals.extend(regular(second.len()).map(|t| Some(t + 3000.0 + 5020.0)));
+        p.extend(second);
+        let (heard, _) = hear(&p, &arrivals, 480);
+        let again = &heard[48 * 9000..48 * 10_800];
+        assert!(decibels(again) > -30.0, "{} dB", decibels(again));
     }
 
     #[test]

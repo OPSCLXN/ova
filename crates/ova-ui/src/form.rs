@@ -103,6 +103,21 @@ impl Form {
         self.field("", Field::Note(lines))
     }
 
+    /// Add something to read that will change: see [`Form::set_note`].
+    #[must_use]
+    pub fn live_note(self, name: &'static str, lines: Vec<Line>) -> Self {
+        self.field(name, Field::Note(lines))
+    }
+
+    /// Change something to read.
+    pub fn set_note(&mut self, name: &str, new: &[Line]) {
+        for (n, f) in &mut self.fields {
+            if let (true, Field::Note(lines)) = (*n == name, f) {
+                *lines = new.to_vec();
+            }
+        }
+    }
+
     /// Add a line of text to type.
     #[must_use]
     pub fn text(self, name: &'static str, label: &str, value: &str, limit: usize) -> Self {
@@ -177,6 +192,13 @@ impl Form {
     pub fn button(mut self, label: &str) -> Self {
         self.buttons.push(label.into());
         self
+    }
+
+    /// Change what a button says.
+    pub fn set_button(&mut self, button: usize, label: &str) {
+        if let Some(b) = self.buttons.get_mut(button) {
+            *b = label.into();
+        }
     }
 
     fn get(&self, name: &str) -> Option<&Field> {
@@ -545,6 +567,21 @@ mod tests {
         // Typing makes the error go.
         press(&mut f, KeyCode::Char('x'));
         assert!(!rows(&mut f, 60, 24).join("\n").contains("déjà pris"));
+    }
+
+    #[test]
+    fn a_note_and_a_button_can_change() {
+        let line = |t: &str| vec![Line::new().with(t, Style::default())];
+        let mut f = Form::new("Essai")
+            .live_note("niveau", line("avant"))
+            .button("Commencer");
+        assert!(rows(&mut f, 40, 12).join("\n").contains("avant"));
+        f.set_note("niveau", &line("après"));
+        f.set_button(0, "Arrêter");
+        f.set_button(7, "personne");
+        let shown = rows(&mut f, 40, 12).join("\n");
+        assert!(shown.contains("après") && shown.contains("Arrêter"));
+        assert!(!shown.contains("avant") && !shown.contains("Commencer"));
     }
 
     #[test]

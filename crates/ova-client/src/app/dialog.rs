@@ -178,7 +178,14 @@ impl App {
         let place = self.layers.len();
         let keep = match &mut layer.dialog {
             Dialog::Form(kind, form) => match form.key(key) {
-                FormEvent::Used => true,
+                FormEvent::Used => {
+                    match kind {
+                        FormKind::Sound(devices) => self.sound_changed(form, devices),
+                        FormKind::Volume(user) => self.volume_changed(*user, form),
+                        _ => {}
+                    }
+                    true
+                }
                 FormEvent::Cancel => {
                     let kind = kind.clone();
                     self.form_cancelled(&kind);

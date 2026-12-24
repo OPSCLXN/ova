@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use ova_net::{Fingerprint, ServerAddr};
-use ova_proto::{MessageTarget, Secret};
+use ova_proto::{MessageTarget, Secret, UserId};
 use ova_term::ImageTier;
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,12 @@ pub struct Audio {
     pub gain: u16,
     /// Whether to send nothing while the user is silent.
     pub gate: bool,
+    /// Whether to take what the speakers play out of what the microphone hears.
+    pub echo: bool,
+    /// Whether to take the noises around out of the voice.
+    pub noise: bool,
+    /// Whether to keep the voice equally loud, near or far.
+    pub level: bool,
 }
 
 impl Default for Audio {
@@ -71,6 +77,9 @@ impl Default for Audio {
             volume: 100,
             gain: 100,
             gate: true,
+            echo: true,
+            noise: true,
+            level: true,
         }
     }
 }
@@ -295,6 +304,8 @@ pub struct KnownServer {
     pub last: Option<MessageTarget>,
     /// Servers whose channels are hidden.
     pub collapsed: Vec<u64>,
+    /// How loud some people are to be in calls, in percent.
+    pub volumes: BTreeMap<UserId, u16>,
 }
 
 /// The same, as written in the file.
@@ -312,6 +323,8 @@ struct StoredServer {
     last: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     collapsed: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    volumes: BTreeMap<String, u16>,
 }
 
 fn read_target(text: &str) -> Option<MessageTarget> {
@@ -355,6 +368,11 @@ impl State {
                 token: s.token.map(Secret::from),
                 last: s.last.as_deref().and_then(read_target),
                 collapsed: s.collapsed,
+                volumes: s
+                    .volumes
+                    .into_iter()
+                    .filter_map(|(user, percent)| Some((user.parse().ok()?, percent)))
+                    .collect(),
             })
         };
         let servers: Result<_, String> = stored.server.into_iter().map(server).collect();
@@ -389,6 +407,7 @@ impl State {
                 MessageTarget::Channel(c) => format!("salon:{c}"),
             }),
             collapsed: s.collapsed.clone(),
+            volumes: s.volumes.iter().map(|(u, v)| (u.to_string(), *v)).collect(),
         };
         let stored = StoredState {
             server: self.servers.iter().map(server).collect(),
@@ -426,6 +445,7 @@ impl State {
             token: None,
             last: None,
             collapsed: Vec::new(),
+            volumes: BTreeMap::new(),
         });
         self.servers.insert(0, server);
         &mut self.servers[0]
@@ -623,6 +643,7 @@ mod tests {
         let known = s.visit(&a, one.parse().unwrap());
         known.token = Some("secret".to_string().into());
         known.collapsed = vec![3];
+        known.volumes.insert(7, 40);
         known.last = Some(MessageTarget::Channel(9));
         s.visit(&b, two.parse().unwrap());
         s.save(&path).unwrap();
@@ -637,6 +658,7 @@ mod tests {
         // Coming back puts it first, with its session…
         let again = ServerAddr::new("A.fr", 1);
         assert_eq!(s.find(&again).unwrap().collapsed, [3]);
+        assert_eq!(s.find(&again).unwrap().volumes, BTreeMap::from([(7, 40)]));
         assert_eq!(
             s.find(&again).unwrap().last,
             Some(MessageTarget::Channel(9))

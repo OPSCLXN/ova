@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use ova_media::sound::SystemSound;
 use ova_net::ServerAddr;
 use ova_term::{Event, Surface, Terminal};
 use tokio::sync::{mpsc, Notify};
@@ -60,6 +61,7 @@ pub async fn run(options: Options) -> Result<(), String> {
         paths: options.paths,
         config: options.config,
         state: options.state,
+        sound: Arc::new(SystemSound),
         events,
     });
     app.set_terminal(terminal.pixels(), terminal.capabilities().video);
