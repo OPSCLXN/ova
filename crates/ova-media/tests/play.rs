@@ -328,23 +328,29 @@ fn nothing_goes_on_once_it_is_dropped() {
         speakers,
         ..
     } = t;
-    let clock = Instant::now();
-    drop(playback);
-    assert!(
-        clock.elapsed() < Duration::from_millis(20),
-        "it does not wait"
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    let count = (
-        shown.lock().unwrap().len(),
-        speakers.heard.lock().unwrap().len(),
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    let after = (
-        shown.lock().unwrap().len(),
-        speakers.heard.lock().unwrap().len(),
-    );
-    assert_eq!(count, after);
+    // The screen is stuck, and so is whoever shows the pictures: to wait for them would be
+    // to wait for ever.
+    let stuck = shown.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let (gone, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(playback);
+        gone.send(())
+    });
+    let done = done.recv_timeout(Duration::from_secs(20));
+    drop(stuck);
+    done.expect("it does not wait");
+    // What was under way ends. Then nothing moves, long before the last beep.
+    let count = || {
+        let heard = speakers.heard.lock().unwrap().len();
+        (shown.lock().unwrap().len(), heard)
+    };
+    let mut before = None;
+    while before != Some(count()) {
+        before = Some(count());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(speakers.beeps().len() < 3, "it went on to the end");
 }
 
 fn has_ffmpeg() -> bool {
