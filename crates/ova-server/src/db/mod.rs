@@ -69,6 +69,12 @@ impl Db {
     /// # Errors
     /// If the database cannot be opened, backed up or upgraded.
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        // Addresses and password hashes: its owner's alone, wherever it is. SQLite gives
+        // the files it puts beside it the same permissions.
+        match create_private(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
         let conn = Connection::open(path)?;
         Self::prepare(conn, |c, version| {
             let mut copy = path.as_os_str().to_owned();
@@ -287,6 +293,25 @@ mod tests {
         INSERT INTO totp VALUES (1, x'00', 1);
         INSERT INTO sessions VALUES (1, 1, 'vif', 'pc', 1, 1, 0);
         INSERT INTO sessions VALUES (2, 1, 'mort', 'pc', 1, 1, 1);";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_can_only_be_read_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("private");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _db = Db::open(&dir.0.join("ova.db")).unwrap();
+        let files = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap());
+        let files: Vec<_> = files
+            .map(|e| (e.file_name(), e.metadata().unwrap().permissions().mode()))
+            .collect();
+        assert_eq!(
+            files.len(),
+            3,
+            "the base, its journal and its index: {files:?}"
+        );
+        assert!(files.iter().all(|(_, mode)| mode & 0o077 == 0), "{files:?}");
+    }
 
     #[tokio::test]
     async fn an_old_database_is_backed_up_then_upgraded_without_loss() {

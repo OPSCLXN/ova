@@ -72,6 +72,16 @@ pub struct Challenge {
     pub len: u64,
 }
 
+/// Create a directory, unless it exists, for its owner alone: what people send each other
+/// is not for whoever else uses this computer.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// A directory of content-addressed blobs. Cheap to clone; clones share it.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
@@ -97,7 +107,8 @@ impl BlobStore {
     /// If the directories cannot be created or read.
     pub fn with_limit(root: impl Into<PathBuf>, limit: u64) -> Result<Self, StoreError> {
         let root = root.into();
-        fs::create_dir_all(root.join("blobs"))?;
+        create_private_dir(&root)?;
+        create_private_dir(&root.join("blobs"))?;
         let tmp = root.join("tmp");
         // Nothing can still be uploading: these are leftovers of a crash.
         if tmp.is_dir() {
@@ -105,7 +116,7 @@ impl BlobStore {
                 let _ = fs::remove_file(e?.path());
             }
         }
-        fs::create_dir_all(&tmp)?;
+        create_private_dir(&tmp)?;
         let store = Self {
             root: Arc::new(root),
             used: Arc::new(AtomicU64::new(0)),
@@ -387,7 +398,7 @@ impl BlobWriter {
             file.sync_all()?;
         }
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir(parent)?;
         }
         fs::rename(&self.tmp, &self.path)?;
         self.kept = true;
