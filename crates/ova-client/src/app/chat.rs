@@ -18,8 +18,10 @@ use crate::{markup, when};
 /// Messages of the same person this close are shown together.
 const TOGETHER_MS: u64 = 5 * 60 * 1000;
 
+/// The left margin of names.
+const MARGIN: u16 = 1;
 /// The left margin of texts.
-const INDENT: u16 = 2;
+const INDENT: u16 = MARGIN + 2;
 
 /// Something that can be chosen in a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -471,7 +473,7 @@ impl ChatView {
             },
         };
         let line = Line::new().with(text, style.fg(look.theme.accent).with(Attrs::BOLD));
-        for line in wrap(&line, self.size.w.saturating_sub(2 * INDENT)) {
+        for line in wrap(&line, self.size.w.saturating_sub(INDENT + 1)) {
             block.text(line);
         }
         block.blank();
@@ -543,7 +545,7 @@ impl ChatView {
         if let Some(ms) = sent {
             line.push(format!("  {}", when::clock(ms)), base.fg(look.theme.dim));
         }
-        block.rows.push(Row::Text(0, line, None));
+        block.rows.push(Row::Text(MARGIN, line, None));
     }
 
     /// The message being answered, on a line.
@@ -602,7 +604,7 @@ impl ChatView {
         if kind == FileKind::Picture {
             match look.pictures.preview(message, a) {
                 Some(Preview::Ready(picture)) => {
-                    let max = Size::new(self.size.w.saturating_sub(2 * INDENT).min(60), 14);
+                    let max = Size::new(self.size.w.saturating_sub(INDENT + 1).min(60), 14);
                     let (size, image) = picture.show(max);
                     if !size.is_empty() {
                         block.pictures.push((block.rows.len() as u16, size, image));
@@ -841,20 +843,20 @@ mod tests {
         for part in [
             "C'est le début de votre conversation",
             "Bob  ",
-            "  message 1\n  message 2\n  message 3\n  sur deux lignes (modifié)\n",
-            "\n\nAlice  ",
-            "\n  ↪ Bob : message 2\n  réponse forte",
+            "   message 1\n   message 2\n   message 3\n   sur deux lignes (modifié)\n",
+            "\n\n Alice  ",
+            "\n   ↪ Bob : message 2\n   réponse forte",
         ] {
             assert!(text.contains(part), "{part:?} in\n{text}");
         }
-        assert_eq!(rows.last().unwrap(), "  réponse forte");
+        assert_eq!(rows.last().unwrap(), "   réponse forte");
         assert_eq!(text.matches("Bob  ").count(), 1, "shown together");
     }
 
     #[test]
     fn scrolling_reaches_everything_and_stays_put() {
         let mut d = Desk::new(many(100), false, 30, 10);
-        assert_eq!(d.show()[9], "  message 100");
+        assert_eq!(d.show()[9], "   message 100");
         assert!(d.view.at_end());
         let rows = d.act(|v, l| v.scroll(l, -5));
         assert!(rows[8].contains("message 94"), "{rows:?}");
@@ -869,7 +871,7 @@ mod tests {
         );
         assert_eq!(d.show(), before);
         d.act(|v, l| v.scroll(l, 3));
-        assert_eq!(d.act(|v, l| v.scroll(l, 10))[9], "  fin");
+        assert_eq!(d.act(|v, l| v.scroll(l, 10))[9], "   fin");
         assert!(d.view.at_end());
         // To the very top, and page after page back down.
         let top = d.act(|v, l| v.scroll(l, -10_000));
@@ -893,7 +895,7 @@ mod tests {
         d.show();
         d.act(|v, l| v.scroll(l, -10_000));
         let before = d.show();
-        assert!(before.iter().any(|r| r == "  message 51"), "{before:?}");
+        assert!(before.iter().any(|r| r == "   message 51"), "{before:?}");
         d.page(page(1..=50).collect(), false);
         let after = d.show();
         assert_eq!(
@@ -969,7 +971,7 @@ mod tests {
         d.view = ChatView::opened(Some(20));
         let rows = d.show();
         assert!(rows[0].contains("nouveaux messages"), "{rows:?}");
-        assert!(rows.iter().any(|r| r == "  message 21"));
+        assert!(rows.iter().any(|r| r == "   message 21"));
         assert!(!d.view.at_end(), "not read yet");
         assert_eq!(d.view.hint, "↓ messages plus récents");
         d.act(|v, _| v.go_to_end());
@@ -977,7 +979,7 @@ mod tests {
         // When they fit, the end shows as usual.
         d.view = ChatView::opened(Some(38));
         let rows = d.show();
-        assert_eq!(rows[9], "  message 40");
+        assert_eq!(rows[9], "   message 40");
         assert!(d.view.at_end() && rows.iter().any(|r| r.contains("nouveaux")));
     }
 
@@ -988,7 +990,7 @@ mod tests {
         let rows = d.show();
         assert_eq!(
             rows[8..],
-            ["Alice", "  ↪ Bob : message 1", "  coucou", "  envoi…"]
+            [" Alice", "   ↪ Bob : message 1", "   coucou", "   envoi…"]
         );
         d.model.failed(DM, key, "trop vite".into());
         let rows = d.show();

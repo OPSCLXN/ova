@@ -26,6 +26,13 @@ pub fn layout(body: &str, base: Style, theme: &Theme, me: &str, width: u16) -> V
     let mut rows = Vec::new();
     let mut code = false;
     let block = base.fg(theme.fg).bg(theme.code);
+    let of_code = |text: &str, style| {
+        let row = |line| Row {
+            line,
+            fill: Some(block),
+        };
+        chop(text, style, width).into_iter().map(row)
+    };
     for text in body.split('\n') {
         let fence = text.trim_start().starts_with("```");
         if fence && (code || body_has_end(body, text)) {
@@ -33,20 +40,13 @@ pub fn layout(body: &str, base: Style, theme: &Theme, me: &str, width: u16) -> V
             // The language, or code on the same line.
             let rest = text.trim_start().trim_start_matches('`').trim_end();
             let rest = rest.trim_end_matches('`');
-            if code && !rest.is_empty() {
-                rows.push(Row {
-                    line: Line::new().with(rest, block.fg(theme.dim)),
-                    fill: Some(block),
-                });
+            if code {
+                rows.extend(of_code(rest, block.fg(theme.dim)));
             }
             continue;
         }
         if code {
-            let line = Line::new().with(if text.is_empty() { " " } else { text }, block);
-            rows.extend(chop(&line, width).into_iter().map(|line| Row {
-                line,
-                fill: Some(block),
-            }));
+            rows.extend(of_code(if text.is_empty() { " " } else { text }, block));
             continue;
         }
         let quoted = text.strip_prefix("> ").or((text == ">").then_some(""));
@@ -83,16 +83,13 @@ fn body_has_end(body: &str, opening: &str) -> bool {
 }
 
 /// Cut a line every `width` cells, words or not: code keeps its spaces.
-fn chop(line: &Line, width: u16) -> Vec<Line> {
+fn chop(mut text: &str, style: Style, width: u16) -> Vec<Line> {
     let mut rows = Vec::new();
-    for span in &line.0 {
-        let mut rest = span.text.as_str();
-        while !rest.is_empty() {
-            let (part, _) = ova_term::text::prefix(rest, usize::from(width.max(2)));
-            let part = if part.is_empty() { rest } else { part };
-            rows.push(Line::new().with(part, span.style));
-            rest = &rest[part.len()..];
-        }
+    while !text.is_empty() {
+        let (part, _) = ova_term::text::prefix(text, usize::from(width.max(2)));
+        let part = if part.is_empty() { text } else { part };
+        rows.push(Line::new().with(part, style));
+        text = &text[part.len()..];
     }
     rows
 }
@@ -381,6 +378,10 @@ mod tests {
         );
         assert!(rows[1..7].iter().all(|r| r.fill.is_some()));
         assert!(rows[0].fill.is_none() && rows[7].fill.is_none());
+        // Some begin their code beside the fence.
+        let rows = layout("```let a = 12345;\n```", t.text(), &t, "", 9);
+        let text: Vec<String> = rows.iter().map(|r| r.line.plain()).collect();
+        assert_eq!(text, ["let a = 1", "2345;"]);
         // A block never closed is not one.
         assert_eq!(pieces("```a\nb"), "```ab");
     }
