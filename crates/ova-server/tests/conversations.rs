@@ -149,6 +149,40 @@ async fn messages_can_be_corrected_and_removed_by_their_author() {
 }
 
 #[tokio::test]
+async fn a_mention_that_comes_or_goes_is_told_to_whom_it_concerns() {
+    let h = Harness::new().await;
+    let (mut a, mut b) = (h.user("alice").await, h.user("bob").await);
+    let mut eve = h.user("eve").await;
+    let target = MessageTarget::Dm(a.dm(b.id).await);
+    let msg = a.say(target, "@bob, et @eve qui n'est pas là").await;
+    quiet([&mut b]);
+    let edit = |body: &str| ClientMsg::EditMessage {
+        message: msg.id,
+        body: body.into(),
+    };
+    let count = |events: &[ServerMsg]| match events {
+        [_, ServerMsg::ReadUpdated { state }] => (state.unread, state.mentions),
+        other => panic!("{other:?}"),
+    };
+    a.ask(edit("et @eve qui n'est pas là")).await;
+    assert_eq!(count(&b.events()), (1, 0));
+    a.ask(edit("rien de neuf")).await;
+    assert_eq!(b.events().len(), 1, "nothing changes for them");
+    a.ask(edit("si, @bob")).await;
+    assert_eq!(count(&b.events()), (1, 1));
+    let up_to = msg.id;
+    b.ask(ClientMsg::MarkRead { target, up_to }).await;
+    a.ask(edit("rien, au fond")).await;
+    assert_eq!(b.events().len(), 1, "it was read");
+
+    let msg = a.say(target, "@bob ! @eve !").await;
+    quiet([&mut b]);
+    a.ask(ClientMsg::DeleteMessage { message: msg.id }).await;
+    assert_eq!(count(&b.events()), (0, 0));
+    assert!(eve.events().is_empty(), "she must not know they talk");
+}
+
+#[tokio::test]
 async fn what_is_sent_is_cleaned_and_bounded() {
     let h = Harness::new().await;
     let (mut a, b) = (h.user("alice").await, h.user("bob").await);
@@ -199,6 +233,7 @@ async fn reading_on_one_device_reads_on_all() {
         panic!();
     };
     assert_eq!((state.last_read, state.unread), (first.id, 1));
+    assert_eq!(state.counted_to, second.id);
     assert_eq!(b2.events(), [ServerMsg::ReadUpdated { state }]);
     b.ask(read(second.id)).await;
     // Never backwards.
@@ -206,6 +241,15 @@ async fn reading_on_one_device_reads_on_all() {
         panic!();
     };
     assert_eq!((state.last_read, state.unread), (second.id, 0));
+    // Nor beyond what was said: what comes next is still to be read.
+    b.ask(read(u64::MAX)).await;
+    let third = a.say(target, "trois").await;
+    let ServerMsg::ReadUpdated { state } = b.ask(read(first.id)).await else {
+        panic!();
+    };
+    assert_eq!((state.last_read, state.unread), (second.id, 1));
+    assert_eq!(state.counted_to, third.id);
+    b.ask(read(third.id)).await;
     // One's own messages are not news, on any device.
     let mut a2 = h.device_of(&a).await;
     assert_eq!(sync(&mut a2).await.1[0].unread, 0);

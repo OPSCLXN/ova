@@ -17,14 +17,14 @@ mod guilds;
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ova_auth::{AuthError, SecretKey};
 use ova_net::CloseCode;
 use ova_proto::{
-    ClientFrame, ClientMsg, ErrorCode, ServerId, ServerInfo, ServerMsg, SessionId, UserId,
-    UserProfile,
+    ClientFrame, ClientMsg, ErrorCode, Presence, ServerId, ServerInfo, ServerMsg, SessionId,
+    UserId, UserProfile,
 };
 use ova_store::{BlobStore, StoreError};
 use tokio::sync::Semaphore;
@@ -226,6 +226,12 @@ pub struct Service {
     settings: Arc<Settings>,
     limits: Arc<Limits>,
     hashing: Arc<Semaphore>,
+    /// Held while telling how things are now: who is there, who is in a call. Of
+    /// two things told at once, the older could otherwise be heard last, and
+    /// believed until the next change.
+    telling: Arc<Mutex<()>>,
+    /// The same for direct conversations, which are described from the database.
+    describing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Service {
@@ -262,7 +268,13 @@ impl Service {
             settings: Arc::new(settings),
             limits: Arc::new(limits),
             hashing: Arc::new(Semaphore::new(PARALLEL_HASHES)),
+            telling: Arc::default(),
+            describing: Arc::default(),
         }
+    }
+
+    fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// `(authenticated connections, distinct users online)`.
@@ -292,10 +304,47 @@ impl Service {
             reply,
             ServerMsg::LoginOk { .. } | ServerMsg::SessionResumed { .. }
         );
+        let told = match &reply {
+            ServerMsg::VoiceState { .. } | ServerMsg::DmOpened { .. } => Some(reply.clone()),
+            _ => None,
+        };
         st.link.reply(frame.id, reply).await;
         if logged_in {
             // Only now, so that events never precede the login they depend on.
             self.go_online(st).await;
+        }
+        if let Some(told) = told {
+            self.correct(&st.link, told).await;
+        }
+    }
+
+    /// `told` was just answered, and describes something that may have changed before
+    /// the answer left: the change was then heard too early, and must be told again.
+    async fn correct(&self, link: &Link, told: ServerMsg) {
+        match told {
+            ServerMsg::VoiceState {
+                target,
+                participants: told,
+            } => {
+                let _turn = self.telling();
+                let participants = self.calls.participants(target);
+                if participants != told {
+                    link.push(&Arc::new(ServerMsg::VoiceState {
+                        target,
+                        participants,
+                    }));
+                }
+            }
+            ServerMsg::DmOpened { dm: told } => {
+                let _turn = self.describing.lock().await;
+                match self.db.dm_summary(told.id).await {
+                    Ok(Some(dm)) if dm != told => {
+                        link.push(&Arc::new(ServerMsg::DmOpened { dm }));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -635,24 +684,33 @@ impl Service {
             return;
         };
         if self.hub.register(st.link.clone(), user, session) {
-            self.announce_presence(user, ova_proto::Presence::Online)
-                .await;
+            self.announce_presence(user).await;
         }
     }
 
     async fn go_offline(&self, st: &mut ConnState) {
         st.stage = Stage::Anonymous;
         if let Some(user) = self.hub.unregister(st.link.id()) {
-            self.announce_presence(user, ova_proto::Presence::Offline)
-                .await;
+            self.announce_presence(user).await;
         }
     }
 
-    async fn announce_presence(&self, user: UserId, presence: ova_proto::Presence) {
+    async fn announce_presence(&self, user: UserId) {
         if let Ok(people) = self.acquaintances(user).await {
-            self.hub
-                .push(people, None, ServerMsg::Presence { user, presence });
+            self.tell_presence(people, user);
         }
+    }
+
+    /// Tell `people` whether `user` is there.
+    fn tell_presence(&self, people: impl IntoIterator<Item = UserId>, user: UserId) {
+        let _turn = self.telling();
+        let presence = if self.hub.is_online(user) {
+            Presence::Online
+        } else {
+            Presence::Offline
+        };
+        self.hub
+            .push(people, None, ServerMsg::Presence { user, presence });
     }
 
     /// End sessions: whoever uses them is told, then disconnected.

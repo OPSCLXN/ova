@@ -7,7 +7,8 @@ use bytes::Bytes;
 use ova_net::{tls, Client, CloseCode, Connection, Identity, NetError, Server, ServerAddr};
 use tokio::time::timeout;
 
-const SOON: Duration = Duration::from_secs(5);
+/// Only a failing test waits this long: a busy machine must not make one fail.
+const SOON: Duration = Duration::from_secs(40);
 
 fn server() -> (Server, Identity, ServerAddr) {
     let id = tls::self_signed(vec!["localhost".into()]).unwrap();

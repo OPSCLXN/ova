@@ -1,7 +1,7 @@
 //! Conversations: direct messages and groups, messages, read marks, and the
 //! attachments messages carry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ova_proto::{
     Attachment, ChatMessage, DmId, DmSummary, MessageId, MessageTarget, ReadState, UserId,
@@ -334,7 +334,8 @@ impl Db {
     }
 
     /// Replace the text of a message and what it mentions. Returns the message as
-    /// it now is, or `None` if it is gone.
+    /// it now is and those for whom that changes something, mentioned before or now
+    /// but not both; or `None` if it is gone.
     ///
     /// # Errors
     /// On a database failure.
@@ -344,7 +345,7 @@ impl Db {
         body: String,
         mentions: Vec<String>,
         now_ms: i64,
-    ) -> Result<Option<ChatMessage>, DbError> {
+    ) -> Result<Option<(ChatMessage, Vec<UserId>)>, DbError> {
         self.call(move |c| {
             let tx = c.transaction()?;
             exec(
@@ -352,28 +353,33 @@ impl Db {
                 "UPDATE messages SET body = ?2, edited_ms = ?3 WHERE id = ?1",
                 params![sql_id(id), body, now_ms],
             )?;
-            let msg = load_message(&tx, id)?;
-            if let Some(m) = &msg {
-                exec(
-                    &tx,
-                    "DELETE FROM mentions WHERE message_id = ?1",
-                    [sql_id(id)],
-                )?;
-                put_mentions(&tx, id, m.author, &mentions)?;
-            }
+            let Some(msg) = load_message(&tx, id)? else {
+                return Ok(None);
+            };
+            let before = mentioned(&tx, id)?;
+            exec(
+                &tx,
+                "DELETE FROM mentions WHERE message_id = ?1",
+                [sql_id(id)],
+            )?;
+            put_mentions(&tx, id, msg.author, &mentions)?;
+            let after = mentioned(&tx, id)?;
             tx.commit()?;
-            Ok(msg)
+            let changed = before.symmetric_difference(&after).copied().collect();
+            Ok(Some((msg, changed)))
         })
         .await
     }
 
-    /// Delete a message for good; `false` if it was already gone.
+    /// Delete a message for good. Returns those it mentioned, or `None` if it was
+    /// already gone.
     ///
     /// # Errors
     /// On a database failure.
-    pub async fn delete_message(&self, id: MessageId) -> Result<bool, DbError> {
+    pub async fn delete_message(&self, id: MessageId) -> Result<Option<Vec<UserId>>, DbError> {
         self.call(move |c| {
             let tx = c.transaction()?;
+            let mentioned = mentioned(&tx, id)?;
             exec(
                 &tx,
                 "DELETE FROM message_attachments WHERE message_id = ?1",
@@ -381,7 +387,7 @@ impl Db {
             )?;
             let gone = exec(&tx, "DELETE FROM messages WHERE id = ?1", [sql_id(id)])? == 1;
             tx.commit()?;
-            Ok(gone)
+            Ok(gone.then(|| mentioned.into_iter().collect()))
         })
         .await
     }
@@ -435,7 +441,7 @@ impl Db {
     // --- Read marks ------------------------------------------------------
 
     /// Move `user`'s read mark in `target` forward to `up_to` (never backwards,
-    /// never past the newest message) and return the resulting state.
+    /// never past the last message sent) and return the resulting state.
     ///
     /// # Errors
     /// On a database failure.
@@ -447,8 +453,8 @@ impl Db {
     ) -> Result<ReadState, DbError> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            let newest = newest_message(&tx, target)?;
-            put_read_mark(&tx, user, target, up_to.min(newest))?;
+            let up_to = up_to.min(last_message(&tx)?);
+            put_read_mark(&tx, user, target, up_to)?;
             let state = read_state(&tx, user, target)?;
             tx.commit()?;
             Ok(state)
@@ -553,6 +559,17 @@ pub(super) fn mark_all_read(
     put_read_mark(c, user, target, newest)
 }
 
+/// The last number given to a message, whether or not it still exists.
+fn last_message(c: &Connection) -> rusqlite::Result<MessageId> {
+    let last = one(
+        c,
+        "SELECT seq FROM sqlite_sequence WHERE name = 'messages'",
+        [],
+        |r| id_col(r, 0),
+    )?;
+    Ok(last.unwrap_or(0))
+}
+
 fn newest_message(c: &Connection, target: MessageTarget) -> rusqlite::Result<MessageId> {
     let (kind, id) = target_cols(target);
     Ok(one(
@@ -611,6 +628,7 @@ fn read_state(c: &Connection, user: UserId, target: MessageTarget) -> rusqlite::
     Ok(ReadState {
         target,
         last_read,
+        counted_to: last_message(c)?,
         unread: count(
             "SELECT COUNT(*) FROM (SELECT 1 FROM messages
              WHERE target_kind = ?1 AND target_id = ?2 AND id > ?3 AND author_id != ?4 LIMIT ?5)",
@@ -621,6 +639,16 @@ fn read_state(c: &Connection, user: UserId, target: MessageTarget) -> rusqlite::
                AND m.target_kind = ?1 AND m.target_id = ?2 LIMIT ?5)",
         )?,
     })
+}
+
+fn mentioned(c: &Connection, message: MessageId) -> rusqlite::Result<BTreeSet<UserId>> {
+    let users = many(
+        c,
+        "SELECT user_id FROM mentions WHERE message_id = ?1",
+        [sql_id(message)],
+        |r| id_col(r, 0),
+    )?;
+    Ok(users.into_iter().collect())
 }
 
 fn put_mentions(

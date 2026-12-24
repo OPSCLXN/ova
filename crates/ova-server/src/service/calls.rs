@@ -67,6 +67,7 @@ impl Service {
                 }
             }
         };
+        let _turn = self.telling();
         let msg = ServerMsg::VoiceState {
             target,
             participants: self.calls.participants(target),

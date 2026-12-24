@@ -20,7 +20,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-const SOON: Duration = Duration::from_secs(10);
+/// Only a failing test waits this long: a busy machine must not make one fail.
+const SOON: Duration = Duration::from_secs(40);
 const PASSWORD: &str = "un bon mot de passe";
 
 struct Running {

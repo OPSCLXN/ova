@@ -1,15 +1,19 @@
 //! A server, and people in front of Ova: keys in, screen out.
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ova_auth::SecretKey;
+use ova_auth::{token, SecretKey};
 use ova_client::app::{App, AppEvent, Effect, Renewal, Setup};
 use ova_client::keymap::parse_key;
-use ova_client::{Config, Paths, State};
+use ova_client::{Config, KnownServer, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
+use ova_proto::{MessageTarget, Secret};
+use ova_server::db::CreateUser;
+use ova_server::limits::Limits;
 use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
 use ova_store::BlobStore;
 use ova_term::{
@@ -25,7 +29,8 @@ use crate::sound::Studio;
 
 pub const PASSWORD: &str = "un bon mot de passe";
 
-const SOON: Duration = Duration::from_secs(10);
+/// Only a failing test waits this long: a busy machine must not make one fail.
+pub const SOON: Duration = Duration::from_secs(40);
 
 type Serving = JoinHandle<Result<(), ServerError>>;
 
@@ -52,15 +57,20 @@ impl TestServer {
     }
 
     pub fn with(settings: Settings) -> Self {
+        Self::with_limits(settings, Limits::default())
+    }
+
+    pub fn with_limits(settings: Settings, limits: Limits) -> Self {
         let dir = temporary("serveur");
         let mailer = Arc::new(LogMailer::new());
         let db = Db::in_memory().unwrap();
-        let service = Service::new(
+        let service = Service::with_limits(
             db.clone(),
             BlobStore::open(dir.join("blobs")).unwrap(),
             mailer.clone(),
             SecretKey::generate(),
             settings,
+            limits,
         );
         let mut s = Self {
             identity: tls::self_signed(vec!["ova".into()]).unwrap(),
@@ -117,6 +127,51 @@ impl TestServer {
         profile.unwrap().unwrap().id
     }
 
+    /// An account made without going through the screens. It has no password: one uses
+    /// it with [`TestServer::session`].
+    pub async fn account(&self, handle: &str) -> u64 {
+        let (email, handle) = (format!("{handle}@exemple.fr"), handle.to_string());
+        let made = self
+            .db
+            .create_user(email, handle.clone(), handle, String::new(), false, now());
+        match made.await.unwrap() {
+            CreateUser::Ok(id) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub async fn session(&self, user: u64) -> Secret {
+        let secret = token::generate_token();
+        let kept = token::hash_token(&secret);
+        let device = "essai".to_string();
+        let made = self.db.create_session(user, kept, device, now()).await;
+        made.unwrap();
+        secret.into()
+    }
+
+    /// Another device of someone who already used it, and was in this conversation.
+    pub async fn device(&self, user: u64, size: Size, last: Option<MessageTarget>) -> Person {
+        let dir = temporary("client");
+        let known = KnownServer {
+            address: self.addr.clone(),
+            fingerprint: self.identity.fingerprint(),
+            name: "Ova".into(),
+            email: String::new(),
+            token: Some(self.session(user).await),
+            last,
+            collapsed: Vec::new(),
+            volumes: BTreeMap::new(),
+        };
+        let state = State {
+            servers: vec![known],
+            ..State::default()
+        };
+        state.save(&Paths::within(&dir).state).unwrap();
+        let mut p = Person::back(size, dir);
+        p.app.start(None);
+        p
+    }
+
     /// Someone new, who just created their account.
     pub async fn person(&self, handle: &str, name: &str) -> Person {
         let mut p = Person::new(Size::new(110, 32));
@@ -131,6 +186,12 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Milliseconds since 1970.
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_millis() as i64
 }
 
 pub fn temporary(what: &str) -> PathBuf {
@@ -399,6 +460,15 @@ impl Person {
                 self.app.on_event(event);
             }
         }
+    }
+
+    /// Take in what has arrived, without waiting for more.
+    pub fn take_in(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            self.app.on_event(event);
+        }
+        self.app.on_tick();
+        self.screen();
     }
 
     /// Wait until the server has answered everything.

@@ -8,6 +8,10 @@
 //! After every reconnection a [`ServerMsg::Synced`] replaces the whole state.
 //! Conversations already loaded are kept but marked stale: they are completed,
 //! or replaced if too much happened meanwhile, when next looked at.
+//!
+//! A part of the state that was asked for may be older than what was heard while
+//! it was on its way: the server read it, then something happened, was told, and
+//! only then did the answer leave. See [`Model::expect`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,6 +30,10 @@ const TYPING: Duration = Duration::from_secs(6);
 
 /// Messages kept per conversation; older ones are fetched again when needed.
 const MAX_KEPT: usize = 2000;
+
+/// Events remembered while waiting for an answer: far more than there can be,
+/// unless the server never answers.
+const MAX_MEANWHILE: usize = 10_000;
 
 /// Something to do after a message from the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +176,29 @@ impl Chat {
         }
     }
 
+    /// Replace a message, if it is there.
+    fn change(&mut self, msg: ChatMessage) {
+        if let Ok(i) = self.index(msg.id) {
+            self.messages[i] = msg;
+        }
+    }
+
+    fn remove(&mut self, id: MessageId) {
+        if let Ok(i) = self.index(id) {
+            self.messages.remove(i);
+        }
+    }
+
+    /// Take in again what was said of a single message, here or elsewhere.
+    fn follow(&mut self, here: MessageTarget, event: &ServerMsg) {
+        match event {
+            ServerMsg::Message { msg } if msg.target == here => self.put(msg.clone()),
+            ServerMsg::MessageEdited { msg } => self.change(msg.clone()),
+            ServerMsg::MessageDeleted { message, .. } => self.remove(*message),
+            _ => {}
+        }
+    }
+
     /// Whether a message is older than all those loaded. They are numbered in the
     /// order they were sent.
     #[must_use]
@@ -194,7 +225,7 @@ impl Chat {
     }
 
     /// Take in a page of history: the latest one, or the one before what is
-    /// already there.
+    /// already there. `more` says whether there is anything before it.
     fn merge(&mut self, mut page: Vec<ChatMessage>, more: bool, latest: bool) {
         page.sort_by_key(|m| m.id);
         let (Some(first), Some(last)) = (page.first(), page.last()) else {
@@ -214,14 +245,146 @@ impl Chat {
         }
         // Within its range the page is the truth: what is not in it is gone.
         let (first, last) = (first.id, last.id);
-        let reaches_start = self.messages.first().is_none_or(|m| m.id >= first);
+        let reaches_start = self.messages.first().is_none_or(|m| m.id >= first) || !more;
         self.messages
-            .retain(|m| m.id < first || (!latest && m.id > last));
+            .retain(|m| (more && m.id < first) || (!latest && m.id > last));
         self.messages.extend(page);
         self.messages.sort_by_key(|m| m.id);
         if reaches_start {
             self.more = more;
         }
+    }
+}
+
+/// How far the user has read a conversation, and what is new in it.
+#[derive(Debug, Clone)]
+struct Reading {
+    /// As last counted by the server.
+    counted: ReadState,
+    /// What others were heard to say that is not read: each message, and whether it
+    /// mentions the user. Only the latest: nobody counts beyond
+    /// [`ReadState::UNREAD_CAP`].
+    heard: Vec<(MessageId, bool)>,
+}
+
+impl Reading {
+    fn new(counted: ReadState) -> Self {
+        Self {
+            counted,
+            heard: Vec::new(),
+        }
+    }
+
+    /// Take in another count, unless it is older than the one known: someone may be
+    /// reading on two devices at once.
+    fn recount(&mut self, state: ReadState) {
+        let age = |s: &ReadState| (s.last_read, s.counted_to);
+        if age(&state) >= age(&self.counted) {
+            self.counted = state;
+            self.heard.retain(|(id, _)| *id > state.last_read);
+        }
+    }
+
+    /// Someone else said something. Returns whether that is still to be read.
+    fn hear(&mut self, id: MessageId, mentions_me: bool) -> bool {
+        if id <= self.counted.last_read {
+            return false; // it was, on another device
+        }
+        if self.heard.iter().all(|(known, _)| *known != id) {
+            if self.heard.len() == ReadState::UNREAD_CAP as usize {
+                self.heard.remove(0);
+            }
+            self.heard.push((id, mentions_me));
+        }
+        true
+    }
+
+    /// A message now mentions the user, or not. `did` says whether it did before, if
+    /// that is known.
+    fn edited(&mut self, id: MessageId, did: Option<bool>, does: bool) {
+        let heard = self.heard.iter_mut().find(|(known, _)| *known == id);
+        let did = heard.map(|(_, m)| std::mem::replace(m, does)).or(did);
+        if self.was_counted(id) {
+            match (did, does) {
+                (Some(false), true) => self.counted.mentions += 1,
+                (Some(true), false) => self.counted.mentions = self.fewer_mentions(),
+                _ => {}
+            }
+        }
+    }
+
+    /// A message is gone. `did` says whether it mentioned the user, if that is known.
+    fn deleted(&mut self, id: MessageId, did: Option<bool>) {
+        let did = self.unheard(id).or(did);
+        if self.was_counted(id) && self.counted.unread < ReadState::UNREAD_CAP {
+            self.counted.unread = self.counted.unread.saturating_sub(1);
+            if did == Some(true) {
+                self.counted.mentions = self.fewer_mentions();
+            }
+        }
+    }
+
+    /// Forget a message heard. Returns whether it mentioned the user.
+    fn unheard(&mut self, id: MessageId) -> Option<bool> {
+        let i = self.heard.iter().position(|(known, _)| *known == id)?;
+        Some(self.heard.remove(i).1)
+    }
+
+    /// Whether a message was there, unread, when the server counted. Those of the
+    /// user are never unread: writing implies having read.
+    fn was_counted(&self, id: MessageId) -> bool {
+        self.counted.last_read < id && id <= self.counted.counted_to
+    }
+
+    fn fewer_mentions(&self) -> u32 {
+        self.counted.mentions.saturating_sub(1)
+    }
+
+    /// Messages to read, and how many of them mention the user.
+    fn unread(&self) -> (u32, u32) {
+        let total = |counted: u32, which: &dyn Fn(bool) -> bool| {
+            let heard = self.heard.iter().filter(|(_, m)| which(*m));
+            let (mut all, mut after) = (0, 0);
+            for (id, _) in heard {
+                all += 1;
+                after += u32::from(*id > self.counted.counted_to);
+            }
+            // Whatever the count, what was heard is there.
+            (counted + after).max(all).min(ReadState::UNREAD_CAP)
+        };
+        let unread = total(self.counted.unread, &|_| true);
+        let mentions = total(self.counted.mentions, &|mentions_me| mentions_me);
+        (unread, mentions.min(unread))
+    }
+}
+
+/// What was heard while parts of the state were on their way.
+#[derive(Debug, Clone, Default)]
+struct Meanwhile {
+    /// The requests for those parts, and how much of `heard` came before each.
+    asked: HashMap<u32, usize>,
+    /// Events, in order.
+    heard: Vec<ServerMsg>,
+    /// While an answer is being taken in: where what came since it was asked for
+    /// begins.
+    since: Option<usize>,
+}
+
+impl Meanwhile {
+    fn hear(&mut self, event: &ServerMsg) {
+        if self.asked.is_empty() || !is_news(event) {
+            return;
+        }
+        if self.heard.len() == MAX_MEANWHILE {
+            *self = Self::default();
+            return;
+        }
+        self.heard.push(event.clone());
+    }
+
+    /// What was heard since the answer being taken in was asked for.
+    fn since(&self) -> &[ServerMsg] {
+        self.since.map_or(&[], |from| &self.heard[from..])
     }
 }
 
@@ -253,8 +416,9 @@ pub struct Model {
     /// The conversation on screen, if the user went back in it: nothing of it is
     /// let go meanwhile.
     pub reviewing: Option<MessageTarget>,
-    reads: HashMap<MessageTarget, ReadState>,
+    reads: HashMap<MessageTarget, Reading>,
     typing: HashMap<MessageTarget, Vec<(UserId, Instant)>>,
+    meanwhile: Meanwhile,
     last_key: u64,
     /// The members of servers in order, once that was asked. Forgotten as soon as
     /// something else is said of people.
@@ -273,6 +437,27 @@ fn is_chatter(msg: &ServerMsg) -> bool {
             | ServerMsg::UserTyping { .. }
             | ServerMsg::VoiceState { .. }
             | ServerMsg::VoiceLeft { .. }
+    )
+}
+
+/// Whether this changes something an answer could describe as it was before.
+fn is_news(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::Message { .. }
+            | ServerMsg::MessageEdited { .. }
+            | ServerMsg::MessageDeleted { .. }
+            | ServerMsg::ReadUpdated { .. }
+            | ServerMsg::UserUpdated { .. }
+            | ServerMsg::Presence { .. }
+            | ServerMsg::DmOpened { .. }
+            | ServerMsg::DmRemoved { .. }
+            | ServerMsg::ServerCreated { .. }
+            | ServerMsg::JoinedServer { .. }
+            | ServerMsg::ServerRemoved { .. }
+            | ServerMsg::MemberJoined { .. }
+            | ServerMsg::MemberLeft { .. }
+            | ServerMsg::VoiceState { .. }
     )
 }
 
@@ -420,9 +605,7 @@ impl Model {
     /// Unread messages and mentions in a conversation.
     #[must_use]
     pub fn unread(&self, target: MessageTarget) -> (u32, u32) {
-        self.reads
-            .get(&target)
-            .map_or((0, 0), |r| (r.unread, r.mentions))
+        self.reads.get(&target).map_or((0, 0), Reading::unread)
     }
 
     /// Unread messages and mentions in a whole server.
@@ -438,7 +621,24 @@ impl Model {
     /// The last message read in a conversation.
     #[must_use]
     pub fn last_read(&self, target: MessageTarget) -> MessageId {
-        self.reads.get(&target).map_or(0, |r| r.last_read)
+        self.reads.get(&target).map_or(0, |r| r.counted.last_read)
+    }
+
+    /// The user sees the end of a conversation, and has read everything in it: if
+    /// something is still counted as unread, it is gone.
+    pub fn nothing_left(&mut self, target: MessageTarget) {
+        if let Some(reading) = self.reads.get_mut(&target) {
+            reading.counted.unread = 0;
+            reading.counted.mentions = 0;
+            reading.heard.clear();
+        }
+    }
+
+    fn reading_mut(&mut self, target: MessageTarget) -> &mut Reading {
+        let nothing = ReadState::read_to(target, 0);
+        self.reads
+            .entry(target)
+            .or_insert_with(|| Reading::new(nothing))
     }
 
     /// Who is typing in a conversation, `now`.
@@ -510,11 +710,49 @@ impl Model {
 
     // --- Taking in what the server says ----------------------------------
 
+    /// A part of the state was asked for, by this request: everything, a server,
+    /// or a page of a conversation. What is heard from now on may be missing from
+    /// the answer, and will be added to it.
+    pub fn expect(&mut self, request: u32) {
+        let before = self.meanwhile.heard.len();
+        self.meanwhile.asked.insert(request, before);
+    }
+
+    /// Nothing asked so far will be answered.
+    pub fn expect_nothing(&mut self) {
+        self.meanwhile = Meanwhile::default();
+    }
+
+    /// Take in the answer to a request.
+    pub fn apply_answer(&mut self, request: u32, msg: ServerMsg, now: Instant) -> Vec<Consequence> {
+        self.meanwhile.since = self.meanwhile.asked.remove(&request);
+        let out = self.apply(msg, now);
+        self.meanwhile.since = None;
+        if self.meanwhile.asked.is_empty() {
+            self.meanwhile.heard.clear();
+        }
+        out
+    }
+
+    /// The part of the state just taken in may be older than what was heard since
+    /// it was asked for: take that in again, on top of it.
+    fn catch_up(&mut self, now: Instant, concerned: impl Fn(&Self, &ServerMsg) -> bool) {
+        let heard = std::mem::take(&mut self.meanwhile.heard);
+        for event in &heard[self.meanwhile.since.unwrap_or(heard.len())..] {
+            if concerned(self, event) {
+                // What had to be done about it was, the first time.
+                let _ = self.apply(event.clone(), now);
+            }
+        }
+        self.meanwhile.heard = heard;
+    }
+
     /// Take in one message from the server.
     pub fn apply(&mut self, msg: ServerMsg, now: Instant) -> Vec<Consequence> {
         if !is_chatter(&msg) {
             self.order.get_mut().clear();
         }
+        self.meanwhile.hear(&msg);
         let mut out = Vec::new();
         match msg {
             ServerMsg::Synced {
@@ -550,7 +788,10 @@ impl Model {
                 }
                 self.dms = dms;
                 self.sort_dms();
-                self.reads = reads.into_iter().map(|r| (r.target, r)).collect();
+                self.reads = reads
+                    .into_iter()
+                    .map(|r| (r.target, Reading::new(r)))
+                    .collect();
                 self.online = online.into_iter().collect();
                 self.online.insert(self.my_id());
                 self.calls = calls
@@ -563,6 +804,7 @@ impl Model {
                 for chat in self.chats.values_mut() {
                     chat.stale = true;
                 }
+                self.catch_up(now, |_, _| true);
                 self.forget_lost_chats(&mut out);
             }
             ServerMsg::UserUpdated { user } => self.learn(&user),
@@ -575,12 +817,16 @@ impl Model {
                     Presence::Offline => self.online.remove(&user),
                 };
             }
-            ServerMsg::DmOpened { dm } => {
+            ServerMsg::DmOpened { mut dm } => {
                 for p in &dm.participants {
                     self.users.insert(p.id, p.clone());
                 }
                 match self.dms.iter_mut().find(|d| d.id == dm.id) {
-                    Some(known) => *known = dm,
+                    Some(known) => {
+                        // More may have been said since it was described.
+                        dm.last_activity_ms = dm.last_activity_ms.max(known.last_activity_ms);
+                        *known = dm;
+                    }
                     None => self.dms.push(dm),
                 }
                 self.sort_dms();
@@ -591,18 +837,8 @@ impl Model {
             }
 
             ServerMsg::Message { msg } => self.message(msg, &mut out),
-            ServerMsg::MessageEdited { msg } => {
-                if let Some(chat) = self.chats.get_mut(&msg.target) {
-                    if chat.get(msg.id).is_some() {
-                        chat.put(msg);
-                    }
-                }
-            }
-            ServerMsg::MessageDeleted { target, message } => {
-                if let Some(chat) = self.chats.get_mut(&target) {
-                    chat.messages.retain(|m| m.id != message);
-                }
-            }
+            ServerMsg::MessageEdited { msg } => self.edited(msg),
+            ServerMsg::MessageDeleted { target, message } => self.deleted(target, message),
             ServerMsg::HistoryPage {
                 target,
                 messages,
@@ -612,6 +848,9 @@ impl Model {
                 for user in authors {
                     self.users.insert(user.id, user);
                 }
+                if !self.knows(target) {
+                    return out; // it was left meanwhile
+                }
                 let me = self.my_id();
                 let chat = self.chats.entry(target).or_default();
                 let latest = !chat.loaded
@@ -620,6 +859,9 @@ impl Model {
                         chat.messages.first().is_some_and(|m| newest.id >= m.id)
                     });
                 chat.merge(messages, more, latest);
+                for event in self.meanwhile.since() {
+                    chat.follow(target, event);
+                }
                 chat.loaded = true;
                 if latest {
                     chat.stale = false;
@@ -632,9 +874,7 @@ impl Model {
                     }
                 }
             }
-            ServerMsg::ReadUpdated { state } => {
-                self.reads.insert(state.target, state);
-            }
+            ServerMsg::ReadUpdated { state } => self.reading_mut(state.target).recount(state),
             ServerMsg::UserTyping { target, user } => {
                 let typing = self.typing.entry(target).or_default();
                 typing.retain(|(u, since)| *u != user && now.duration_since(*since) < TYPING);
@@ -652,7 +892,21 @@ impl Model {
                 }
                 out.push(Consequence::Reload(id));
             }
-            ServerMsg::ServerState { state } => self.server_state(*state, &mut out),
+            ServerMsg::ServerState { state } => {
+                let id = state.server.id;
+                self.server_state(*state, &mut out);
+                self.catch_up(now, |known, event| match event {
+                    ServerMsg::ServerCreated { server } | ServerMsg::JoinedServer { server } => {
+                        server.id == id
+                    }
+                    ServerMsg::ServerRemoved { server, .. }
+                    | ServerMsg::MemberJoined { server, .. }
+                    | ServerMsg::MemberLeft { server, .. } => *server == id,
+                    ServerMsg::VoiceState { target, .. } => known.server_of(*target) == Some(id),
+                    ServerMsg::Presence { .. } | ServerMsg::UserUpdated { .. } => true,
+                    _ => false,
+                });
+            }
             ServerMsg::ServerChanged { server } => {
                 if self.guild(server).is_some() {
                     out.push(Consequence::Reload(server));
@@ -702,37 +956,26 @@ impl Model {
         }
         if let MessageTarget::Dm(id) = target {
             if let Some(dm) = self.dms.iter_mut().find(|d| d.id == id) {
-                dm.last_activity_ms = msg.created_unix_ms;
+                dm.last_activity_ms = dm.last_activity_ms.max(msg.created_unix_ms);
                 self.sort_dms();
             }
         }
-        let read = self.reads.entry(target).or_insert(ReadState {
-            target,
-            last_read: 0,
-            unread: 0,
-            mentions: 0,
-        });
         if msg.author == me {
-            // Writing implies having read.
-            read.last_read = read.last_read.max(msg.id);
-            read.unread = 0;
-            read.mentions = 0;
-        } else if self.reading == Some(target) {
-            out.push(Consequence::MarkRead(target, msg.id));
+            // Writing implies having read what came before.
+            let read = ReadState::read_to(target, msg.id);
+            self.reading_mut(target).recount(read);
         } else {
-            read.unread = (read.unread + 1).min(ReadState::UNREAD_CAP);
             let mentioned = self.mentions_me(&msg.body);
-            if mentioned {
-                if let Some(read) = self.reads.get_mut(&target) {
-                    read.mentions = (read.mentions + 1).min(ReadState::UNREAD_CAP);
+            if self.reading_mut(target).hear(msg.id, mentioned) {
+                if self.reading == Some(target) {
+                    out.push(Consequence::MarkRead(target, msg.id));
+                } else if mentioned || matches!(target, MessageTarget::Dm(_)) {
+                    out.push(Consequence::Alert(Alert::Message(msg.clone())));
                 }
-            }
-            if mentioned || matches!(target, MessageTarget::Dm(_)) {
-                out.push(Consequence::Alert(Alert::Message(msg.clone())));
             }
         }
         // A conversation never opened needs no copy; a stale one will be
-        // completed as a whole.
+        // completed as a whole, this message included.
         if let Some(chat) = self.chats.get_mut(&target) {
             if chat.loaded && !chat.stale {
                 chat.put(msg);
@@ -741,6 +984,40 @@ impl Model {
                 }
             }
         }
+    }
+
+    fn edited(&mut self, msg: ChatMessage) {
+        let (did, does) = (
+            self.mentioned_me(msg.target, msg.id),
+            self.mentions_me(&msg.body),
+        );
+        if let Some(reading) = self.reads.get_mut(&msg.target) {
+            reading.edited(msg.id, did, does);
+        }
+        if let Some(chat) = self.chats.get_mut(&msg.target) {
+            chat.change(msg);
+        }
+    }
+
+    fn deleted(&mut self, target: MessageTarget, id: MessageId) {
+        let did = self.mentioned_me(target, id);
+        if let Some(reading) = self.reads.get_mut(&target) {
+            if self.meanwhile.since.is_none() {
+                reading.deleted(id, did);
+            } else {
+                // Most probably the count just received was made without it.
+                reading.unheard(id);
+            }
+        }
+        if let Some(chat) = self.chats.get_mut(&target) {
+            chat.remove(id);
+        }
+    }
+
+    /// Whether a message mentions the user, if it is known.
+    fn mentioned_me(&self, target: MessageTarget, id: MessageId) -> Option<bool> {
+        let msg = self.chats.get(&target)?.get(id)?;
+        Some(self.mentions_me(&msg.body))
     }
 
     fn server_state(&mut self, s: ServerSnapshot, out: &mut Vec<Consequence>) {
@@ -925,6 +1202,7 @@ mod tests {
                 last_read: 3,
                 unread: 2,
                 mentions: 1,
+                counted_to: 8,
             }],
             online: vec![2],
             calls: vec![],
@@ -953,6 +1231,15 @@ mod tests {
             }],
             online: vec![],
             calls: vec![],
+        }
+    }
+
+    fn talking(user: UserId) -> VoiceParticipant {
+        VoiceParticipant {
+            user,
+            muted: false,
+            camera: false,
+            screen: false,
         }
     }
 
@@ -1028,13 +1315,8 @@ mod tests {
             },
         );
         assert_eq!(out, [Consequence::MarkRead(DM, 12)]);
-        assert_eq!(m.unread(DM), (2, 1), "until the server confirms");
-        let state = ReadState {
-            target: DM,
-            last_read: 12,
-            unread: 0,
-            mentions: 0,
-        };
+        assert_eq!(m.unread(DM), (3, 2), "until that is done");
+        let state = ReadState::read_to(DM, 12);
         apply(&mut m, ServerMsg::ReadUpdated { state });
         assert_eq!((m.unread(DM), m.last_read(DM)), ((0, 0), 12));
     }
@@ -1057,6 +1339,10 @@ mod tests {
         assert!(!m.chats[&DM].more, "that was the beginning");
         apply(&mut m, page(DM, std::iter::empty(), false));
         assert_eq!(ids(&m, DM).len(), 31, "an empty older page changes nothing");
+        // Its first messages are deleted during a break.
+        apply(&mut m, synced());
+        apply(&mut m, page(DM, 3..=33, false));
+        assert_eq!(ids(&m, DM), (3..=33).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1102,6 +1388,227 @@ mod tests {
         assert_eq!(ids(&m, DM), expected);
         apply(&mut m, page(DM, 91..=100, true));
         assert_eq!(ids(&m, DM), (91..=100).collect::<Vec<_>>());
+    }
+
+    /// The server read a page, then a message came and was told, and only then did
+    /// the page leave.
+    #[test]
+    fn what_is_said_while_a_page_is_on_its_way_is_not_lost() {
+        let mut m = model();
+        let said = |id, target| ServerMsg::Message {
+            msg: msg(id, target, 2, "…"),
+        };
+        let answer = |m: &mut Model, request, msg| m.apply_answer(request, msg, Instant::now());
+
+        // A conversation opened for the first time. What was said before it was asked
+        // for is in the page.
+        apply(&mut m, said(30, DM));
+        m.expect(1);
+        apply(&mut m, said(31, DM));
+        apply(&mut m, said(32, CHANNEL));
+        answer(&mut m, 1, page(DM, 21..=30, true));
+        assert_eq!(ids(&m, DM), (21..=31).collect::<Vec<_>>());
+
+        // One found again after a break: the page still has what was deleted, and
+        // what was corrected as it was.
+        apply(&mut m, synced());
+        m.expect(2);
+        apply(&mut m, said(33, DM));
+        let mut corrected = msg(30, DM, 2, "corrigé");
+        corrected.edited_unix_ms = Some(1);
+        apply(&mut m, ServerMsg::MessageEdited { msg: corrected });
+        let gone = ServerMsg::MessageDeleted {
+            target: DM,
+            message: 29,
+        };
+        apply(&mut m, gone);
+        m.reading = Some(DM);
+        let to_do = answer(&mut m, 2, page(DM, 22..=31, true));
+        let expected: Vec<u64> = (21..=33).filter(|i| ![29, 32].contains(i)).collect();
+        assert_eq!(ids(&m, DM), expected);
+        assert_eq!(m.chats[&DM].get(30).unwrap().body, "corrigé");
+        assert_eq!(to_do, [Consequence::MarkRead(DM, 33)], "seen at last");
+
+        // An older page, while one of its messages goes.
+        m.expect(3);
+        let gone = ServerMsg::MessageDeleted {
+            target: DM,
+            message: 15,
+        };
+        apply(&mut m, gone);
+        answer(&mut m, 3, page(DM, 11..=20, false));
+        assert_eq!(m.chats[&DM].messages[0].id, 11);
+        assert!(m.chats[&DM].get(15).is_none());
+
+        // Nothing is remembered once everything has been answered, or never will be.
+        assert!(m.meanwhile.heard.is_empty());
+        m.expect(4);
+        apply(&mut m, said(40, DM));
+        m.expect_nothing();
+        assert!(m.meanwhile.heard.is_empty());
+        // A conversation left meanwhile does not come back with its page.
+        m.expect(5);
+        apply(&mut m, ServerMsg::DmRemoved { dm: 1 });
+        assert!(answer(&mut m, 5, page(DM, 1..=9, false)).is_empty());
+        assert!(!m.chats.contains_key(&DM));
+    }
+
+    #[test]
+    fn an_answer_does_not_undo_what_was_heard_since_it_was_asked_for() {
+        const VOICE: MessageTarget = MessageTarget::Channel(51);
+        let mut m = model();
+        let answer = |m: &mut Model, request, msg| m.apply_answer(request, msg, Instant::now());
+        let call = |users: &[u64]| ServerMsg::VoiceState {
+            target: VOICE,
+            participants: users.iter().map(|u| talking(*u)).collect(),
+        };
+        let mut before = snapshot();
+        before.channels.push(Channel {
+            id: 51,
+            kind: ChannelKind::Voice,
+            ..before.channels[0].clone()
+        });
+        before
+            .channel_permissions
+            .push(Permissions::default_everyone());
+        before.online = vec![2];
+        before.calls = vec![CallInfo {
+            target: VOICE,
+            participants: vec![talking(2)],
+        }];
+        apply(&mut m, state(before.clone()));
+        assert_eq!(m.calls[&VOICE].len(), 1);
+
+        // Bob hangs up and goes; Chloé comes in. The description was read before.
+        m.expect(1);
+        apply(&mut m, call(&[]));
+        let offline = ServerMsg::Presence {
+            user: 2,
+            presence: Presence::Offline,
+        };
+        apply(&mut m, offline);
+        let chloe = Member {
+            user: user(3, "chloe"),
+            nickname: None,
+            roles: vec![],
+        };
+        let joined = ServerMsg::MemberJoined {
+            server: 5,
+            member: chloe,
+        };
+        apply(&mut m, joined);
+        answer(&mut m, 1, state(before.clone()));
+        assert!(!m.calls.contains_key(&VOICE), "no ghost in the call");
+        assert!(!m.online.contains(&2));
+        assert!(m.details(5).unwrap().member(3).is_some());
+
+        // Removed from it: a late description does not bring it back.
+        m.expect(2);
+        let removed = ServerMsg::ServerRemoved {
+            server: 5,
+            reason: RemovalReason::Kicked,
+        };
+        assert_eq!(apply(&mut m, removed).len(), 1, "told once");
+        assert!(answer(&mut m, 2, state(before)).is_empty());
+        assert!(m.guild(5).is_none());
+
+        // The same for everything at once.
+        m.expect(3);
+        apply(&mut m, ServerMsg::DmRemoved { dm: 1 });
+        answer(&mut m, 3, synced());
+        assert!(m.dm(1).is_none() && m.guild(5).is_some());
+    }
+
+    #[test]
+    fn what_is_unread_is_counted_right_whatever_comes_first() {
+        let mut m = model();
+        let said = |id| ServerMsg::Message {
+            msg: msg(id, DM, 2, if id % 2 == 0 { "@alice" } else { "…" }),
+        };
+        let count = |last_read, unread, mentions, counted_to| ServerMsg::ReadUpdated {
+            state: ReadState {
+                target: DM,
+                last_read,
+                unread,
+                mentions,
+                counted_to,
+            },
+        };
+        apply(&mut m, count(9, 0, 0, 9));
+        // The server counted before the tenth, which is heard of first.
+        apply(&mut m, said(10));
+        apply(&mut m, count(9, 0, 0, 9));
+        assert_eq!(m.unread(DM), (1, 1));
+        // It counted the eleventh, which is heard of afterwards.
+        apply(&mut m, count(10, 1, 0, 11));
+        apply(&mut m, said(11));
+        assert_eq!(m.unread(DM), (1, 0));
+        // Two devices read: what the slower one had read comes last.
+        apply(&mut m, count(11, 0, 0, 11));
+        apply(&mut m, count(10, 1, 0, 11));
+        assert_eq!((m.unread(DM), m.last_read(DM)), ((0, 0), 11));
+        // The thirteenth is read before the twelfth is heard of.
+        apply(&mut m, count(13, 0, 0, 13));
+        assert!(apply(&mut m, said(12)).is_empty(), "no alert either");
+        assert_eq!(m.unread(DM), (0, 0));
+        // One's own message, sent from another device, was sent before this one.
+        apply(&mut m, said(15));
+        let mine = msg(14, DM, 1, "…");
+        apply(&mut m, ServerMsg::Message { msg: mine });
+        assert_eq!((m.unread(DM), m.last_read(DM)), ((1, 0), 14));
+
+        // Nobody counts beyond "99+", and what is read leaves the count all the same.
+        for id in 16..=300 {
+            apply(&mut m, said(id));
+        }
+        assert_eq!(m.unread(DM), (100, 50));
+        apply(&mut m, count(290, 10, 5, 300));
+        assert_eq!(m.unread(DM), (10, 5));
+    }
+
+    #[test]
+    fn what_is_deleted_or_changed_before_being_read_leaves_the_count() {
+        let mut m = model();
+        let said = |id, body: &str| ServerMsg::Message {
+            msg: msg(id, DM, 2, body),
+        };
+        let gone = |message| ServerMsg::MessageDeleted {
+            target: DM,
+            message,
+        };
+        let edited = |id, body: &str| ServerMsg::MessageEdited {
+            msg: msg(id, DM, 2, body),
+        };
+        // Two were there before the program started, one of which for the user.
+        assert_eq!(m.unread(DM), (2, 1));
+        apply(&mut m, said(9, "@alice"));
+        apply(&mut m, edited(9, "rien"));
+        assert_eq!(m.unread(DM), (3, 1));
+        apply(&mut m, edited(9, "si, @alice"));
+        assert_eq!(m.unread(DM), (3, 2));
+        apply(&mut m, gone(9));
+        assert_eq!(m.unread(DM), (2, 1));
+        apply(&mut m, gone(2));
+        assert_eq!(m.unread(DM), (2, 1), "it was read");
+        // What is counted without having been heard.
+        apply(&mut m, gone(5));
+        assert_eq!(m.unread(DM), (1, 1), "whom it was for is not known");
+        apply(&mut m, gone(6));
+        assert_eq!(m.unread(DM), (0, 0));
+
+        // The same where the messages are known.
+        apply(&mut m, synced());
+        apply(&mut m, page(DM, 1..=8, false));
+        apply(&mut m, edited(7, "@alice"));
+        assert_eq!(m.unread(DM), (2, 2));
+        apply(&mut m, gone(7));
+        assert_eq!(m.unread(DM), (1, 1));
+
+        // A count that includes something gone does not outlive a look at the end.
+        m.nothing_left(DM);
+        assert_eq!(m.unread(DM), (0, 0));
+        apply(&mut m, said(8, "arrivé après avoir été compté"));
+        assert_eq!(m.unread(DM), (1, 0));
     }
 
     #[test]
@@ -1197,15 +1704,7 @@ mod tests {
         let mut m = model();
         let call = |users: &[u64]| ServerMsg::VoiceState {
             target: DM,
-            participants: users
-                .iter()
-                .map(|u| VoiceParticipant {
-                    user: *u,
-                    muted: false,
-                    camera: false,
-                    screen: false,
-                })
-                .collect(),
+            participants: users.iter().map(|u| talking(*u)).collect(),
         };
         assert_eq!(
             apply(&mut m, call(&[2])),

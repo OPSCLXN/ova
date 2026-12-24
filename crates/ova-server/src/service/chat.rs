@@ -11,6 +11,7 @@ use ova_proto::{
 use super::{fail, limited, Caller, ConnFiles, Fail, Reply, Service};
 use crate::access::GuildAccess;
 use crate::db::{AddToGroup, NewMessage};
+use crate::hub::ConnId;
 use crate::now_ms;
 use crate::text::{clean_body, clean_file_name, clean_line};
 
@@ -138,11 +139,19 @@ impl Service {
         limited(self.limits.searches.take(&me.user))?;
         let dm = self.db.open_dm_1to1(me.user, user).await?;
         // The other person hears of it with the first message.
-        let msg = ServerMsg::DmOpened {
-            dm: self.summary(dm).await?,
-        };
-        self.hub.push([me.user], Some(me.conn), msg.clone());
+        let reply = self.show_dm(dm, Some(&[me.user]), Some(me.conn)).await;
         self.tell_who_is_online(me.user, &[user]);
+        reply
+    }
+
+    /// Tell `people`, or else everyone in it, what a conversation now looks like.
+    async fn show_dm(&self, dm: DmId, people: Option<&[UserId]>, except: Option<ConnId>) -> Reply {
+        let _turn = self.describing.lock().await;
+        let dm = self.summary(dm).await?;
+        let everyone: Vec<UserId> = dm.participants.iter().map(|p| p.id).collect();
+        let people = people.unwrap_or(&everyone).iter().copied();
+        let msg = ServerMsg::DmOpened { dm };
+        self.hub.push(people, except, msg.clone());
         Ok(msg)
     }
 
@@ -170,20 +179,11 @@ impl Service {
             .db
             .create_group_dm(me.user, name, people.clone())
             .await?;
-        let reply = self.announce_dm(me, dm).await;
+        let reply = self.show_dm(dm, None, Some(me.conn)).await;
         for user in &people {
             self.tell_who_is_online(*user, &people);
         }
         reply
-    }
-
-    /// Tell every participant what a conversation now looks like.
-    async fn announce_dm(&self, me: Caller, dm: DmId) -> Reply {
-        let dm = self.summary(dm).await?;
-        let people: Vec<UserId> = dm.participants.iter().map(|p| p.id).collect();
-        let msg = ServerMsg::DmOpened { dm };
-        self.hub.push(people, Some(me.conn), msg.clone());
-        Ok(msg)
     }
 
     pub(super) async fn rename_group(&self, me: Caller, dm: DmId, name: Option<String>) -> Reply {
@@ -195,7 +195,7 @@ impl Service {
                 "cette conversation n'a pas de nom",
             ));
         }
-        self.announce_dm(me, dm).await
+        self.show_dm(dm, None, Some(me.conn)).await
     }
 
     pub(super) async fn add_to_group(&self, me: Caller, dm: DmId, user: UserId) -> Reply {
@@ -217,7 +217,7 @@ impl Service {
                 ))
             }
         }
-        let reply = self.announce_dm(me, dm).await;
+        let reply = self.show_dm(dm, None, Some(me.conn)).await;
         if !self.calls.participants(target).is_empty() {
             self.announce_call(target).await;
         }
@@ -227,28 +227,17 @@ impl Service {
 
     /// Tell `user` and `others`, who now know each other, who is online.
     pub(super) fn introduce(&self, user: UserId, others: &[UserId]) {
-        let online = ova_proto::Presence::Online;
         if self.hub.is_online(user) {
-            let msg = ServerMsg::Presence {
-                user,
-                presence: online,
-            };
-            let others = others.iter().copied().filter(|o| *o != user);
-            self.hub.push(others, None, msg);
+            self.tell_presence(others.iter().copied().filter(|o| *o != user), user);
         }
         self.tell_who_is_online(user, others);
     }
 
     /// Tell `user` who among `others` is online.
     fn tell_who_is_online(&self, user: UserId, others: &[UserId]) {
-        let online = ova_proto::Presence::Online;
         for other in self.hub.online_among(others.iter().copied()) {
             if other != user {
-                let msg = ServerMsg::Presence {
-                    user: other,
-                    presence: online,
-                };
-                self.hub.push([user], None, msg);
+                self.tell_presence([user], other);
             }
         }
     }
@@ -265,10 +254,8 @@ impl Service {
         self.evict(target, me.user).await;
         let gone = ServerMsg::DmRemoved { dm };
         self.hub.push([me.user], Some(me.conn), gone.clone());
-        if let Some(dm) = self.db.dm_summary(dm).await? {
-            let people: Vec<UserId> = dm.participants.iter().map(|p| p.id).collect();
-            self.hub.push(people, None, ServerMsg::DmOpened { dm });
-        }
+        // The last to leave takes it along.
+        let _ = self.show_dm(dm, None, None).await;
         Ok(gone)
     }
 
@@ -338,15 +325,9 @@ impl Service {
         let target = MessageTarget::Dm(dm);
         let (earlier, _, _) = self.db.history(target, Some(first), 1).await?;
         if earlier.is_empty() {
-            let dm = self.summary(dm).await?;
-            let others: Vec<UserId> = dm
-                .participants
-                .iter()
-                .map(|p| p.id)
-                .filter(|p| *p != me.user)
-                .collect();
-            self.hub
-                .push(others.clone(), None, ServerMsg::DmOpened { dm });
+            let mut others = self.db.dm_participants(dm).await?;
+            others.retain(|p| *p != me.user);
+            self.show_dm(dm, Some(&others), None).await?;
             self.introduce(me.user, &others);
         }
         Ok(())
@@ -434,14 +415,42 @@ impl Service {
         }
         limited(self.limits.messages.take(&me.user))?;
         let mentions = mentions(&body, MAX_MENTIONS);
-        let msg = self
+        let (msg, concerned) = self
             .db
             .edit_message(message, body, mentions, now_ms())
             .await?
             .ok_or_else(unknown_message)?;
         let msg = ServerMsg::MessageEdited { msg };
         self.hub.push(place.audience(), Some(me.conn), msg.clone());
+        self.recount(old.target, message, &place, concerned).await;
         Ok(msg)
+    }
+
+    /// Tell those among `concerned` who had not read a message what they have left to
+    /// read, now that it mentions them, or no longer does. Their devices may not have
+    /// it: they could not tell by themselves.
+    async fn recount(
+        &self,
+        target: MessageTarget,
+        message: MessageId,
+        place: &Place,
+        concerned: Vec<UserId>,
+    ) {
+        if concerned.is_empty() {
+            return;
+        }
+        // One may mention people who are not there: they must not hear of it.
+        let there = place.audience();
+        let concerned = concerned.into_iter().filter(|u| there.contains(u));
+        for user in self.hub.online_among(concerned) {
+            let states = self.db.read_states(user, vec![target]).await;
+            for state in states.unwrap_or_default() {
+                if state.last_read < message {
+                    self.hub
+                        .push([user], None, ServerMsg::ReadUpdated { state });
+                }
+            }
+        }
     }
 
     pub(super) async fn delete_message(&self, me: Caller, message: MessageId) -> Reply {
@@ -456,14 +465,14 @@ impl Service {
                 ));
             }
         }
-        if !self.db.delete_message(message).await? {
-            return Err(unknown_message());
-        }
+        let deleted = self.db.delete_message(message).await?;
+        let mentioned = deleted.ok_or_else(unknown_message)?;
         let msg = ServerMsg::MessageDeleted {
             target: old.target,
             message,
         };
         self.hub.push(place.audience(), Some(me.conn), msg.clone());
+        self.recount(old.target, message, &place, mentioned).await;
         Ok(msg)
     }
 

@@ -381,11 +381,26 @@ pub struct ReadState {
     pub unread: u32,
     /// How many of those mention the reader.
     pub mentions: u32,
+    /// The last message sent on the server, anywhere, when they were counted. Later
+    /// ones may be heard of first: they are to be added.
+    pub counted_to: MessageId,
 }
 
 impl ReadState {
     /// Counting stops here; clients show it as "99+".
     pub const UNREAD_CAP: u32 = 100;
+
+    /// Everything read up to this message, and nothing known of what follows.
+    #[must_use]
+    pub fn read_to(target: MessageTarget, message: MessageId) -> Self {
+        Self {
+            target,
+            last_read: message,
+            unread: 0,
+            mentions: 0,
+            counted_to: message,
+        }
+    }
 }
 
 /// An ongoing call and who is in it.

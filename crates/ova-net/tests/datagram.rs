@@ -91,7 +91,7 @@ async fn voices_overtake_waiting_video() {
     let (mut pictures, mut heard) = (0, Vec::new());
     while pictures < PICTURE * 9 / 10 {
         let next = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(40),
             server_conn.recv_datagram(),
         );
         let datagram = next.await.expect("the video keeps coming").unwrap();

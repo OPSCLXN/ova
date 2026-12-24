@@ -514,6 +514,12 @@ impl App {
         std::mem::take(&mut self.effects)
     }
 
+    /// What is known of the server, as it was last heard.
+    #[must_use]
+    pub fn known(&self) -> &Model {
+        &self.model
+    }
+
     /// Whether answers are still awaited from the server.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
@@ -681,8 +687,13 @@ impl App {
         let chat = self.model.chats.get(&target);
         let last = chat.filter(|c| c.loaded).and_then(|c| c.messages.last());
         let last = last.map_or(0, |m| m.id);
-        if last > self.model.last_read(target) && self.model.unread(target).0 > 0 {
+        if self.model.unread(target).0 == 0 {
+            return;
+        }
+        if last > self.model.last_read(target) {
             self.mark_read(target, last);
+        } else if chat.is_some_and(|c| c.loaded && !c.stale) {
+            self.model.nothing_left(target);
         }
     }
 
@@ -690,9 +701,16 @@ impl App {
 
     /// Ask the server for something; `then` deals with the answer.
     fn ask(&mut self, msg: ClientMsg, then: impl FnOnce(&mut App, Answer) + 'static) {
+        let for_state = matches!(
+            msg,
+            ClientMsg::Sync | ClientMsg::OpenServer { .. } | ClientMsg::History { .. }
+        );
         let sent = self.link.as_ref().and_then(|l| l.remote.send(msg));
         match sent {
             Some(id) => {
+                if for_state {
+                    self.model.expect(id);
+                }
                 self.pending.insert(id, Box::new(then));
             }
             None => then(self, Err(Refusal::lost())),
@@ -712,22 +730,23 @@ impl App {
         let Some(then) = self.pending.remove(&id) else {
             return; // it concerned another session
         };
+        self.call_event(&msg);
+        let consequences = self.model.apply_answer(id, msg.clone(), Instant::now());
+        self.deal_with(consequences);
         let answer = match msg {
             ServerMsg::Error { code, detail } => Err(Refusal {
                 code: Some(code),
                 text: detail,
                 lost: false,
             }),
-            msg => {
-                self.take_in(msg.clone());
-                Ok(msg)
-            }
+            msg => Ok(msg),
         };
         then(self, answer);
     }
 
     /// The connection is lost, and all answers with it.
     fn fail_pending(&mut self) {
+        self.model.expect_nothing();
         let mut pending: Vec<_> = self.pending.drain().collect();
         pending.sort_by_key(|(id, _)| *id);
         for (_, then) in pending {
@@ -740,7 +759,12 @@ impl App {
     /// Take in something the server says.
     fn take_in(&mut self, msg: ServerMsg) {
         self.call_event(&msg);
-        for consequence in self.model.apply(msg, Instant::now()) {
+        let consequences = self.model.apply(msg, Instant::now());
+        self.deal_with(consequences);
+    }
+
+    fn deal_with(&mut self, consequences: Vec<Consequence>) {
+        for consequence in consequences {
             match consequence {
                 Consequence::Reload(server) => self.reload(server),
                 Consequence::MarkRead(target, id) => self.mark_read(target, id),
@@ -766,19 +790,8 @@ impl App {
     }
 
     fn mark_read(&mut self, target: MessageTarget, up_to: MessageId) {
-        let me = self.model.my_id();
         // As if it were done: the server only confirms.
-        let chat = self.model.chats.get(&target);
-        let after = chat.map_or(0, |c| {
-            let newer = c.messages.iter().rev().take_while(|m| m.id > up_to);
-            newer.filter(|m| m.author != me).count() as u32
-        });
-        let state = ReadState {
-            target,
-            last_read: up_to,
-            unread: after,
-            mentions: 0,
-        };
+        let state = ReadState::read_to(target, up_to);
         self.model
             .apply(ServerMsg::ReadUpdated { state }, Instant::now());
         self.quiet(ClientMsg::MarkRead { target, up_to });

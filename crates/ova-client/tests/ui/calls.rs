@@ -1,8 +1,8 @@
 //! Calls: ringing, talking, being heard or not.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::people::{Person, TestServer};
+use crate::people::{Person, TestServer, SOON};
 use crate::talk::write_to;
 
 /// Loudness from which someone is heard.
@@ -14,7 +14,7 @@ pub async fn until(
     what: &str,
     wanted: impl Fn(&mut [&mut Person]) -> bool,
 ) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + SOON;
     while !wanted(people) {
         if Instant::now() > end {
             let screens: Vec<String> = people.iter_mut().map(|p| p.screen()).collect();

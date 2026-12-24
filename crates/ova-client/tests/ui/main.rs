@@ -15,5 +15,6 @@ mod playing;
 mod preferences;
 mod servers;
 mod sound;
+mod storm;
 mod talk;
 mod updating;
