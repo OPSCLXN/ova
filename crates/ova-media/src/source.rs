@@ -16,6 +16,9 @@ pub enum MediaError {
     /// The container or stream is malformed or unsupported.
     #[error("{0}")]
     Decode(String),
+    /// A microphone, speakers, a camera or a screen cannot be used.
+    #[error("{0}")]
+    Device(String),
     /// Underlying I/O failure.
     #[error("lecture impossible : {0}")]
     Io(#[from] std::io::Error),

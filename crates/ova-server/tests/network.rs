@@ -269,6 +269,7 @@ async fn sound_travels_through_the_server() {
         seq: 7,
         timestamp: 960,
         marker: true,
+        last: false,
         payload: vec![42; 120],
     };
     // Datagrams may be lost, even here: send a few.

@@ -24,35 +24,33 @@
 //! feature-gated [`FrameSource`] backends. `unsafe` is permitted in this crate
 //! for FFI, but only under the backend features that need it; the pure-Rust core
 //! forbids it.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-mod audio;
 mod clock;
 mod fragment;
 mod frame;
 mod gifsrc;
-mod jitter;
 mod packet;
 mod picture;
 mod player;
+mod resample;
+pub mod sound;
 mod source;
 mod video;
-mod voice;
+pub mod voice;
 
-pub use audio::{AudioClock, AudioRing};
-pub use clock::PlaybackClock;
+pub use clock::{AudioClock, PlaybackClock};
 pub use fragment::{
     CompletedFrame, ReassemblyStats, VideoPacketizer, VideoReassembler, MAX_FRAGMENTS,
 };
 pub use frame::Frame;
 pub use gifsrc::GifSource;
-pub use jitter::{JitterBuffer, JitterStats, Playout};
 pub use packet::{
     split_sender, stamp_sender, MediaPacket, MediaStream, MAX_MEDIA_PACKET, MEDIA_HEADER_LEN,
     SENDER_LEN,
 };
 pub use picture::{Picture, Still};
 pub use player::{Player, PlayerStats};
+pub use resample::Resampler;
 pub use source::{FrameList, FrameSource, MediaError, VideoInfo};
 pub use video::{RawVideoCodec, VideoCodec};
-pub use voice::{PassthroughCodec, VoiceCodec};

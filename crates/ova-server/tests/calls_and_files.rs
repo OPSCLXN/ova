@@ -21,6 +21,7 @@ fn audio() -> Vec<u8> {
         seq: 1,
         timestamp: 0,
         marker: false,
+        last: false,
         payload: vec![1; 40],
     }
     .encode()

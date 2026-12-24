@@ -6,6 +6,8 @@
 //! reading the real clock itself, so the whole pipeline is testable with
 //! synthetic time.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A clock that advances media time while playing, scaled by `speed`.
@@ -96,6 +98,47 @@ impl PlaybackClock {
         } else {
             f64::MIN_POSITIVE
         };
+    }
+}
+
+/// A sample-accurate playback clock, shareable between the audio sink (which
+/// advances it as it consumes samples) and the [`crate::Player`] (which reads it
+/// as the A/V-sync master). Cheap to clone — all state is shared.
+#[derive(Debug, Clone)]
+pub struct AudioClock {
+    frames_played: Arc<AtomicU64>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioClock {
+    /// A clock for a stream of `sample_rate` Hz and `channels` interleaved
+    /// channels (both clamped to >= 1).
+    #[must_use]
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        Self {
+            frames_played: Arc::new(AtomicU64::new(0)),
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+        }
+    }
+
+    /// Record that `samples` interleaved samples were played by the sink.
+    pub fn add_samples(&self, samples: u64) {
+        let frames = samples / u64::from(self.channels);
+        self.frames_played.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// Record that `frames` per-channel frames were played.
+    pub fn add_frames(&self, frames: u64) {
+        self.frames_played.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// The media time corresponding to how much audio has been played.
+    #[must_use]
+    pub fn media_time(&self) -> Duration {
+        let frames = self.frames_played.load(Ordering::Relaxed);
+        Duration::from_nanos(frames * 1_000_000_000 / u64::from(self.sample_rate))
     }
 }
 

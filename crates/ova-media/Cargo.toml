@@ -10,17 +10,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = []
-# The FFmpeg video backend (demux/decode of real video files). Off by default:
-# it links the system FFmpeg libraries, which are not required to build or test
-# the playback pipeline or the pure-Rust GIF backend. See ADR-0028.
-ffmpeg = []
-
 [dependencies]
 thiserror.workspace = true
 gif.workspace = true
 image.workspace = true
+opus-pure.workspace = true
+sonora.workspace = true
+nnnoiseless.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-executor.workspace = true
+libc.workspace = true
+pulseaudio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cpal.workspace = true
 
 [dev-dependencies]
 # The DoD integration test encodes a GIF in-memory to feed the real decoder.

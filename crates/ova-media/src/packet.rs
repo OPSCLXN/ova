@@ -10,9 +10,10 @@
 //! ```
 //!
 //! `seq` increments per packet (wraps at 2^16) and drives reordering/loss
-//! detection in the [`crate::JitterBuffer`]; `timestamp` is a media-clock stamp
-//! (e.g. 48 kHz samples) for playout; `marker` flags the first packet of a talk
-//! spurt (or a video keyframe).
+//! detection; `timestamp` is when it was captured, on the sender's clock (48 kHz
+//! for voices, 90 kHz for video); `marker` flags the beginning of a sentence, or
+//! a video keyframe; `last` flags the end of a sentence, after which nothing is
+//! missing until the next one.
 //!
 //! # Who is speaking
 //!
@@ -70,8 +71,11 @@ pub const SENDER_LEN: usize = 8;
 /// forwarded, whatever the receiver's network.
 pub const MAX_MEDIA_PACKET: usize = 1100;
 
-/// `flags` bit: first packet of a talk spurt / keyframe.
+/// `flags` bit: beginning of a sentence / keyframe.
 const FLAG_MARKER: u8 = 0b0000_0001;
+
+/// `flags` bit: end of a sentence.
+const FLAG_LAST: u8 = 0b0000_0010;
 
 /// A parsed media packet (header + opaque payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +86,10 @@ pub struct MediaPacket {
     pub seq: u16,
     /// Media-clock timestamp (codec sample units).
     pub timestamp: u32,
-    /// Talk-spurt start / keyframe marker.
+    /// Beginning of a sentence / keyframe.
     pub marker: bool,
+    /// End of a sentence: no packet follows until the next one.
+    pub last: bool,
     /// Opaque encoded payload.
     pub payload: Vec<u8>,
 }
@@ -97,6 +103,7 @@ impl MediaPacket {
             seq,
             timestamp,
             marker,
+            last: false,
             payload,
         }
     }
@@ -106,7 +113,8 @@ impl MediaPacket {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MEDIA_HEADER_LEN + self.payload.len());
         out.push(self.stream.to_byte());
-        out.push(if self.marker { FLAG_MARKER } else { 0 });
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        out.push(flag(self.marker, FLAG_MARKER) | flag(self.last, FLAG_LAST));
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.timestamp.to_be_bytes());
         out.extend_from_slice(&self.payload);
@@ -129,6 +137,7 @@ impl MediaPacket {
         }
         let stream = MediaStream::from_byte(bytes[0]);
         let marker = bytes[1] & FLAG_MARKER != 0;
+        let last = bytes[1] & FLAG_LAST != 0;
         let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
         let timestamp = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         Some(Self {
@@ -136,6 +145,7 @@ impl MediaPacket {
             seq,
             timestamp,
             marker,
+            last,
             payload: bytes[MEDIA_HEADER_LEN..].to_vec(),
         })
     }
@@ -182,11 +192,12 @@ mod tests {
                 seq: 65_535,
                 timestamp: u32::MAX,
                 marker: false,
+                last: true,
                 payload: vec![],
             };
             let back = MediaPacket::decode(&p.encode()).unwrap();
             assert_eq!(back, p);
-            assert!(!back.marker);
+            assert!(!back.marker && back.last);
         }
     }
 

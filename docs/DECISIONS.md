@@ -235,3 +235,18 @@
 - **Décision (livré) :** profil `release` déjà en place (M0) — `lto="thin"`, `codegen-units=1`, `panic="abort"`, `strip=true` → un **binaire unique** par crate bin (`ova`, `ova-server`), statique côté SQLite (bundled) et TLS (ring, pas de toolchain C requis). Cibles visées : `x86_64-unknown-linux-musl` (binaire Linux autoportant) et `x86_64-pc-windows-msvc` (§16). Docs utilisateur : `docs/CONFIG.md`.
 - **Décision (différé, avec raison) :** l'**auto-update n'est PAS implémenté**. Un updater télécharge et exécute du code : il **doit** vérifier une **signature** sur un canal de confiance (clé publique embarquée, artefacts signés, anti-rollback). C'est de la sécurité — donc hors du « droit de déviation » (§0) et à ne jamais bâcler. Le livrer sans infrastructure de signature serait une faille ; on l'ajoutera quand la chaîne de release signée existera. En attendant : mise à jour par remplacement manuel du binaire.
 - **Portée :** aucune incidence crypto/vie privée. Le choix de différer **protège** l'utilisateur plutôt que d'exposer un chemin d'exécution de code non vérifié.
+
+## ADR-0034 — Voix : Opus et traitement du son en Rust pur
+
+**Contexte.** Le brief propose `audiopus` ; toutes les liaisons vers libopus
+demandent `cmake` et une chaîne C, contraires au binaire unique.
+
+**Décision.** `opus-pure` pour Opus, `sonora` (chaîne WebRTC) pour l'écho et le
+niveau, `nnnoiseless` (RNNoise) pour le bruit et la détection de voix. Le tampon
+de réception, le rattrapage et le mélange restent les nôtres.
+
+**Vérifié.** Codage et décodage croisés avec une traduction de libopus 1.3.1 :
+décodeurs identiques à plus de 140 dB sur la plupart des flux, 21 à 24 dB sur
+ceux de notre encodeur entre 24 et 48 kb/s. 900 000 paquets hostiles sans
+plantage. Écho seul sur parole de synthèse : 0 à 80 paquets envoyés sur 671.
+Coût mesuré : moins de 0,2 ms pour 10 ms de son.

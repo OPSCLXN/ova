@@ -387,6 +387,7 @@ mod tests {
             seq: 1,
             timestamp: 0,
             marker: false,
+            last: false,
             payload: vec![7; size],
         }
         .encode()

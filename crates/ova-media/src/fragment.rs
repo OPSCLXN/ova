@@ -104,6 +104,7 @@ impl VideoPacketizer {
                 seq: self.next_seq,
                 timestamp,
                 marker: keyframe,
+                last: false,
                 payload,
             });
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -477,6 +478,7 @@ mod tests {
             seq: 0,
             timestamp: 0,
             marker: true,
+            last: false,
             payload,
         };
         for bad in [

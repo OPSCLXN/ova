@@ -96,6 +96,19 @@ lettre = { version = "0.11", default-features = false, features = [
     "ring",
     "rustls-native-certs",
 ] }
+# Voices — rented (§0). Opus as a pure-Rust port of libopus, so that no C
+# toolchain is needed; checked against libopus itself (ADR-0034).
+opus-pure = "0.2.7"
+# What makes a voice call bearable without headphones: WebRTC's echo canceller
+# and level control, ported to Rust; and RNNoise, which also tells a voice from a
+# noise.
+sonora = "0.3"
+nnnoiseless = { version = "0.5", default-features = false }
+# Microphones and speakers — rented (§0): the native protocol of PulseAudio, which
+# PipeWire speaks too, and WASAPI. No C library either.
+pulseaudio = "0.3"
+futures-executor = "0.3"
+cpal = { version = "0.18", default-features = false }
 # Structured logging for the server.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -171,4 +184,9 @@ codegen-units = 1
 # compression are otherwise 10 to 50 times slower, and the tests with them. They
 # are only compiled once.
 [profile.dev.package."*"]
+opt-level = 2
+
+# So is what handles sound and pictures sample by sample: a call must keep up in
+# a dev build too.
+[profile.dev.package.ova-media]
 opt-level = 2
