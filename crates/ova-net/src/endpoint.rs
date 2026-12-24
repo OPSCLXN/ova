@@ -1,23 +1,55 @@
-//! QUIC endpoints and the control-plane stream.
+//! QUIC endpoints: listening, dialling, and what they are tuned for.
 //!
-//! [`Server`] binds a UDP socket and accepts connections; [`Client`] dials one,
-//! pinning the server certificate. A [`Connection`] opens or accepts one
-//! [`ControlStream`], which length-delimits [`ova_proto`] control frames over a
-//! reliable QUIC bidirectional stream.
+//! [`Server`] binds a UDP socket and hands out [`Incoming`] attempts, each to be
+//! accepted in its own task so one slow or hostile peer cannot hold up the
+//! others. [`Client`] dials one server, pinning its certificate, and reconnects
+//! in zero round trips when the server still remembers it.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use bytes::Bytes;
-use ova_proto::frame::{self, FrameDecoder, FrameKind};
-use rustls::pki_types::CertificateDer;
+use quinn::{IdleTimeout, TransportConfig, VarInt};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
-use crate::tls::{self, DevIdentity};
-use crate::NetError;
+use crate::connection::{CloseCode, Connection};
+use crate::tls::{self, Fingerprint, Identity, Trust};
+use crate::{NetError, ServerAddr};
 
-pub use crate::tls::ALPN;
+/// A connection with no traffic at all for this long is considered dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Read chunk size when pulling from a recv stream.
-const READ_CHUNK: usize = 16 * 1024;
+/// The client sends something at least this often, which keeps the connection —
+/// and the hole in any NAT on the way — open.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// Time allowed for a handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Head start given to each address before also trying the next one.
+const STAGGER: Duration = Duration::from_millis(300);
+
+/// Unread datagrams kept per connection. Real-time media older than this is
+/// worthless, so the oldest are dropped.
+const DATAGRAM_BUFFER: usize = 512 * 1024;
+
+/// How much unread stream data a peer may have in flight towards us.
+const STREAM_WINDOW: u32 = 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
+
+fn transport(keep_alive: Option<Duration>, uni_streams: u32, bi_streams: u32) -> TransportConfig {
+    let mut t = TransportConfig::default();
+    t.max_idle_timeout(IdleTimeout::try_from(IDLE_TIMEOUT).ok())
+        .keep_alive_interval(keep_alive)
+        .max_concurrent_uni_streams(VarInt::from_u32(uni_streams))
+        .max_concurrent_bidi_streams(VarInt::from_u32(bi_streams))
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
+        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
+        .datagram_send_buffer_size(DATAGRAM_BUFFER);
+    t
+}
 
 /// A QUIC server endpoint.
 #[derive(Debug)]
@@ -30,8 +62,12 @@ impl Server {
     ///
     /// # Errors
     /// If the socket cannot be bound or the TLS config is invalid.
-    pub fn bind(addr: SocketAddr, id: &DevIdentity) -> Result<Self, NetError> {
-        let endpoint = quinn::Endpoint::server(tls::server_config(id)?, addr)?;
+    pub fn bind(addr: SocketAddr, id: &Identity) -> Result<Self, NetError> {
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls::server_crypto(id)?));
+        // One control stream, and no data stream until the peer has logged in
+        // (see `Connection::allow_data_streams`).
+        config.transport_config(Arc::new(transport(None, 0, 1)));
+        let endpoint = quinn::Endpoint::server(config, addr)?;
         Ok(Self { endpoint })
     }
 
@@ -43,311 +79,297 @@ impl Server {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Accept the next incoming connection, completing its handshake.
-    ///
-    /// Returns `None` when the endpoint is closed.
-    pub async fn accept(&self) -> Option<Result<Connection, NetError>> {
-        let incoming = self.endpoint.accept().await?;
-        Some(incoming.await.map(Connection).map_err(NetError::from))
+    /// How many connections are open or being opened.
+    #[must_use]
+    pub fn open_connections(&self) -> usize {
+        self.endpoint.open_connections()
     }
 
-    /// Stop accepting and close the endpoint.
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
+    /// The next connection attempt, or `None` once the endpoint is closed.
+    /// Returns before any handshake: accept each attempt in its own task.
+    pub async fn accept(&self) -> Option<Incoming> {
+        self.endpoint.accept().await.map(Incoming)
+    }
+
+    /// Tell every peer we are stopping, and give the message a moment to leave.
+    pub async fn shutdown(&self) {
+        self.endpoint.close(CloseCode::Shutdown.into(), b"shutdown");
+        let _ = timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
     }
 }
 
-/// A QUIC client endpoint.
+/// Someone trying to connect.
 #[derive(Debug)]
-pub struct Client {
-    endpoint: quinn::Endpoint,
-}
+pub struct Incoming(quinn::Incoming);
 
-impl Client {
-    /// Create a client that pins `pinned_cert_der` (raw certificate DER bytes,
-    /// e.g. from [`DevIdentity::pin`]) as the only acceptable server cert.
-    ///
-    /// # Errors
-    /// If the client socket cannot be bound or the TLS config is invalid.
-    pub fn new(pinned_cert_der: Vec<u8>) -> Result<Self, NetError> {
-        let pinned = CertificateDer::from(pinned_cert_der);
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
-        endpoint.set_default_client_config(tls::client_config(pinned)?);
-        Ok(Self { endpoint })
-    }
-
-    /// Dial `addr`, offering `server_name` for SNI (the pin is what's enforced).
-    ///
-    /// # Errors
-    /// If the connection cannot be established.
-    pub async fn connect(
-        &self,
-        addr: SocketAddr,
-        server_name: &str,
-    ) -> Result<Connection, NetError> {
-        let conn = self.endpoint.connect(addr, server_name)?.await?;
-        Ok(Connection(conn))
-    }
-
-    /// Close the client endpoint.
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"bye");
-    }
-}
-
-/// An established QUIC connection.
-#[derive(Debug, Clone)]
-pub struct Connection(quinn::Connection);
-
-impl Connection {
-    /// The peer's address.
+impl Incoming {
+    /// The claimed source address — possibly forged unless
+    /// [`Incoming::is_validated`].
     #[must_use]
     pub fn remote_address(&self) -> SocketAddr {
         self.0.remote_address()
     }
 
-    /// Open a new control stream (the dialer side).
-    ///
-    /// # Errors
-    /// If the stream cannot be opened.
-    pub async fn open_control(&self) -> Result<ControlStream, NetError> {
-        let (send, recv) = self.0.open_bi().await?;
-        Ok(ControlStream::new(send, recv))
-    }
-
-    /// Accept the peer's control stream (the listener side).
-    ///
-    /// # Errors
-    /// If the stream cannot be accepted.
-    pub async fn accept_control(&self) -> Result<ControlStream, NetError> {
-        let (send, recv) = self.0.accept_bi().await?;
-        Ok(ControlStream::new(send, recv))
-    }
-
-    /// Send one media datagram (the unreliable, unordered media plane). QUIC
-    /// datagrams are not retransmitted — exactly the semantics real-time audio
-    /// wants, since a late packet is worse than a lost one. Fails if the payload
-    /// exceeds the path's [`Self::max_datagram_size`] or the peer disabled them.
-    ///
-    /// # Errors
-    /// [`NetError::Datagram`] if the datagram cannot be queued.
-    pub fn send_datagram(&self, payload: Vec<u8>) -> Result<(), NetError> {
-        self.0
-            .send_datagram(Bytes::from(payload))
-            .map_err(|e| NetError::Datagram(e.to_string()))
-    }
-
-    /// Receive the next media datagram from the peer.
-    ///
-    /// # Errors
-    /// [`NetError::Connection`] if the connection closed.
-    pub async fn recv_datagram(&self) -> Result<Vec<u8>, NetError> {
-        let bytes = self.0.read_datagram().await?;
-        Ok(bytes.to_vec())
-    }
-
-    /// The largest datagram payload the current path accepts, if the peer
-    /// supports datagrams at all.
+    /// Whether the peer has proven it receives traffic at its address.
     #[must_use]
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.0.max_datagram_size()
+    pub fn is_validated(&self) -> bool {
+        self.0.remote_address_validated()
     }
 
-    /// Wait until the connection is closed, returning why.
-    pub async fn closed(&self) -> NetError {
-        NetError::from(self.0.closed().await)
-    }
-
-    /// Close the connection.
-    pub fn close(&self) {
-        self.0.close(0u32.into(), b"bye");
-    }
-
-    /// A clone of the underlying handle's shared id, for logging.
-    #[must_use]
-    pub fn stable_id(&self) -> usize {
-        self.0.stable_id()
-    }
-}
-
-/// A reliable, length-delimited control channel over one QUIC bi-stream.
-#[derive(Debug)]
-pub struct ControlStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    decoder: FrameDecoder,
-}
-
-impl ControlStream {
-    fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
-        Self {
-            send,
-            recv,
-            decoder: FrameDecoder::new(),
+    /// Ask the peer to prove its address before we spend anything on it. Costs
+    /// honest peers one round trip; use it when under load.
+    pub fn demand_proof(self) {
+        if self.0.may_retry() {
+            let _ = self.0.retry();
+        } else {
+            self.0.refuse();
         }
     }
 
-    /// Frame and send a control-message payload.
+    /// Turn the peer away.
+    pub fn refuse(self) {
+        self.0.refuse();
+    }
+
+    /// Accept the connection. It is usable at once, **before** the handshake
+    /// completes: until [`Handshake::completed`] says so, what it delivers could
+    /// be a replay and must not change any state.
     ///
     /// # Errors
-    /// If the stream write fails.
-    pub async fn send(&mut self, payload: &[u8]) -> Result<(), NetError> {
-        write_framed(&mut self.send, payload).await
-    }
-
-    /// Receive the next control-message payload, or `None` at end of stream.
-    ///
-    /// # Errors
-    /// If the stream read fails or a frame is malformed.
-    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        read_framed(&mut self.recv, &mut self.decoder).await
-    }
-
-    /// Finish the send side cleanly (no more messages will be sent).
-    ///
-    /// # Errors
-    /// Never currently; shaped as `Result` for symmetry.
-    pub fn finish(&mut self) -> Result<(), NetError> {
-        let _ = self.send.finish();
-        Ok(())
-    }
-
-    /// Split into independent read and write halves, so one task can read
-    /// client messages while another writes server pushes to the same peer.
-    #[must_use]
-    pub fn into_split(self) -> (ControlWriter, ControlReader) {
-        (
-            ControlWriter { send: self.send },
-            ControlReader {
-                recv: self.recv,
-                decoder: self.decoder,
-            },
-        )
-    }
-}
-
-/// The write half of a split [`ControlStream`].
-#[derive(Debug)]
-pub struct ControlWriter {
-    send: quinn::SendStream,
-}
-
-impl ControlWriter {
-    /// Frame and send a control-message payload.
-    ///
-    /// # Errors
-    /// If the stream write fails.
-    pub async fn send(&mut self, payload: &[u8]) -> Result<(), NetError> {
-        write_framed(&mut self.send, payload).await
-    }
-
-    /// Finish the send side cleanly.
-    ///
-    /// # Errors
-    /// Never currently; shaped as `Result` for symmetry.
-    pub fn finish(&mut self) -> Result<(), NetError> {
-        let _ = self.send.finish();
-        Ok(())
-    }
-}
-
-/// The read half of a split [`ControlStream`].
-#[derive(Debug)]
-pub struct ControlReader {
-    recv: quinn::RecvStream,
-    decoder: FrameDecoder,
-}
-
-impl ControlReader {
-    /// Receive the next control-message payload, or `None` at end of stream.
-    ///
-    /// # Errors
-    /// If the stream read fails or a frame is malformed.
-    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        read_framed(&mut self.recv, &mut self.decoder).await
-    }
-}
-
-/// Frame `payload` and write it to a QUIC send stream.
-async fn write_framed(send: &mut quinn::SendStream, payload: &[u8]) -> Result<(), NetError> {
-    let framed = frame::encode_to_vec(FrameKind::Control, payload);
-    send.write_all(&framed)
-        .await
-        .map_err(|e| NetError::Write(e.to_string()))
-}
-
-/// Pull the next complete frame payload from a QUIC recv stream.
-async fn read_framed(
-    recv: &mut quinn::RecvStream,
-    decoder: &mut FrameDecoder,
-) -> Result<Option<Vec<u8>>, NetError> {
-    loop {
-        if let Some((_kind, payload)) = decoder.next_frame()? {
-            return Ok(Some(payload));
-        }
-        let mut buf = [0u8; READ_CHUNK];
-        match recv
-            .read(&mut buf)
-            .await
-            .map_err(|e| NetError::Read(e.to_string()))?
-        {
-            Some(n) if n > 0 => decoder.push(&buf[..n]),
-            _ => return Ok(None),
+    /// If the attempt is already dead.
+    pub fn accept(self) -> Result<(Connection, Handshake), NetError> {
+        match self.0.accept()?.into_0rtt() {
+            Ok((conn, done)) => {
+                let conn = Connection::new(conn);
+                Ok((conn.clone(), Handshake { conn, done }))
+            }
+            // quinn always grants this to servers.
+            Err(_) => Err(NetError::Tls("early connection refused".into())),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// A server-side handshake in progress.
+pub struct Handshake {
+    conn: Connection,
+    done: quinn::ZeroRttAccepted,
+}
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn loopback_control_roundtrip() {
-        let id = tls::self_signed(vec!["localhost".into()]).unwrap();
-        let pin = id.pin();
-        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &id).unwrap();
-        let addr = server.local_addr().unwrap();
+impl std::fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Handshake").field(&self.conn).finish()
+    }
+}
 
-        let srv = tokio::spawn(async move {
-            let conn = server.accept().await.unwrap().unwrap();
-            let mut ctrl = conn.accept_control().await.unwrap();
-            // Echo one message back, upper-cased, then finish.
-            let msg = ctrl.recv().await.unwrap().unwrap();
-            let reply: Vec<u8> = msg.iter().map(u8::to_ascii_uppercase).collect();
-            ctrl.send(&reply).await.unwrap();
-            ctrl.finish().unwrap();
-            // Keep the connection alive until the client has read the reply.
-            conn.closed().await;
-        });
+impl Handshake {
+    /// Wait for the handshake to finish; `false` means it failed or took too
+    /// long and the connection is dead.
+    pub async fn completed(self) -> bool {
+        if timeout(HANDSHAKE_TIMEOUT, self.done).await.is_err() {
+            self.conn.close(CloseCode::Protocol);
+            return false;
+        }
+        // The future resolves on failure too, after recording why.
+        self.conn.is_open()
+    }
+}
 
-        let client = Client::new(pin).unwrap();
-        let conn = client.connect(addr, "localhost").await.unwrap();
-        let mut ctrl = conn.open_control().await.unwrap();
-        ctrl.send(b"ping").await.unwrap();
-        let reply = ctrl.recv().await.unwrap().unwrap();
-        assert_eq!(reply, b"PING");
-        conn.close();
-        let _ = srv.await;
+/// Whether data sent before the handshake completed was taken into account.
+pub struct EarlyData(quinn::ZeroRttAccepted);
+
+impl std::fmt::Debug for EarlyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EarlyData")
+    }
+}
+
+impl EarlyData {
+    /// Resolves with the handshake. On `false` the server saw nothing of what
+    /// was sent early: streams must be reopened and messages sent again.
+    pub async fn accepted(self) -> bool {
+        self.0.await
+    }
+}
+
+/// A freshly dialled connection.
+#[derive(Debug)]
+pub struct Dialed {
+    /// The connection, ready to use.
+    pub connection: Connection,
+    /// Set if the connection was opened in zero round trips; see [`EarlyData`].
+    pub early: Option<EarlyData>,
+}
+
+/// Dials one server, whose certificate it pins.
+#[derive(Debug)]
+pub struct Client {
+    config: quinn::ClientConfig,
+    patience: Duration,
+    v4: Mutex<Option<quinn::Endpoint>>,
+    v6: Mutex<Option<quinn::Endpoint>>,
+    /// The address that last worked, for zero-round-trip reconnection.
+    last_good: Mutex<Option<SocketAddr>>,
+}
+
+impl Client {
+    /// A client that accepts exactly the certificate with fingerprint `pin`.
+    ///
+    /// # Errors
+    /// If the TLS config is invalid.
+    pub fn new(pin: Fingerprint) -> Result<Self, NetError> {
+        Self::with_trust(Trust::Pinned(pin))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wrong_pin_is_rejected() {
-        let server_id = tls::self_signed(vec!["localhost".into()]).unwrap();
-        let other_id = tls::self_signed(vec!["localhost".into()]).unwrap();
-        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
-        let addr = server.local_addr().unwrap();
+    fn with_trust(trust: Trust) -> Result<Self, NetError> {
+        let mut config = quinn::ClientConfig::new(Arc::new(tls::client_crypto(trust)?));
+        config.transport_config(Arc::new(transport(Some(KEEP_ALIVE), 16, 0)));
+        Ok(Self {
+            config,
+            patience: HANDSHAKE_TIMEOUT,
+            v4: Mutex::new(None),
+            v6: Mutex::new(None),
+            last_good: Mutex::new(None),
+        })
+    }
 
-        tokio::spawn(async move {
-            // Accept attempts; the handshake will fail on the client's pin.
-            let _ = server.accept().await;
-        });
+    /// Wait at most this long for a server to answer (10 s unless changed).
+    #[must_use]
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
 
-        // Pin the *other* certificate → handshake must fail.
-        let client = Client::new(other_id.pin()).unwrap();
-        let result = client.connect(addr, "localhost").await;
-        assert!(
-            result.is_err(),
-            "a mismatched certificate pin must be rejected"
-        );
+    /// Learn the fingerprint of the server at `target`, proving it holds the
+    /// matching key, without sending it anything. The result is only as
+    /// trustworthy as the network: show it to the user before pinning it.
+    ///
+    /// # Errors
+    /// If the server cannot be reached.
+    pub async fn probe(target: &ServerAddr) -> Result<Fingerprint, NetError> {
+        let seen = Arc::new(Mutex::new(None));
+        let client = Self::with_trust(Trust::Learn(seen.clone()))?;
+        let dialed = client.connect(target).await?;
+        dialed.connection.close(CloseCode::Normal);
+        client.shutdown().await;
+        let fp = *seen.lock().unwrap_or_else(|p| p.into_inner());
+        fp.ok_or_else(|| NetError::Tls("no certificate presented".into()))
+    }
+
+    /// Connect to `target`: in zero round trips where possible, otherwise by
+    /// trying each of its addresses, a little apart, and keeping the first to
+    /// answer.
+    ///
+    /// # Errors
+    /// If no address answers, or the certificate is not the pinned one.
+    pub async fn connect(&self, target: &ServerAddr) -> Result<Dialed, NetError> {
+        let last_good = *lock(&self.last_good);
+        if let Some(addr) = last_good {
+            let connecting = self.endpoint_for(addr)?.connect_with(
+                self.config.clone(),
+                addr,
+                &sni(&target.host),
+            )?;
+            if let Ok((conn, accepted)) = connecting.into_0rtt() {
+                return Ok(Dialed {
+                    connection: Connection::new(conn),
+                    early: Some(EarlyData(accepted)),
+                });
+            }
+        }
+
+        let mut addrs = target.resolve().await?;
+        // Prefer what worked last time.
+        addrs.sort_by_key(|a| Some(*a) != last_good);
+        let mut race = JoinSet::new();
+        for (i, addr) in (0u32..).zip(addrs) {
+            let endpoint = self.endpoint_for(addr);
+            let (config, host) = (self.config.clone(), sni(&target.host));
+            let patience = self.patience;
+            race.spawn(async move {
+                tokio::time::sleep(STAGGER * i).await;
+                let result = match endpoint.and_then(|e| Ok(e.connect_with(config, addr, &host)?)) {
+                    Ok(connecting) => handshake(connecting, patience).await,
+                    Err(e) => Err(e),
+                };
+                (addr, result)
+            });
+        }
+        let mut failure = None;
+        while let Some(done) = race.join_next().await {
+            match done {
+                Ok((addr, Ok(connection))) => {
+                    *lock(&self.last_good) = Some(addr);
+                    return Ok(Dialed {
+                        connection,
+                        early: None,
+                    });
+                }
+                Ok((_, Err(e))) => {
+                    // A certificate or version problem says more than a timeout.
+                    if failure.is_none() || e.is_decisive() {
+                        failure = Some(e);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Err(failure.unwrap_or(NetError::Timeout))
+    }
+
+    /// Forget the remembered address, so the next connection does a full
+    /// handshake (after a zero-round-trip attempt went unanswered).
+    pub fn forget_route(&self) {
+        *lock(&self.last_good) = None;
+    }
+
+    /// Close every connection, letting the goodbye reach the server.
+    pub async fn shutdown(&self) {
+        let endpoints: Vec<_> = [&self.v4, &self.v6]
+            .into_iter()
+            .filter_map(|e| lock(e).clone())
+            .collect();
+        for e in endpoints {
+            e.close(CloseCode::Normal.into(), b"bye");
+            let _ = timeout(Duration::from_millis(500), e.wait_idle()).await;
+        }
+    }
+
+    /// The endpoint of `addr`'s family, created on first use.
+    fn endpoint_for(&self, addr: SocketAddr) -> Result<quinn::Endpoint, NetError> {
+        let (slot, any) = if addr.is_ipv4() {
+            (&self.v4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+        } else {
+            (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+        };
+        let mut slot = lock(slot);
+        if let Some(e) = &*slot {
+            return Ok(e.clone());
+        }
+        let endpoint = quinn::Endpoint::client(any)?;
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+}
+
+/// Lock, ignoring poisoning: the guarded values are always whole.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The TLS server name: cosmetic, since the pin is what is enforced, but it must
+/// be well formed.
+fn sni(host: &str) -> String {
+    // A scoped address (`fe80::1%eth0`) is not a legal name.
+    host.split('%').next().unwrap_or(host).to_string()
+}
+
+async fn handshake(
+    connecting: quinn::Connecting,
+    patience: Duration,
+) -> Result<Connection, NetError> {
+    match timeout(patience, connecting).await {
+        Ok(Ok(conn)) => Ok(Connection::new(conn)),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(NetError::Timeout),
     }
 }

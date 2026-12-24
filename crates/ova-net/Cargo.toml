@@ -15,6 +15,7 @@ ova-proto.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
+ring.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 bytes.workspace = true

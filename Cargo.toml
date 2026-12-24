@@ -74,13 +74,25 @@ quinn = { version = "0.11", default-features = false, features = [
 # Rented (§0); already in the tree transitively via quinn.
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-# Dev-only self-signed certificate generation for the QUIC endpoint.
+# Self-signed certificate generation for the QUIC endpoint.
 rcgen = "0.13"
+# SHA-256 certificate fingerprints; already in the tree as rustls' provider.
+ring = "0.17"
 # Server database — bundled SQLite (no system dependency); Postgres later (§8).
 # Pinned to 0.41+: it bundles SQLite >= 3.54.1, which closes RUSTSEC-2026-0459
 # (the uninitialised page-cache read via a crafted sibling -wal). cargo-deny is
 # a release gate, and security advisories are never waived — see ADR-0021.
 rusqlite = { version = "0.41", features = ["bundled"] }
+# E-mail over SMTP — rented (§0). TLS through the same rustls + ring as QUIC, and
+# the system's certificate store, so a private mail server's CA works too.
+lettre = { version = "0.11", default-features = false, features = [
+    "builder",
+    "hostname",
+    "smtp-transport",
+    "tokio1-rustls",
+    "ring",
+    "rustls-native-certs",
+] }
 # Structured logging for the server.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -131,3 +143,9 @@ strip = true
 [profile.bench]
 lto = "thin"
 codegen-units = 1
+
+# Dependencies are optimised even in dev builds: password hashing, codecs and
+# compression are otherwise 10 to 50 times slower, and the tests with them. They
+# are only compiled once.
+[profile.dev.package."*"]
+opt-level = 2
