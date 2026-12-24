@@ -15,6 +15,7 @@
 mod address;
 mod connection;
 mod endpoint;
+mod socket;
 pub mod tls;
 pub mod update;
 mod video;

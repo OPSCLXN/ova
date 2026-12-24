@@ -6,13 +6,16 @@
 //! OVA_CROWD=500 cargo test --release -p ova-server --test crowd -- --nocapture --test-threads=1
 //! ```
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ova_auth::{token, SecretKey};
 use ova_media::video::{Coded, Cutter};
 use ova_media::{split_sender, MediaPacket, MediaStream};
-use ova_net::{tls, Client, Connection, ControlReader, ControlWriter, Server, ServerAddr};
+use ova_net::{
+    tls, Client, Connection, ControlReader, ControlWriter, NetError, Server, ServerAddr,
+};
 use ova_proto::{
     decode_payload, encode_payload, ChannelKind, ClientFrame, ClientMsg, MessageTarget,
     ServerFrame, ServerMsg, VideoSource,
@@ -29,6 +32,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The name of the server's threads.
 const SERVER: &str = "ova-serveur";
+
+/// Attempts that went unanswered.
+static AGAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// How long the server has worked, where the system tells.
 fn server_work() -> f32 {
@@ -87,7 +93,15 @@ struct Person {
 impl Person {
     async fn arrive(addr: ServerAddr, id: u64, token: String) -> Self {
         let client = Client::new(addr.fingerprint.unwrap()).unwrap();
-        let conn = client.connect(&addr).await.unwrap().connection;
+        let conn = loop {
+            match client.connect(&addr).await {
+                Ok(dialed) => break dialed.connection,
+                // Among thousands, two may be given the same number as they prove their
+                // address (quinn draws it from 24 bits). One of them has to come back.
+                Err(NetError::Timeout) => AGAIN.fetch_add(1, Ordering::Relaxed),
+                Err(e) => panic!("{e}"),
+            };
+        };
         let (writer, reader) = conn.open_control().await.unwrap().into_split();
         let mut person = Self {
             id,
@@ -129,7 +143,7 @@ impl Person {
 }
 
 struct Crowd {
-    /// The first owns the server where they all are.
+    /// The first owns the server where they all are, if any.
     people: Vec<Person>,
     guild: u64,
     stop: oneshot::Sender<()>,
@@ -137,7 +151,8 @@ struct Crowd {
 }
 
 impl Crowd {
-    async fn gather(size: usize) -> Self {
+    /// Everyone connects, and is nowhere yet.
+    async fn arrive(size: usize) -> Self {
         let identity = tls::self_signed(vec!["ova".into()]).unwrap();
         let fingerprint = identity.fingerprint();
         let db = Db::in_memory().unwrap();
@@ -205,11 +220,23 @@ impl Crowd {
         let mut people = arriving.join_all().await;
         people.sort_by_key(|p| p.id);
         println!(
-            "{size} personnes arrivées en {:.1?} : {:.2} s de travail pour le serveur",
+            "{size} personnes arrivées en {:.1?}, {} en s'y reprenant : {:.2} s de travail",
             start.elapsed(),
+            AGAIN.swap(0, Ordering::Relaxed),
             server_work()
         );
+        Self {
+            people,
+            guild: 0,
+            stop,
+            thread,
+        }
+    }
 
+    /// Everyone connects, and joins the same server.
+    async fn gather(size: usize) -> Self {
+        let mut crowd = Self::arrive(size).await;
+        let mut people = std::mem::take(&mut crowd.people);
         let start = Instant::now();
         let name = "La foule".into();
         let ServerMsg::ServerCreated { server } =
@@ -217,9 +244,9 @@ impl Crowd {
         else {
             panic!("a server");
         };
-        let guild = server.id;
+        crowd.guild = server.id;
         let invite = ClientMsg::CreateInvite {
-            server: guild,
+            server: server.id,
             expires_in_secs: None,
             max_uses: None,
         };
@@ -239,12 +266,8 @@ impl Crowd {
         people.push(owner);
         people.sort_by_key(|p| p.id);
         println!("tous dans le serveur en {:.1?}", start.elapsed());
-        Self {
-            people,
-            guild,
-            stop,
-            thread,
-        }
+        crowd.people = people;
+        crowd
     }
 
     /// The channel of this kind that the server has, or a new one.
@@ -327,6 +350,78 @@ async fn everyone_hears_from_everyone() {
         "{} messages à {size} en {elapsed:.1?}, {swapped} dans le désordre, {work:.2} s de travail",
         size * EACH
     ));
+    assert!(delays.part(990) < 1000.0, "soon enough to talk");
+    crowd.end().await;
+}
+
+/// Thousands of people are rarely all in the same place.
+#[tokio::test(flavor = "multi_thread")]
+async fn everyone_talks_to_someone() {
+    const EACH: usize = 5;
+    let size = crowd_size(60) / 2 * 2;
+    let mut crowd = Crowd::arrive(size).await;
+    let work = server_work();
+    let start = Instant::now();
+    let mut talking = JoinSet::new();
+    let mut people = std::mem::take(&mut crowd.people).into_iter();
+    let mut pair = 0;
+    while let (Some(mut one), Some(mut other)) = (people.next(), people.next()) {
+        // They all begin within a second.
+        let turn = Duration::from_micros((pair * 2_000_000 / size) as u64);
+        pair += 1;
+        talking.spawn(async move {
+            sleep(turn).await;
+            let user = other.id;
+            let ServerMsg::DmOpened { dm } = one.ask(ClientMsg::OpenDm { user }).await else {
+                panic!("a conversation");
+            };
+            let target = MessageTarget::Dm(dm.id);
+            let mut heard = Vec::new();
+            // Each in turn, every second.
+            let mut clock = tokio::time::interval(Duration::from_millis(500));
+            for _ in 0..2 * EACH {
+                clock.tick().await;
+                let body = start.elapsed().as_micros().to_string();
+                let (attachments, reply_to) = (Vec::new(), None);
+                one.send(ClientMsg::SendMessage {
+                    target,
+                    body,
+                    attachments,
+                    reply_to,
+                })
+                .await;
+                let sent: u32 = loop {
+                    let frame = other.frame().await;
+                    match frame.msg {
+                        ServerMsg::Error { detail, .. } => panic!("{detail}"),
+                        // Not the answer to its own.
+                        ServerMsg::Message { msg } if frame.re.is_none() => {
+                            break msg.body.parse().unwrap()
+                        }
+                        _ => {}
+                    }
+                };
+                heard.push(start.elapsed().as_micros() as u32 - sent);
+                std::mem::swap(&mut one, &mut other);
+            }
+            ([one, other], heard)
+        });
+    }
+    let all = timeout(PATIENCE, talking.join_all())
+        .await
+        .expect("everything is heard");
+    let elapsed = start.elapsed();
+    let work = server_work() - work;
+    let mut delays = Vec::new();
+    for (pair, heard) in all {
+        delays.extend(heard);
+        crowd.people.extend(pair);
+    }
+    let delays = Delays::new(delays);
+    delays.say(&format!(
+        "{size} personnes deux par deux en {elapsed:.1?}, {work:.2} s de travail"
+    ));
+    assert_eq!(delays.0.len(), size * EACH);
     assert!(delays.part(990) < 1000.0, "soon enough to talk");
     crowd.end().await;
 }

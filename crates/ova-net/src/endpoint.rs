@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::connection::{CloseCode, Connection};
+use crate::socket::EagerSocket;
 use crate::tls::{self, Fingerprint, Identity, Trust};
 use crate::{NetError, ServerAddr};
 
@@ -37,8 +38,8 @@ const STAGGER: Duration = Duration::from_millis(300);
 pub(crate) const DATAGRAM_BUFFER: usize = 512 * 1024;
 
 /// Room asked for what arrives while the program is busy: a picture of a shared screen
-/// takes hundreds of packets, and after a restart everybody comes back at once. Systems
-/// give less if they see fit; even then, Linux gives twice its usual.
+/// takes hundreds of packets. Systems give less if they see fit; even then, Linux gives
+/// twice its usual. A server needs more (see [`EagerSocket`]).
 const SOCKET_ROOM: usize = 4 * 1024 * 1024;
 
 /// How much unread stream data a peer may have in flight towards us.
@@ -69,7 +70,13 @@ fn open(
     let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(SOCKET_ROOM);
     let runtime =
         quinn::default_runtime().ok_or_else(|| std::io::Error::other("no async runtime found"))?;
-    Ok(quinn::Endpoint::new(config, server, socket, runtime)?)
+    if server.is_none() {
+        return Ok(quinn::Endpoint::new(config, server, socket, runtime)?);
+    }
+    let socket = Arc::new(EagerSocket::new(socket)?);
+    Ok(quinn::Endpoint::new_with_abstract_socket(
+        config, server, socket, runtime,
+    )?)
 }
 
 /// A QUIC server endpoint.
