@@ -25,4 +25,4 @@ pub mod when;
 
 pub use config::{Config, ConfigError, KnownServer, Paths, State};
 pub use keymap::{Action, Keymap};
-pub use run::{run, Options};
+pub use run::{run, Ending, Options};

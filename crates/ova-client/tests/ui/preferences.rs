@@ -14,7 +14,7 @@ async fn preferences_are_kept() {
     p.see("Thème : ‹ sombre ›").await;
     p.press("right down right down down right");
     p.see("‹ clair ›").await;
-    p.press("tab tab");
+    p.press("tab tab tab");
     p.write("/dossier/qui/manque");
     p.press("enter");
     p.see("Ce dossier n'existe pas").await;

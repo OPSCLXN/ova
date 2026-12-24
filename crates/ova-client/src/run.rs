@@ -5,16 +5,18 @@
 //! until the terminal has taken the previous frame, but nothing else does: what
 //! happens meanwhile is dealt with, and only the latest state is drawn.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ova_media::sight::SystemSight;
 use ova_media::sound::SystemSound;
+use ova_net::update::Updates;
 use ova_net::ServerAddr;
 use ova_term::{Event, Surface, Terminal};
 use tokio::sync::{mpsc, Notify};
 
-use crate::app::{App, AppEvent, Effect, FilmPace, Setup};
+use crate::app::{App, AppEvent, Effect, FilmPace, Renewal, Setup};
 use crate::config::{Config, Paths, State};
 use crate::desktop;
 
@@ -31,6 +33,15 @@ pub struct Options {
     pub address: Option<ServerAddr>,
 }
 
+/// Why the application ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The user quit, or the system asked for it.
+    Quit,
+    /// To begin again with this program, just installed.
+    Restart(PathBuf),
+}
+
 /// News dealt with before drawing again, at most: a flood of them must not keep
 /// the screen from moving.
 const AT_ONCE: usize = 256;
@@ -40,7 +51,7 @@ const AT_ONCE: usize = 256;
 /// # Errors
 /// If this is not a terminal, or it stops working. It is in French, for the
 /// user.
-pub async fn run(options: Options) -> Result<(), String> {
+pub async fn run(options: Options) -> Result<Ending, String> {
     let ready = Arc::new(Notify::new());
     let wake = ready.clone();
     let (mut terminal, mut input) =
@@ -65,6 +76,12 @@ pub async fn run(options: Options) -> Result<(), String> {
         state: options.state,
         sound: Arc::new(SystemSound),
         sight: Arc::new(SystemSight),
+        renewal: std::env::current_exe().ok().map(|program| Renewal {
+            updates: Arc::new(Updates::usual()),
+            program,
+            // Connecting comes first.
+            after: Duration::from_secs(10),
+        }),
         events,
     });
     app.set_terminal(terminal.pixels(), terminal.capabilities().video);
@@ -74,14 +91,11 @@ pub async fn run(options: Options) -> Result<(), String> {
     let mut stop = std::pin::pin!(asked_to_stop());
     let mut dirty = true;
     let outcome = loop {
+        let mut ending = None;
         for effect in app.take_effects() {
             match effect {
-                Effect::Quit => {
-                    // Leave the screen at once: saying goodbye can take a moment.
-                    terminal.leave();
-                    app.finish().await;
-                    return Ok(());
-                }
+                Effect::Quit => ending = Some(Ending::Quit),
+                Effect::Restart(program) => ending = Some(Ending::Restart(program)),
                 Effect::Copy(text) => {
                     terminal.copy(&text);
                     desktop::copy(&text);
@@ -96,6 +110,9 @@ pub async fn run(options: Options) -> Result<(), String> {
                 }
             }
             dirty = true;
+        }
+        if let Some(ending) = ending {
+            break Ok(ending);
         }
         let mut pause = terminal.film_wait();
         if dirty && terminal.is_ready() {
@@ -120,11 +137,11 @@ pub async fn run(options: Options) -> Result<(), String> {
             event = inputs.recv() => match event {
                 Some(event) => on_input(&mut app, &mut terminal, event),
                 // The terminal is gone.
-                None => break Ok(()),
+                None => break Ok(Ending::Quit),
             },
             Some(event) = news.recv() => app.on_event(event),
             () = ready.notified() => continue,
-            () = &mut stop => break Ok(()),
+            () = &mut stop => break Ok(Ending::Quit),
             () = tick => app.on_tick(),
         }
         dirty = true;
@@ -139,6 +156,7 @@ pub async fn run(options: Options) -> Result<(), String> {
             }
         }
     };
+    // Leave the screen at once: saying goodbye can take a moment.
     terminal.leave();
     app.finish().await;
     outcome

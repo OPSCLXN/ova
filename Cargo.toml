@@ -15,7 +15,7 @@ members = [
 
 # Shared package metadata. Crates inherit with `foo.workspace = true`.
 [workspace.package]
-version = "0.0.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.100"
 authors = ["Ova contributors"]
@@ -81,6 +81,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13"
 # SHA-256 certificate fingerprints; already in the tree as rustls' provider.
 ring = "0.17"
+# New versions (ADR-0039): fetched over HTTPS, with the same TLS as everything else and
+# the certificates the system trusts; their signature is minisign's, a known format.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls-native-certs = "0.8"
+minisign-verify = "0.3.2"
+# The other half, to sign: only for the tests and the example that does it.
+minisign = "0.11"
 # Server database — bundled SQLite (no system dependency); Postgres later (§8).
 # Pinned to 0.41+: it bundles SQLite >= 3.54.1, which closes RUSTSEC-2026-0459
 # (the uninitialised page-cache read via a crafted sibling -wal). cargo-deny is

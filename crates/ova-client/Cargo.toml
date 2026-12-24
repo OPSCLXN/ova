@@ -41,6 +41,10 @@ ova-server.workspace = true
 ova-auth.workspace = true
 ova-store.workspace = true
 image.workspace = true
+# To publish versions of Ova, as its authors do.
+minisign.workspace = true
+minisign-verify.workspace = true
+ring.workspace = true
 
 [[bin]]
 name = "ova"

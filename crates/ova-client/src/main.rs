@@ -1,9 +1,11 @@
 //! The `ova` program.
 #![forbid(unsafe_code)]
 
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{Command, ExitCode};
 
-use ova_client::{Config, Options, Paths, State};
+use ova_client::{Config, Ending, Options, Paths, State};
+use ova_net::update::{by_hand, clean_up, Updates, Version};
 use ova_net::ServerAddr;
 
 const HELP: &str = "\
@@ -13,6 +15,7 @@ Ova — discuter, s'appeler et partager, dans un terminal.
   ova <adresse>       se connecter à un serveur : exemple.fr, exemple.fr:25565
                       ou le lien complet ova://… donné par qui le tient
   ova fichiers        où sont les réglages et les fichiers reçus
+  ova maj             installer la dernière version d'Ova
   ova version         la version
   ova aide            ce texte
 
@@ -25,6 +28,7 @@ Dans Ova, F1 montre toutes les touches et Ctrl+K cherche tout.";
 enum Wish {
     Run(Option<ServerAddr>),
     Say(String),
+    Update,
 }
 
 fn wish(args: &[String]) -> Result<Wish, String> {
@@ -46,6 +50,7 @@ fn wish(args: &[String]) -> Result<Wish, String> {
                 Ok(Wish::Say(format!("ova {}", env!("CARGO_PKG_VERSION"))))
             }
             "fichiers" => Ok(Wish::Say(paths())),
+            "maj" | "update" | "--update" => Ok(Wish::Update),
             option if option.starts_with('-') => Err(format!("option inconnue : {option}")),
             address => match address.parse() {
                 Ok(address) => Ok(Wish::Run(Some(address))),
@@ -63,6 +68,7 @@ fn main() -> ExitCode {
             println!("{text}");
             Ok(())
         }
+        Wish::Update => update(),
         Wish::Run(address) => start(address),
     });
     match outcome {
@@ -72,6 +78,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn update() -> Result<(), String> {
+    let done = by_hand("ova", &Updates::usual(), &mut |text| println!("{text}"));
+    match done.map_err(|e| e.to_string())? {
+        Some(version) => println!("Ova {version} est installé."),
+        None => println!("Vous avez la dernière version : {}.", Version::current()),
+    }
+    Ok(())
 }
 
 /// Note what happens in the file named by `OVA_LOG`, if there is one.
@@ -103,6 +118,7 @@ fn keep_a_log() -> Result<(), String> {
 
 fn start(address: Option<ServerAddr>) -> Result<(), String> {
     keep_a_log()?;
+    clean_up();
     let paths = Paths::usual();
     let config = Config::load(&paths.config).map_err(|e| e.to_string())?;
     let state = State::load(&paths.state).map_err(|e| e.to_string())?;
@@ -118,7 +134,26 @@ fn start(address: Option<ServerAddr>) -> Result<(), String> {
     }));
     // A file being read somewhere must not keep the program.
     runtime.shutdown_background();
-    outcome
+    match outcome? {
+        Ending::Quit => Ok(()),
+        Ending::Restart(program) => begin_again(&program),
+    }
+}
+
+/// Leave the place to the new version: it goes back to the last server used.
+#[cfg(unix)]
+fn begin_again(program: &Path) -> Result<(), String> {
+    let e = std::os::unix::process::CommandExt::exec(&mut Command::new(program));
+    Err(format!("{} : {e}", program.display()))
+}
+
+/// The same where a program cannot become another: this one waits for it, since
+/// whatever started it waits for this one.
+#[cfg(not(unix))]
+fn begin_again(program: &Path) -> Result<(), String> {
+    let status = Command::new(program).status();
+    let status = status.map_err(|e| format!("{} : {e}", program.display()))?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 #[cfg(test)]

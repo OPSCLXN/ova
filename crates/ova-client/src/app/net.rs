@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use super::command::{BrowseKind, Command, FormKind, Question};
 use super::dialog::{Dialog, Page};
-use super::{App, AppEvent, Focus, Refusal};
+use super::{App, AppEvent, Focus, Refusal, Why};
 use crate::config::address_only;
 use crate::model::Model;
 use crate::remote::{LinkStats, NetEvent, Remote};
@@ -366,6 +366,7 @@ impl App {
                 self.disconnect();
                 self.choose_server();
                 self.complain(explain(why));
+                self.look_for_update(Why::Needed);
             }
             // Shown on the waiting screen or the last line, with the next
             // attempt.

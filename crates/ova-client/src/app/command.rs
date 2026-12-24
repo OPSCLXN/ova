@@ -96,6 +96,12 @@ pub enum Command {
     Rebind(Action),
     /// Give all actions their usual keys back.
     ResetKeys,
+    /// Look for a new version of Ova, and offer to install it.
+    Update,
+    /// Install the one found.
+    Install,
+    /// Begin again with the one installed.
+    Restart,
     /// Quit, without asking.
     Quit,
 }

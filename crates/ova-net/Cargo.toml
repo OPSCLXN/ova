@@ -20,6 +20,10 @@ ring.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
+ureq.workspace = true
+rustls-native-certs.workspace = true
+minisign-verify.workspace = true
 
 [dev-dependencies]
+minisign.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -388,6 +388,11 @@ impl App {
                 "Y montrer le début des messages",
                 c.notification_text,
             )
+            .toggle(
+                "versions",
+                "Dire quand une nouvelle version d'Ova paraît",
+                c.updates,
+            )
             .text("dossier", "Dossier des fichiers reçus", &c.downloads, 400)
             .hint(&crate::config::short_path(&self.paths.downloads))
             .button("Enregistrer")
@@ -1096,6 +1101,7 @@ impl App {
         c.previews = form.is_on("apercus");
         c.notifications = NOTIFICATIONS[form.selected("notifications")].1;
         c.notification_text = form.is_on("texte");
+        c.updates = form.is_on("versions");
         c.downloads = line(form, "dossier");
         if !c.downloads.is_empty() && !crate::config::expand_home(&c.downloads).is_dir() {
             form.error = Some("Ce dossier n'existe pas.".into());

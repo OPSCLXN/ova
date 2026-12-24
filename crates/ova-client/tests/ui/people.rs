@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ova_auth::SecretKey;
-use ova_client::app::{App, AppEvent, Effect, Setup};
+use ova_client::app::{App, AppEvent, Effect, Renewal, Setup};
 use ova_client::keymap::parse_key;
 use ova_client::{Config, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
@@ -157,6 +157,11 @@ impl Person {
 
     /// The same, with the files of an earlier time.
     pub fn back(size: Size, dir: PathBuf) -> Self {
+        Self::with(size, dir, None)
+    }
+
+    /// The same, with new versions of the program to be had.
+    pub fn with(size: Size, dir: PathBuf, renewal: Option<Renewal>) -> Self {
         let paths = Paths::within(&dir);
         let config = Config::load(&paths.config).unwrap();
         let state = State::load(&paths.state).unwrap();
@@ -170,6 +175,7 @@ impl Person {
                 state,
                 sound: Arc::new(studio.clone()),
                 sight: Arc::new(cinema.clone()),
+                renewal,
                 events: tx,
             }),
             events,
@@ -210,12 +216,21 @@ impl Person {
     }
 
     /// Close Ova, and open it again later with the same files.
-    pub async fn restart(mut self) -> Self {
+    pub async fn restart(self) -> Self {
+        self.restarted(None).await
+    }
+
+    /// The same, with new versions of the program to be had.
+    pub async fn restart_with(self, renewal: Renewal) -> Self {
+        self.restarted(Some(renewal)).await
+    }
+
+    async fn restarted(mut self, renewal: Option<Renewal>) -> Self {
         self.app.finish().await;
         let dir = std::mem::replace(&mut self.dir, PathBuf::from("/nowhere"));
         let size = self.surface.size();
         drop(self);
-        Self::back(size, dir)
+        Self::with(size, dir, renewal)
     }
 
     pub async fn sign_up(&mut self, handle: &str, name: &str) {

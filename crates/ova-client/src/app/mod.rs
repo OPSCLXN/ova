@@ -26,6 +26,7 @@ mod share;
 mod side;
 mod sound;
 mod stage;
+mod update;
 mod viewer;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -65,6 +66,8 @@ use pictures::{Pictures, Preview, Shown};
 use side::{Members, Sidebar};
 use sound::Trial;
 use stage::Stage;
+pub use update::Renewal;
+use update::{Update, Why};
 
 /// Messages asked for at a time.
 const PAGE: u16 = 50;
@@ -106,6 +109,8 @@ pub enum AppEvent {
     Picture,
     /// This camera or screen cannot be filmed, or not any more.
     FilmLost(u64, String),
+    /// Something about new versions of Ova.
+    Update(update::UpdateEvent),
 }
 
 /// Something to be done outside, by whoever runs the application.
@@ -125,6 +130,8 @@ pub enum Effect {
     Open(String),
     /// Quit.
     Quit,
+    /// Quit, and begin again with this program.
+    Restart(PathBuf),
 }
 
 /// Where the keyboard is.
@@ -195,6 +202,8 @@ pub struct Setup {
     pub sound: Arc<dyn Sound>,
     /// Cameras and screens.
     pub sight: Arc<dyn Sight>,
+    /// Where new versions come from, if this program may be replaced.
+    pub renewal: Option<Renewal>,
     /// Where tasks report. Whoever runs the application gives what comes there
     /// to [`App::on_event`].
     pub events: mpsc::Sender<AppEvent>,
@@ -276,6 +285,7 @@ pub struct App {
     notified: HashMap<MessageTarget, Instant>,
     next_stats: Instant,
     state_changed: bool,
+    update: Update,
 }
 
 /// What the terminal can show.
@@ -389,9 +399,11 @@ impl App {
     pub fn new(setup: Setup) -> Self {
         let keymap = setup.config.keymap().unwrap_or_default();
         let theme = setup.config.palette();
+        let update = Update::new(setup.renewal, setup.state.looked);
         let mut app = Self {
             paths: setup.paths,
             state: setup.state,
+            update,
             keymap,
             theme,
             events: setup.events,
@@ -558,6 +570,7 @@ impl App {
             AppEvent::Sights(request, found) => self.sights_listed(request, found),
             AppEvent::Picture => {} // whoever draws takes the latest one
             AppEvent::FilmLost(id, why) => self.film_lost(id, &why),
+            AppEvent::Update(event) => self.on_update(event),
         }
         self.settle_down();
     }
@@ -575,6 +588,7 @@ impl App {
             if std::mem::take(&mut self.state_changed) {
                 self.write_state();
             }
+            self.tick_update();
         }
         self.settle_down();
     }
@@ -1750,14 +1764,21 @@ impl App {
         }
     }
 
-    fn quit(&mut self) {
+    /// What quitting would undo, if anything.
+    fn would_be_lost(&self) -> Option<&'static str> {
         let unsent = self.composers.values().any(|c| !c.is_empty());
-        let text = match (self.call.is_some(), unsent) {
-            (true, _) => "Vous êtes dans un appel : il se terminera pour vous.",
-            (_, true) => "Un message que vous écriviez n'est pas envoyé : il sera perdu.",
-            _ => return self.effects.push(Effect::Quit),
-        };
-        self.ask_to_quit(text);
+        match (self.call.is_some(), unsent) {
+            (true, _) => Some("Vous êtes dans un appel : il se terminera pour vous."),
+            (_, true) => Some("Un message que vous écriviez n'est pas envoyé : il sera perdu."),
+            _ => None,
+        }
+    }
+
+    fn quit(&mut self) {
+        match self.would_be_lost() {
+            Some(text) => self.ask_to_quit(text),
+            None => self.effects.push(Effect::Quit),
+        }
     }
 
     fn ask_to_quit(&mut self, text: &str) {
@@ -1885,6 +1906,9 @@ impl App {
                     self.complain(e);
                 }
             }
+            Command::Update => self.update(),
+            Command::Install => self.install_update(),
+            Command::Restart => self.restart(),
             Command::Quit => self.effects.push(Effect::Quit),
         }
     }

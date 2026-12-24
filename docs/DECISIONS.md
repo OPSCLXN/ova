@@ -234,6 +234,7 @@
 - **Portée :** aucune incidence sécurité/crypto/vie privée (pin stocké tel quel, à charge du provisioning TOFU de M2). `cargo deny` reste vert avec l'arbre `toml`.
 
 ## ADR-0033 — Distribution : binaire unique par OS ; auto-update **différé** (signatures exigées)
+- **Remplacée par l'ADR-0039** : la chaîne de publication signée existe, et la mise à jour avec elle. Le profil `release` ne s'arrête plus à la moindre panique (ADR-0038).
 - **Date :** 2026-12-22 · **Milestone :** M7
 - **Contexte :** §13 M7 veut un packaging binaire unique/OS et un auto-update. L'environnement de build ici n'a pas les toolchains de cross-compilation ni de secrets de signature ; on ne peut donc ni vérifier un cross-build Windows, ni livrer un updater digne de confiance.
 - **Décision (livré) :** profil `release` déjà en place (M0) — `lto="thin"`, `codegen-units=1`, `panic="abort"`, `strip=true` → un **binaire unique** par crate bin (`ova`, `ova-server`), statique côté SQLite (bundled) et TLS (ring, pas de toolchain C requis). Cibles visées : `x86_64-unknown-linux-musl` (binaire Linux autoportant) et `x86_64-pc-windows-msvc` (§16). Docs utilisateur : `docs/CONFIG.md`.
@@ -394,3 +395,42 @@ s'épuise si on lui réclame ses images avant la fin.
 **Vérifié.** Un éclair et un bip à chaque seconde : moins de 40 ms entre ce qui est vu et
 ce qui est entendu, y compris après un saut. Images comparées à celles de FFmpeg une à
 une. 300 fichiers abîmés par les tests.
+
+## ADR-0039 — Publier et mettre à jour : une liste signée hors ligne
+
+**Contexte.** Le brief veut un programme unique par système et une mise à jour automatique.
+Une mise à jour télécharge un programme et le lance : c'est l'endroit d'Ova où une erreur
+coûterait le plus cher. L'ADR-0033 l'avait remise à plus tard, faute de signatures.
+
+**Décision.**
+
+- **Ce qui est signé est une liste** : `SHA256SUMS`, dont la première ligne est le numéro de
+  version, et les suivantes les sommes de tous les fichiers. Une seule signature couvre
+  tout, et le numéro avec : on ne peut pas présenter une ancienne version comme nouvelle.
+- **La signature est celle de minisign** (Ed25519), vérifiée par `minisign-verify`, sans
+  dépendance. Rien de tout cela n'est écrit par nous, et chacun peut vérifier à la main avec
+  un outil qui n'est pas le nôtre. Écarté : les signatures de GitHub et sigstore, qui font
+  confiance au compte GitHub ; or c'est lui qu'un voleur aurait.
+- **La clé secrète n'est ni dans le dépôt, ni chez GitHub.** GitHub construit et teste ; la
+  signature se fait ensuite, sur l'ordinateur de l'auteur. Le programme accepte plusieurs
+  clés, le temps d'en changer.
+- **Rien ne remplace le programme avant d'avoir fait ses preuves** : signature, version plus
+  récente que celle qui tourne, somme du fichier, puis un essai (`ova version`). Le nouveau
+  fichier est écrit à côté de l'ancien, et prend sa place d'un seul geste : une coupure de
+  courant laisse l'un ou l'autre, jamais un morceau.
+- **Personne n'est mis à jour malgré soi.** Ova dit qu'une version est parue ; on l'installe
+  d'une touche, et on redémarre quand on veut. Le serveur ne cherche rien tout seul :
+  `ova-server maj`.
+- **Ce qui sort de l'ordinateur** : au plus une fois par jour, deux petits fichiers demandés
+  en HTTPS à l'endroit où les versions sont publiées, par « ova », sans rien dire d'autre.
+  `updates = false` arrête cela.
+
+**Construire.** Dans des conteneurs (`dist/paquets.sh`), pour que le résultat ne dépende pas
+de l'ordinateur ni n'en montre les chemins. Pour les Linux courants, sur AlmaLinux 8 : la
+glibc de 2018, encore entretenue, donc tout ce qui est plus récent convient. Pour les
+autres, sur Alpine : un fichier qui n'a besoin de rien (il lui manque l'écran sous Wayland,
+ADR-0036). Pour Windows, par GitHub avec les outils de Microsoft, la bibliothèque C dedans.
+
+**Bibliothèques.** `ureq`, petit et sans tâches de fond, avec le TLS que nous avions déjà
+(rustls et ring) et les certificats du système ; `minisign` pour signer, dans l'outil de
+publication et les tests seulement.

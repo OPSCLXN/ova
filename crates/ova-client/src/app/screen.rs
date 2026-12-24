@@ -513,14 +513,16 @@ impl App {
         left
     }
 
-    /// What this terminal can show, always in sight.
+    /// What this terminal can show, always in sight; and that there is a new version.
     fn terminal_text(&self) -> String {
+        let newer = self.newer().map(|v| format!("Ova {v} ↑ · "));
+        let newer = newer.unwrap_or_default();
         let tier = self.terminal.pixels.map_or(ImageTier::None, |p| p.tier);
         if !tier.can_image() {
-            return "images ✗ · vidéo ✗".into();
+            return format!("{newer}images ✗ · vidéo ✗");
         }
         let video = if self.terminal.video { "✓" } else { "✗" };
-        format!("images {} ✓ · vidéo {video}", tier.label())
+        format!("{newer}images {} ✓ · vidéo {video}", tier.label())
     }
 
     /// The keys that are useful right now.

@@ -14,3 +14,4 @@ mod preferences;
 mod servers;
 mod sound;
 mod talk;
+mod updating;

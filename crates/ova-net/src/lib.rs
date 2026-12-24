@@ -16,6 +16,7 @@ mod address;
 mod connection;
 mod endpoint;
 pub mod tls;
+pub mod update;
 mod video;
 
 pub use address::{ServerAddr, DEFAULT_PORT};

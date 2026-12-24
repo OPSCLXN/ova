@@ -32,7 +32,7 @@ const SESSION_CACHE: usize = 4096;
 /// toolchain, unlike aws-lc-rs); `default_provider` is deprecated only because
 /// `ring` has no post-quantum key exchange, which Ova does not require yet.
 #[allow(deprecated)]
-fn ring_provider() -> CryptoProvider {
+pub(crate) fn ring_provider() -> CryptoProvider {
     ring_crypto::default_provider()
 }
 

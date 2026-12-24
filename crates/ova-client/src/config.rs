@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use ova_net::update::Version;
 use ova_net::{Fingerprint, ServerAddr};
 use ova_proto::{MessageTarget, Secret, UserId};
 use ova_term::ImageTier;
@@ -137,6 +138,8 @@ pub struct Config {
     pub notification_text: bool,
     /// Where received files go; empty for the usual folder.
     pub downloads: String,
+    /// Whether to look for new versions of Ova, once a day.
+    pub updates: bool,
     /// Sound.
     pub audio: Audio,
     /// Camera.
@@ -155,6 +158,7 @@ impl Default for Config {
             notifications: Notifications::default(),
             notification_text: true,
             downloads: String::new(),
+            updates: true,
             audio: Audio::default(),
             video: Video::default(),
             keys: BTreeMap::new(),
@@ -369,6 +373,10 @@ struct StoredState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<u16>,
     #[serde(default)]
+    looked: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newer: Option<String>,
+    #[serde(default)]
     server: Vec<StoredServer>,
 }
 
@@ -379,6 +387,10 @@ pub struct State {
     pub servers: Vec<KnownServer>,
     /// How loud films and sounds are played, in percent, if not as they were recorded.
     pub volume: Option<u16>,
+    /// When new versions of Ova were last looked for, in seconds since 1970.
+    pub looked: u64,
+    /// The one that was newer then.
+    pub newer: Option<Version>,
 }
 
 impl State {
@@ -410,6 +422,8 @@ impl State {
         Ok(Self {
             servers: servers?,
             volume: stored.volume,
+            looked: stored.looked,
+            newer: stored.newer.and_then(|v| v.parse().ok()),
         })
     }
 
@@ -445,6 +459,8 @@ impl State {
         };
         let stored = StoredState {
             volume: self.volume,
+            looked: self.looked,
+            newer: self.newer.map(|v| v.to_string()),
             server: self.servers.iter().map(server).collect(),
         };
         let text = toml::to_string(&stored)
