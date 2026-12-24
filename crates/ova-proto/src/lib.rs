@@ -6,25 +6,32 @@
 //!   stream — `[u32 len][u16 ver][u16 kind][payload]`, big-endian, bounded
 //!   against DoS. This is a hot path, so it is written by hand.
 //! - [`message`]: the **message catalogue** ([`ClientMsg`] / [`ServerMsg`]) and
-//!   shared value types, (de)serialized with `postcard` — a small, fast,
-//!   self-describing-enough format we rent rather than reinvent.
+//!   its request/reply contract, over the shared value types of [`types`];
+//!   (de)serialized with `postcard` — a small, fast format we rent rather than
+//!   reinvent.
 //!
 //! Control-plane messages travel as [`FrameKind::Control`] frames whose payload
 //! is a postcard-encoded message. [`encode_control`] / [`decode_control`] tie
-//! the two layers together. The media plane (M5) uses QUIC datagrams, not this
-//! stream framing.
+//! the two layers together. The media plane uses QUIC datagrams and files use
+//! raw data streams; neither goes through this framing.
 #![forbid(unsafe_code)]
 
 pub mod error;
 pub mod frame;
 pub mod message;
+pub mod types;
 
 pub use error::ProtoError;
 pub use frame::{FrameDecoder, FrameKind, MAX_FRAME_LEN, PROTOCOL_VERSION};
 pub use message::{
-    Attachment, Channel, ChannelId, ChannelKind, ChannelOverride, ChatMessage, ClientMsg, DmId,
-    ErrorCode, GuildSummary, Member, MessageId, MessageTarget, OverrideTarget, Permissions,
-    Presence, Role, RoleId, ServerId, ServerMsg, SessionGrant, UserId, UserProfile, VideoSource,
+    CallEnd, ClientFrame, ClientMsg, ErrorCode, RemovalReason, Secret, ServerFrame, ServerFrameRef,
+    ServerMsg, MAX_INLINE_ATTACHMENT,
+};
+pub use types::{
+    Attachment, BanInfo, CallInfo, Channel, ChannelId, ChannelKind, ChannelOverride, ChatMessage,
+    DmId, DmSummary, GuildSummary, InviteInfo, Member, MessageId, MessageTarget, OverrideTarget,
+    Permissions, Presence, ReadState, Role, RoleId, ServerId, ServerInfo, ServerSnapshot,
+    SessionGrant, SessionId, SessionInfo, Ticket, UserId, UserProfile, VideoSource,
     VoiceParticipant,
 };
 

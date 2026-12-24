@@ -3,9 +3,10 @@
 /// An error from framing or message (de)serialization.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
-    /// A frame declared a length over [`crate::MAX_FRAME_LEN`] — refused before
-    /// allocating, to bound memory against a hostile peer.
-    #[error("frame length {0} exceeds maximum {max}", max = crate::MAX_FRAME_LEN)]
+    /// A frame declared a length over the receiver's limit (at most
+    /// [`crate::MAX_FRAME_LEN`]) — refused before allocating, to bound memory
+    /// against a hostile peer.
+    #[error("frame length {0} exceeds the limit")]
     FrameTooLong(u32),
 
     /// A frame's declared length is too small to even contain the header fields.

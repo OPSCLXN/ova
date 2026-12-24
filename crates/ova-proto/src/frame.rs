@@ -9,12 +9,15 @@
 
 use crate::error::ProtoError;
 
-/// The protocol version this build speaks.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The protocol version this build speaks. Version 2 introduced request ids and
+/// moved file contents out of the control stream.
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Maximum `len` accepted for a single control frame (16 MiB). Control messages
-/// are small; this is a generous ceiling that still bounds memory.
-pub const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
+/// Maximum `len` any control frame may declare (8 MiB): room for the snapshot of
+/// a very large server. A receiver that expects less — a server listening to a
+/// peer that has not logged in yet, say — sets its own lower limit with
+/// [`FrameDecoder::set_max_len`].
+pub const MAX_FRAME_LEN: u32 = 8 * 1024 * 1024;
 
 /// The four header bytes before the payload (`ver` + `kind`).
 const HEADER_AFTER_LEN: usize = 4;
@@ -65,9 +68,19 @@ pub fn encode_to_vec(kind: FrameKind, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Accumulates bytes from a stream and yields complete frames.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    max_len: u32,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            max_len: MAX_FRAME_LEN,
+        }
+    }
 }
 
 impl FrameDecoder {
@@ -75,6 +88,12 @@ impl FrameDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Refuse frames declaring more than `max_len` bytes (never above
+    /// [`MAX_FRAME_LEN`]). Applies from the next header read.
+    pub fn set_max_len(&mut self, max_len: u32) {
+        self.max_len = max_len.min(MAX_FRAME_LEN);
     }
 
     /// Append freshly received bytes.
@@ -101,7 +120,7 @@ impl FrameDecoder {
             return Ok(None);
         }
         let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-        if len > MAX_FRAME_LEN {
+        if len > self.max_len {
             return Err(ProtoError::FrameTooLong(len));
         }
         if (len as usize) < HEADER_AFTER_LEN {
@@ -131,11 +150,11 @@ mod tests {
 
     #[test]
     fn encode_is_golden() {
-        // payload "hi" → len = 4 + 2 = 6; ver = 1; kind = 0.
+        // payload "hi" → len = 4 + 2 = 6; ver = 2; kind = 0.
         let bytes = encode_to_vec(FrameKind::Control, b"hi");
         assert_eq!(
             bytes,
-            vec![0, 0, 0, 6, /*ver*/ 0, 1, /*kind*/ 0, 0, b'h', b'i']
+            vec![0, 0, 0, 6, /*ver*/ 0, 2, /*kind*/ 0, 0, b'h', b'i']
         );
     }
 
@@ -177,6 +196,23 @@ mod tests {
         let mut d = FrameDecoder::new();
         d.push(&(MAX_FRAME_LEN + 1).to_be_bytes());
         assert!(matches!(d.next_frame(), Err(ProtoError::FrameTooLong(_))));
+    }
+
+    #[test]
+    fn a_receiver_can_lower_the_limit() {
+        let frame = encode_to_vec(FrameKind::Control, &[0u8; 100]);
+        let mut strict = FrameDecoder::new();
+        strict.set_max_len(64);
+        strict.push(&frame);
+        assert!(matches!(
+            strict.next_frame(),
+            Err(ProtoError::FrameTooLong(104))
+        ));
+        // …but never raise it past the protocol's ceiling.
+        let mut lax = FrameDecoder::new();
+        lax.set_max_len(u32::MAX);
+        lax.push(&(MAX_FRAME_LEN + 1).to_be_bytes());
+        assert!(matches!(lax.next_frame(), Err(ProtoError::FrameTooLong(_))));
     }
 
     #[test]
