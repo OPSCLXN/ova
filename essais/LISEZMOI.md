@@ -27,3 +27,12 @@ Ce qui est filmé et les journaux restent dans `target/essais`.
 Pour retirer les images :
 
     docker rmi ova-essai-{wayland,gnome,pipewire,x11,camera}
+
+## Ce que `cargo test` parcourt
+
+    rustup component add llvm-tools
+    essais/couverture.sh                                # par crate, et les moins parcourus
+    essais/couverture.sh crates/ova-net/src/update.rs   # les lignes que rien n'a exécutées
+
+Quelques minutes, et rien d'ouvert non plus. Ce qui parle aux vrais appareils y paraît donc
+peu essayé : ce sont les essais du dessus qui s'en chargent.

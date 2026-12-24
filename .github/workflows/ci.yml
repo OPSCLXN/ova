@@ -70,6 +70,19 @@ jobs:
           rustflags: ""
       - run: cargo test --release --locked -p ova-client --test quick -- --nocapture
 
+  # How much of the code the tests go through: to know, not to forbid.
+  coverage:
+    name: couverture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+      - run: rustup component add llvm-tools
+      - run: essais/couverture.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # stops at the first failure, even before a pipe
+
   # The programs as they are published, and that they start on other systems.
   paquets:
     name: paquets Linux
