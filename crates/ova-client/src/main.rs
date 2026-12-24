@@ -86,7 +86,8 @@ fn keep_a_log() -> Result<(), String> {
     let file = options
         .open(&path)
         .map_err(|e| format!("OVA_LOG : {} : {e}", path.to_string_lossy()))?;
-    let wanted = "warn,ova=debug,ova_client=debug,ova_media=debug,ova_net=debug";
+    // The sound library takes every device let go for a failure.
+    let wanted = "warn,pulseaudio=off,ova=debug,ova_client=debug,ova_media=debug,ova_net=debug";
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(wanted))
         .with_ansi(false)

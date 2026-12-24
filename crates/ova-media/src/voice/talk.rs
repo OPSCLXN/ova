@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use nnnoiseless::DenoiseState;
 use sonora::config::{
-    AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, MaxProcessingRate, Pipeline,
+    AdaptiveDigital, EchoCanceller, EchoCanceller3Config, GainController2, HighPassFilter,
+    MaxProcessingRate, Pipeline, TransparentModeType,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -59,6 +60,11 @@ impl Default for VoiceSettings {
     }
 }
 
+/// How loud the echo is taken to be until it is known: -10 dB. As it is usually set,
+/// 0 dB, someone with headphones — who has no echo at all — would not be heard
+/// while others speak for the first seconds of a call.
+const FIRST_GUESS: f32 = 0.1;
+
 fn processing(config: Config) -> Box<AudioProcessing> {
     let format = StreamConfig::new(SAMPLE_RATE, 1);
     let config = Config {
@@ -70,14 +76,21 @@ fn processing(config: Config) -> Box<AudioProcessing> {
         },
         ..config
     };
+    let mut echo = EchoCanceller3Config::default();
+    echo.ep_strength.default_gain = FIRST_GUESS;
     let builder = AudioProcessing::builder().config(config);
+    let builder = builder.echo_canceller3_config(echo);
     Box::new(builder.capture_config(format).render_config(format).build())
 }
 
 fn echo_canceller(settings: &VoiceSettings) -> Box<AudioProcessing> {
     processing(Config {
         high_pass_filter: Some(HighPassFilter::default()),
-        echo_canceller: settings.echo.then(EchoCanceller::default),
+        echo_canceller: settings.echo.then(|| EchoCanceller {
+            // The one that notices headphones soonest.
+            transparent_mode: TransparentModeType::Hmm,
+            ..EchoCanceller::default()
+        }),
         ..Config::default()
     })
 }
@@ -474,6 +487,33 @@ mod tests {
         };
         let (with, without) = (hear(true), hear(false));
         assert!(with < without - 30.0, "{with} dB against {without} dB");
+    }
+
+    #[test]
+    fn with_headphones_both_can_speak_from_the_first_second() {
+        let (near, far) = (voice(4.0, 210.0, false), voice(4.0, 120.0, false));
+        let hear = |echo: bool| {
+            let settings = VoiceSettings {
+                echo,
+                level: false,
+                gate: false,
+                ..VoiceSettings::default()
+            };
+            let mut talker = Talker::new(settings).unwrap();
+            let mut sent = Vec::new();
+            for (i, (played, heard)) in far.chunks(480).zip(near.chunks(480)).enumerate() {
+                talker.play(played);
+                let now = Duration::from_millis(10 * (i as u64 + 1));
+                talker.hear(heard, now, |p| sent.push(p));
+            }
+            decode(&sent)
+        };
+        let (with, without) = (hear(true), hear(false));
+        for second in 0..3 {
+            let part = second * 48_000..(second + 1) * 48_000;
+            let lost = decibels(&without[part.clone()]) - decibels(&with[part]);
+            assert!(lost < 8.0, "second {second}: {lost} dB lost");
+        }
     }
 
     #[test]

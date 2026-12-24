@@ -250,3 +250,10 @@ décodeurs identiques à plus de 140 dB sur la plupart des flux, 21 à 24 dB sur
 ceux de notre encodeur entre 24 et 48 kb/s. 900 000 paquets hostiles sans
 plantage. Écho seul sur parole de synthèse : 0 à 80 paquets envoyés sur 671.
 Coût mesuré : moins de 0,2 ms pour 10 ms de son.
+
+**Réglage changé.** L'annuleur suppose d'abord un écho aussi fort que l'original :
+au casque, si deux personnes parlent dès le début de l'appel, celle qui a le
+casque n'est pas entendue pendant 6 s. On suppose un écho dix fois plus faible et
+on prend le détecteur de casque le plus rapide : -2 à -4 dB au lieu de -15 à
+-40 dB, et l'écho d'enceintes ordinaires reste ôté dès la première seconde
+(-53 dB ; -21 dB s'il est aussi fort que l'original, puis -50 dB).
