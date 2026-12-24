@@ -92,14 +92,48 @@ jobs:
         if: failure()
         run: .github/echecs.sh target/couverture/essais.txt
 
-  # The programs as they are published, and that they start on other systems.
-  paquets:
+  # The programs as they are published, and that they start: publier.yml takes them here.
+  linux:
     name: paquets Linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: dist/paquets.sh glibc statique
       - run: dist/essaie-paquets.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paquets-linux
+          path: target/paquets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: paquets Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+      - run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - run: cargo build --release --locked -p ova-client -p ova-server
+      - name: Les deux démarrent
+        run: |
+          mkdir paquets
+          copy target\release\ova.exe paquets\ova-windows-x86_64.exe
+          copy target\release\ova-server.exe paquets\ova-server-windows-x86_64.exe
+          paquets\ova-windows-x86_64.exe version
+          if ($LASTEXITCODE) { exit 1 }
+          paquets\ova-server-windows-x86_64.exe version
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paquets-windows
+          path: paquets/*
+          if-no-files-found: error
+          retention-days: 7
 
   deny:
     name: cargo-deny
