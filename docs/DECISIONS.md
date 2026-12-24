@@ -257,3 +257,27 @@ casque n'est pas entendue pendant 6 s. On suppose un écho dix fois plus faible 
 on prend le détecteur de casque le plus rapide : -2 à -4 dB au lieu de -15 à
 -40 dB, et l'écho d'enceintes ordinaires reste ôté dès la première seconde
 (-53 dB ; -21 dB s'il est aussi fort que l'original, puis -50 dB).
+
+## ADR-0035 — Vidéo : H.264, avec OpenH264 compilé dans le programme
+
+**Contexte.** Le brief laisse le choix entre `openh264` et `libvpx`. La seconde
+demande une bibliothèque installée sur chaque ordinateur.
+
+**Décision.** `openh264`, compilé à partir des sources de Cisco et inclus dans le
+binaire. Il faut un compilateur C++ pour construire Ova, rien pour s'en servir. Le
+découpage en paquets, la reprise des paquets perdus, le débit et la demande d'images
+complètes restent les nôtres.
+
+**Risque assumé.** Les images décodées viennent d'autres personnes, et c'est du C++
+qui les lit, dans le programme lui-même. Pour le limiter : une version récente, la
+taille annoncée lue d'abord et refusée si elle est déraisonnable, des flux coupés et
+abîmés dans les tests.
+
+**Brevets.** H.264 en a encore dans certains pays. La licence que Cisco paie ne
+couvre que les binaires que Cisco distribue, pas celui-ci. Sans conséquence entre
+amis ; à regarder avant une diffusion large ou payante.
+
+**Mesuré.** 640 × 360 à 15 images/s et 500 kbit/s : 39,5 dB. Une image de caméra
+720p envoyée en 360p : 2 ms pour la réduire, 2,7 pour la coder, 0,7 pour la décoder.
+Un écran 1440p envoyé en 1080p : 43 ms pour coder, donc 15 images/s tiennent. Avec
+8 % de pertes, plus de 440 images vues sur 450.
