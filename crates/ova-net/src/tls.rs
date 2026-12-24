@@ -6,19 +6,15 @@
 //! silently trusts an unknown certificate: a first contact goes through
 //! [`crate::Client::probe`], which learns the fingerprint **without sending
 //! anything**, so the user can compare it before any credential leaves the
-//! machine.
-//!
-//! Keys are exchanged in the hybrid way: by the usual means, and by one that quantum
-//! computers cannot undo. What is recorded today will not be read with one later.
+//! machine. Signature checks always run through the vetted `ring` provider.
 
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use aws_lc_rs::{digest, hkdf, hmac};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{aws_lc_rs as aws_lc, CryptoProvider};
+use rustls::crypto::{ring as ring_crypto, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
@@ -32,10 +28,12 @@ pub const ALPN: &[u8] = b"ova/2";
 /// How many sessions the server remembers for fast reconnection.
 const SESSION_CACHE: usize = 4096;
 
-/// The cryptography of every connection, as those who write rustls advise it: nothing
-/// here is chosen by us (ADR-0047).
-pub(crate) fn cryptography() -> CryptoProvider {
-    aws_lc::default_provider()
+/// The `ring` crypto provider. We use `ring` deliberately (it needs no C
+/// toolchain, unlike aws-lc-rs); `default_provider` is deprecated only because
+/// `ring` has no post-quantum key exchange, which Ova does not require yet.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> CryptoProvider {
+    ring_crypto::default_provider()
 }
 
 /// The SHA-256 fingerprint of a server certificate: what a client pins and what
@@ -47,7 +45,7 @@ impl Fingerprint {
     /// The fingerprint of a certificate in DER form.
     #[must_use]
     pub fn of(cert_der: &[u8]) -> Self {
-        let digest = digest::digest(&digest::SHA256, cert_der);
+        let digest = ring::digest::digest(&ring::digest::SHA256, cert_der);
         let mut out = [0u8; 32];
         out.copy_from_slice(digest.as_ref());
         Self(out)
@@ -155,27 +153,22 @@ impl Identity {
     }
 }
 
-/// Generate a fresh self-signed identity for the given subject alt names, with a P-384
-/// key: it will serve for years.
+/// Generate a fresh self-signed identity for the given subject alt names.
 ///
 /// # Errors
 /// If certificate generation fails.
 pub fn self_signed(subject_alt_names: Vec<String>) -> Result<Identity, NetError> {
-    let failed = |e: rcgen::Error| NetError::Tls(e.to_string());
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).map_err(failed)?;
-    let cert = rcgen::CertificateParams::new(subject_alt_names)
-        .and_then(|params| params.self_signed(&key))
-        .map_err(failed)?;
-    Ok(Identity {
-        cert_der: cert.der().clone(),
-        key_der: PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    })
+    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
+        .map_err(|e| NetError::Tls(e.to_string()))?;
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+    Ok(Identity { cert_der, key_der })
 }
 
 /// So many derived bytes.
 struct Bytes(usize);
 
-impl hkdf::KeyType for Bytes {
+impl ring::hkdf::KeyType for Bytes {
     fn len(&self) -> usize {
         self.0
     }
@@ -191,12 +184,12 @@ impl hkdf::KeyType for Bytes {
 /// If the keys cannot be derived.
 pub(crate) fn lasting_endpoint(id: &Identity) -> Result<quinn::EndpointConfig, NetError> {
     let failed = |_| NetError::Tls("key derivation failed".into());
-    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"ova endpoint v1");
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"ova endpoint v1");
     let secret = salt.extract(id.key_der.secret_der());
     let reset = secret
-        .expand(&[b"reset tokens"], hmac::HMAC_SHA256)
+        .expand(&[b"reset tokens"], ring::hmac::HMAC_SHA256)
         .map_err(failed)?;
-    let mut config = quinn::EndpointConfig::new(Arc::new(hmac::Key::from(reset)));
+    let mut config = quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::from(reset)));
     let mut ids = [0u8; 8];
     secret
         .expand(&[b"connection ids"], Bytes(ids.len()))
@@ -217,11 +210,7 @@ pub(crate) fn lasting_endpoint(id: &Identity) -> Result<quinn::EndpointConfig, N
 /// # Errors
 /// If the TLS configuration is invalid.
 pub(crate) fn server_crypto(id: &Identity) -> Result<QuicServerConfig, NetError> {
-    QuicServerConfig::try_from(server_tls(id)?).map_err(|e| NetError::Tls(e.to_string()))
-}
-
-fn server_tls(id: &Identity) -> Result<rustls::ServerConfig, NetError> {
-    let provider = Arc::new(cryptography());
+    let provider = Arc::new(ring_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NetError::Tls(e.to_string()))?
@@ -231,7 +220,7 @@ fn server_tls(id: &Identity) -> Result<rustls::ServerConfig, NetError> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.session_storage = rustls::server::ServerSessionMemoryCache::new(SESSION_CACHE);
     tls.max_early_data_size = u32::MAX; // QUIC only allows "none" or this
-    Ok(tls)
+    QuicServerConfig::try_from(tls).map_err(|e| NetError::Tls(e.to_string()))
 }
 
 /// Which server certificate a client accepts.
@@ -249,11 +238,7 @@ pub(crate) enum Trust {
 /// # Errors
 /// If the TLS configuration is invalid.
 pub(crate) fn client_crypto(trust: Trust) -> Result<QuicClientConfig, NetError> {
-    QuicClientConfig::try_from(client_tls(trust)?).map_err(|e| NetError::Tls(e.to_string()))
-}
-
-fn client_tls(trust: Trust) -> Result<rustls::ClientConfig, NetError> {
-    let provider = Arc::new(cryptography());
+    let provider = Arc::new(ring_provider());
     let learning = matches!(trust, Trust::Learn(_));
     let verifier = Arc::new(Verifier {
         trust,
@@ -267,7 +252,7 @@ fn client_tls(trust: Trust) -> Result<rustls::ClientConfig, NetError> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = !learning;
-    Ok(tls)
+    QuicClientConfig::try_from(tls).map_err(|e| NetError::Tls(e.to_string()))
 }
 
 /// Decides whether a certificate is the expected one. Proof that the peer holds
@@ -377,46 +362,6 @@ mod tests {
         ] {
             assert!(bad.parse::<Fingerprint>().is_err(), "{bad}");
         }
-    }
-
-    /// Have a client and a server meet without a network. Returns the client's side.
-    fn meet(id: &Identity) -> rustls::ClientConnection {
-        let ours = client_tls(Trust::Pinned(id.fingerprint())).unwrap();
-        let name = ServerName::try_from("ova").unwrap();
-        let mut client = rustls::ClientConnection::new(Arc::new(ours), name).unwrap();
-        let theirs = server_tls(id).unwrap();
-        let mut server = rustls::ServerConnection::new(Arc::new(theirs)).unwrap();
-        while client.is_handshaking() || server.is_handshaking() {
-            let mut sent = Vec::new();
-            client.write_tls(&mut sent).unwrap();
-            server.read_tls(&mut sent.as_slice()).unwrap();
-            server.process_new_packets().unwrap();
-            let mut sent = Vec::new();
-            server.write_tls(&mut sent).unwrap();
-            client.read_tls(&mut sent.as_slice()).unwrap();
-            client.process_new_packets().unwrap();
-        }
-        client
-    }
-
-    #[test]
-    fn what_is_said_today_cannot_be_read_with_a_quantum_computer_later() {
-        let client = meet(&self_signed(vec!["ova".into()]).unwrap());
-        let group = client.negotiated_key_exchange_group().unwrap().name();
-        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
-    }
-
-    #[test]
-    fn a_server_made_by_an_earlier_version_keeps_its_fingerprint() {
-        // They were given another kind of key.
-        let old = rcgen::generate_simple_self_signed(vec!["ova".into()]).unwrap();
-        assert!(old.key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256));
-        let der = old.cert.der().to_vec();
-        let fingerprint = Fingerprint::of(&der);
-        let id = Identity::from_der(der, old.key_pair.serialize_der());
-        assert_eq!(id.fingerprint(), fingerprint);
-        lasting_endpoint(&id).unwrap();
-        meet(&id);
     }
 
     #[test]

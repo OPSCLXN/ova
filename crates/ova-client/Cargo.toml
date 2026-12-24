@@ -44,7 +44,7 @@ image.workspace = true
 # To publish versions of Ova, as its authors do.
 minisign.workspace = true
 minisign-verify.workspace = true
-aws-lc-rs.workspace = true
+ring.workspace = true
 
 [[bin]]
 name = "ova"

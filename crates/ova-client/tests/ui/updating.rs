@@ -38,7 +38,7 @@ impl Publisher {
     fn publish(&self, version: Version) {
         let program = format!("#!/bin/sh\necho ova {version}\n");
         let name = file_name("ova");
-        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, program.as_bytes());
+        let sum = ring::digest::digest(&ring::digest::SHA256, program.as_bytes());
         std::fs::write(self.at.join(&name), program).unwrap();
         let list = Release::list(version, &[(name, sum.as_ref().try_into().unwrap())]);
         let signature = minisign::sign(None, &self.keys.sk, list.as_bytes(), None, None);

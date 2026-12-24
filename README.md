@@ -85,8 +85,7 @@ jour.
 ## Vie privée
 
 - Tout ce qui circule est chiffré entre vous et le serveur (QUIC, TLS 1.3), et le serveur
-  est reconnu à son empreinte. Les clés sont échangées d'une façon qu'un ordinateur
-  quantique ne saurait pas défaire plus tard.
+  est reconnu à son empreinte.
 - **Ce n'est pas du chiffrement de bout en bout** : la personne qui tient le serveur peut
   lire ce qui y est écrit. Choisissez un serveur tenu par quelqu'un de confiance, ou le
   vôtre.
