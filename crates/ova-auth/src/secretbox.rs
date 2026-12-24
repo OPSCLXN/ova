@@ -38,6 +38,15 @@ impl SecretKey {
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
+
+    /// A keyed hash (hex) of `data` for one `purpose`. Used to store short codes:
+    /// unlike a plain hash, it cannot be brute-forced from a stolen database
+    /// without this key.
+    #[must_use]
+    pub fn tag(&self, purpose: &str, data: &[u8]) -> String {
+        let subkey = blake3::derive_key(&format!("ova 2026 tag {purpose}"), &self.0);
+        blake3::keyed_hash(&subkey, data).to_hex().to_string()
+    }
 }
 
 impl std::fmt::Debug for SecretKey {
@@ -124,5 +133,15 @@ mod tests {
             format!("{:?}", SecretKey::from_bytes([7; 32])),
             "SecretKey(**redacted**)"
         );
+    }
+
+    #[test]
+    fn tags_depend_on_key_purpose_and_data() {
+        let (k1, k2) = (SecretKey::generate(), SecretKey::generate());
+        let t = k1.tag("mail", b"ABCD");
+        assert_eq!(t, k1.tag("mail", b"ABCD"));
+        assert_ne!(t, k2.tag("mail", b"ABCD"));
+        assert_ne!(t, k1.tag("reset", b"ABCD"));
+        assert_ne!(t, k1.tag("mail", b"ABCE"));
     }
 }

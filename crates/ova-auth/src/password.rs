@@ -4,6 +4,8 @@
 //! embeds the algorithm, parameters, salt and hash). `argon2::Argon2::default()`
 //! is Argon2id with the crate's recommended parameters.
 
+use std::sync::OnceLock;
+
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -35,6 +37,14 @@ pub fn verify_password(plain: &str, phc: &str) -> Result<bool, AuthError> {
     Ok(Argon2::default()
         .verify_password(plain.as_bytes(), &parsed)
         .is_ok())
+}
+
+/// Spend exactly the time a real verification takes, for an account that does
+/// not exist: otherwise the response time would tell which addresses have one.
+pub fn verify_nothing(plain: &str) {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    let phc = DUMMY.get_or_init(|| hash_password("no such account").unwrap_or_default());
+    let _ = std::hint::black_box(verify_password(plain, phc));
 }
 
 #[cfg(test)]

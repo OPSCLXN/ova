@@ -34,42 +34,75 @@ pub fn verify_code(code: &str, stored_hash_hex: &str) -> bool {
     token::verify_token(&normalize(code), stored_hash_hex)
 }
 
+/// A short code to e-mail to someone: 8 symbols (40 random bits), grouped in
+/// fours. Short enough to type, and safe because the server accepts only a few
+/// attempts within a limited time.
+#[must_use]
+pub fn short_code() -> String {
+    let mut bytes = [0u8; 5];
+    OsRng.fill_bytes(&mut bytes);
+    group(&symbols(&bytes))
+}
+
 /// One 16-symbol code: 80 random bits → base32, grouped in fours.
 fn one_code() -> String {
-    let mut bytes = [0u8; 10]; // 80 bits → exactly 16 base32 symbols
+    let mut bytes = [0u8; 10];
     OsRng.fill_bytes(&mut bytes);
-    let mut raw = String::with_capacity(16);
+    group(&symbols(&bytes))
+}
+
+/// Encode bytes (a multiple of 5) in our base32 alphabet, 8 symbols per 5 bytes.
+fn symbols(bytes: &[u8]) -> String {
+    let mut raw = String::with_capacity(bytes.len() / 5 * 8);
     let (groups, _) = bytes.as_chunks::<5>();
     for chunk in groups {
-        let v = (u64::from(chunk[0]) << 32)
-            | (u64::from(chunk[1]) << 24)
-            | (u64::from(chunk[2]) << 16)
-            | (u64::from(chunk[3]) << 8)
-            | u64::from(chunk[4]);
+        let v = chunk.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
         for i in 0..8 {
             let idx = ((v >> (35 - 5 * i)) & 0x1f) as usize;
             raw.push(ALPHABET[idx] as char);
         }
     }
-    // Group as XXXX-XXXX-XXXX-XXXX.
+    raw
+}
+
+/// `ABCDEFGH` → `ABCD-EFGH`.
+fn group(raw: &str) -> String {
     raw.as_bytes()
         .chunks(4)
-        .map(|c| std::str::from_utf8(c).unwrap())
+        .map(|c| std::str::from_utf8(c).expect("ASCII alphabet"))
         .collect::<Vec<_>>()
         .join("-")
 }
 
-/// Canonicalize user input: uppercase, drop dashes/whitespace.
-fn normalize(code: &str) -> String {
+/// Canonicalize user input: uppercase, drop dashes/whitespace, and read the
+/// letters our alphabet leaves out as the digits they get mistaken for.
+#[must_use]
+pub fn normalize(code: &str) -> String {
     code.chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_codes_are_typeable_and_forgiving() {
+        let code = short_code();
+        assert_eq!(code.len(), 9, "{code}");
+        assert_eq!(
+            normalize(&code.to_lowercase().replace('-', " ")),
+            normalize(&code)
+        );
+        assert_ne!(short_code(), short_code());
+        assert_eq!(normalize("oO-iIlL"), "001111");
+    }
 
     #[test]
     fn generates_distinct_wellformed_codes() {

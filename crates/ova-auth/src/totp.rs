@@ -35,24 +35,43 @@ pub fn generate(issuer: &str, account: &str) -> TotpSetup {
     TotpSetup { secret_b32, uri }
 }
 
-/// Verify a `code` (current time, within skew) against a base32 secret.
+/// The time step a `code` belongs to, if it is valid at `unix_secs` (within
+/// skew). A caller that remembers the last step it accepted, and refuses any that
+/// is not newer, makes every code single-use — otherwise a code seen over
+/// someone's shoulder stays good for up to a minute and a half.
 ///
 /// # Errors
-/// If the secret is not valid base32 or the system clock is unavailable.
-pub fn verify(secret_b32: &str, code: &str) -> Result<bool, AuthError> {
+/// If the secret is not valid base32.
+pub fn matching_step(
+    secret_b32: &str,
+    code: &str,
+    unix_secs: u64,
+) -> Result<Option<u64>, AuthError> {
     let totp = build(secret_b32)?;
-    totp.check_current(code)
-        .map_err(|e| AuthError::Totp(e.to_string()))
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if code.len() != DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let now = unix_secs / STEP;
+    let skew = u64::from(SKEW);
+    let mut found = None;
+    for step in now.saturating_sub(skew)..=now + skew {
+        // Compare every candidate in full: no early exit to time.
+        let expected = totp.generate(step * STEP);
+        let same = blake3::hash(expected.as_bytes()) == blake3::hash(code.as_bytes());
+        if same {
+            found = Some(step);
+        }
+    }
+    Ok(found)
 }
 
-/// The current code for a secret (used by the client to confirm enrollment).
+/// The code an authenticator app shows at `unix_secs`.
 ///
 /// # Errors
-/// If the secret is invalid or the system clock is unavailable.
-pub fn current_code(secret_b32: &str) -> Result<String, AuthError> {
-    let totp = build(secret_b32)?;
-    totp.generate_current()
-        .map_err(|e| AuthError::Totp(e.to_string()))
+/// If the secret is not valid base32.
+pub fn code_at(secret_b32: &str, unix_secs: u64) -> Result<String, AuthError> {
+    Ok(build(secret_b32)?.generate(unix_secs))
 }
 
 /// Build a `TOTP` from a base32 secret with Ova's fixed parameters.
@@ -110,18 +129,11 @@ mod tests {
     }
 
     #[test]
-    fn generate_then_verify_current() {
+    fn enrolment_gives_an_app_what_it_needs() {
         let setup = generate("Ova", "sano");
         assert!(setup.uri.starts_with("otpauth://totp/Ova:sano?secret="));
         assert!(setup.uri.contains("digits=6"));
-        let code = current_code(&setup.secret_b32).unwrap();
-        assert!(verify(&setup.secret_b32, &code).unwrap());
-        assert!(!verify(&setup.secret_b32, "000000").unwrap());
-    }
-
-    #[test]
-    fn invalid_secret_is_error() {
-        assert!(verify("not valid base32!!!", "123456").is_err());
+        assert!(code_at("not valid base32!!!", 0).is_err());
     }
 
     #[test]
@@ -129,5 +141,25 @@ mod tests {
         let uri = provisioning_uri("AAAA", "Ova Chat", "a b@c");
         assert!(uri.contains("Ova%20Chat"));
         assert!(uri.contains("a%20b%40c"));
+    }
+
+    #[test]
+    fn a_code_belongs_to_one_step_and_expires() {
+        let secret = generate("Ova", "sano").secret_b32;
+        let at = 1_700_000_010u64;
+        let step = at / STEP;
+        let code = code_at(&secret, at).unwrap();
+        assert_eq!(matching_step(&secret, &code, at).unwrap(), Some(step));
+        assert_eq!(
+            matching_step(&secret, &code, at + STEP).unwrap(),
+            Some(step)
+        );
+        assert_eq!(matching_step(&secret, &code, at + 3 * STEP).unwrap(), None);
+        let spaced = format!("{} {}", &code[..3], &code[3..]);
+        assert_eq!(matching_step(&secret, &spaced, at).unwrap(), Some(step));
+        for bad in ["", "12345", "1234567", "abcdef"] {
+            assert_eq!(matching_step(&secret, bad, at).unwrap(), None);
+        }
+        assert!(matching_step("pas du base32 !", &code, at).is_err());
     }
 }
