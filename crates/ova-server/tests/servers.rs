@@ -74,6 +74,9 @@ async fn members_learn_who_comes_and_goes() {
     let h = Harness::new().await;
     let (mut a, mut b, mut c, s) = community(&h).await;
     let mut d = h.user("dave").await;
+    let general = MessageTarget::Channel(a.open(s).await.channels[0].id);
+    let before = a.say(general, "avant dave").await;
+    b.events();
     let code = a.invite(s).await;
     // Typed by hand, without care.
     let typed = code.to_lowercase().replace('-', " ");
@@ -87,6 +90,13 @@ async fn members_learn_who_comes_and_goes() {
     assert!(matches!(&got[1], ServerMsg::Presence { user, .. } if *user == d.id));
     let state = d.open(s).await;
     assert_eq!((state.members.len(), state.online.len()), (4, 4));
+    // What was said before he came is not news to him, only to the others.
+    let left = |state: &ova_proto::ServerSnapshot| {
+        let read = state.reads.iter().find(|r| r.target == general).unwrap();
+        (read.last_read, read.unread)
+    };
+    assert_eq!(left(&state), (before.id, 0));
+    assert_eq!(left(&b.open(s).await), (0, 1));
     // Joining twice is harmless.
     let r = d.ask(ClientMsg::JoinInvite { code }).await;
     assert!(matches!(r, ServerMsg::JoinedServer { .. }));
@@ -132,7 +142,13 @@ async fn a_private_channel_does_not_exist_for_others() {
     let msg = a.say(target, "chut @carol").await;
 
     // Those with the role see it and hear of it.
-    let sees = |state: ova_proto::ServerSnapshot, ch| state.channels.iter().any(|c| c.id == ch);
+    let sees = |state: ova_proto::ServerSnapshot, ch| {
+        let channel = state.channels.iter().any(|c| c.id == ch);
+        let target = MessageTarget::Channel(ch);
+        let read = state.reads.iter().any(|r| r.target == target);
+        assert_eq!(channel, read);
+        channel
+    };
     assert!(sees(b.open(s).await, secret));
     assert!(b
         .events()

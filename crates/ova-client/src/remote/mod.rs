@@ -67,6 +67,8 @@ pub enum NetEvent {
         /// The whole state ([`ServerMsg::Synced`]) if the session was resumed;
         /// otherwise the user must log in.
         sync: Option<Box<ServerMsg>>,
+        /// What happened while that was on its way, and may be part of it or not.
+        meanwhile: Vec<ServerMsg>,
     },
     /// The answer to a request made with [`Remote::send`].
     Reply {
@@ -357,11 +359,9 @@ impl Keeper {
         self.tell(NetEvent::Connected {
             info: greeted.info,
             sync: greeted.sync,
+            meanwhile: greeted.events,
         })
         .await;
-        for event in greeted.events {
-            self.tell(NetEvent::Event(event)).await;
-        }
 
         conn.allow_data_streams(PARALLEL_DOWNLOADS);
         let mut helpers = JoinSet::new();
@@ -446,8 +446,6 @@ impl Keeper {
                 ) => expired = true,
                 (Some(SYNC), msg @ ServerMsg::Synced { .. }) => sync = Some(Box::new(msg)),
                 (Some(SYNC), _) if expired => {}
-                // It may or may not be part of the state being sent. Counting a
-                // message twice is harmless; missing it would not be.
                 (None, event) => events.push(event),
                 (Some(_), other) => {
                     tracing::warn!("accueil inattendu : {}", kind(&other));

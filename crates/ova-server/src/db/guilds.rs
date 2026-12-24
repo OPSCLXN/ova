@@ -876,12 +876,34 @@ impl Db {
     /// # Errors
     /// On a database failure.
     pub async fn member(&self, server: ServerId, user: UserId) -> Result<Option<Member>, DbError> {
-        // Used when someone joins: servers are small enough, joins rare enough.
-        Ok(self
-            .list_members(server)
-            .await?
-            .into_iter()
-            .find(|m| m.user.id == user))
+        self.call(move |c| {
+            let key = params![sql_id(server), sql_id(user)];
+            let found = one(
+                c,
+                "SELECT u.id, u.handle, u.display_name, m.nickname
+                 FROM members m JOIN users u ON u.id = m.user_id
+                 WHERE m.server_id = ?1 AND m.user_id = ?2",
+                key,
+                |r| Ok((profile_row(r)?, r.get(3)?)),
+            )?;
+            let Some((user, nickname)) = found else {
+                return Ok(None);
+            };
+            let roles = many(
+                c,
+                "SELECT a.role_id FROM role_assignments a
+                 JOIN roles r ON r.id = a.role_id AND r.position > 0
+                 WHERE a.server_id = ?1 AND a.user_id = ?2 ORDER BY r.position DESC",
+                key,
+                |r| id_col(r, 0),
+            )?;
+            Ok(Some(Member {
+                user,
+                nickname,
+                roles,
+            }))
+        })
+        .await
     }
 }
 

@@ -648,13 +648,27 @@ ne jamais s'afficher ; un appel ou une présence pouvait rester sur un état dé
 **Décision.**
 - Le client garde ce qu'il entend tant qu'une partie de l'état est attendue, et le rejoue
   par-dessus à son arrivée (`Model::expect`).
-- Le serveur annonce qui est là, qui est dans un appel et ce que devient une conversation
-  l'un après l'autre, tel que c'est à cet instant.
+- Le serveur annonce qui est là, qui est dans un appel, qui entre ou sort et ce que devient
+  une conversation l'un après l'autre, tel que c'est à cet instant.
 - Un compte de messages non lus dit jusqu'à quel message il a été fait
   (`ReadState::counted_to`) ; le client y ajoute ce qu'il a entendu ensuite. Une mention
   qui apparaît ou disparaît est signalée à ceux qu'elle concerne, s'ils sont dans la
   conversation.
+- La description d'un serveur dit ce qui reste à lire dans chacun de ses salons : un salon
+  qui s'ouvre à quelqu'un arrive avec ce qui s'y est dit.
 
 **Conséquence.** Le protocole change avant toute publication : client et serveur d'avant et
 d'après cette décision ne vont pas ensemble. L'essai `tests/ui/storm.rs` fait arriver des
 appareils en pleine tempête et vérifie qu'ils finissent tous par savoir la même chose.
+
+## ADR-0050 — Un numéro ne sert qu'une fois
+
+**Contexte.** SQLite redonne le numéro de la dernière ligne supprimée. Un salon créé juste
+après la suppression d'un autre pouvait donc porter le même numéro : un appareil qui avait
+manqué la suppression prenait le nouveau pour l'ancien, avec ses messages et ses non-lus.
+Seuls les messages y échappaient.
+
+**Décision.** Comptes, sessions, conversations, serveurs, salons et rôles reçoivent des
+numéros qui ne reviennent jamais (`AUTOINCREMENT`). La base passe pour cela en version 3 :
+les tables concernées sont refaites à l'identique, après la copie de sauvegarde qui précède
+toute mise à niveau.

@@ -107,7 +107,7 @@ impl Restless {
     }
 
     async fn act(&mut self, scene: &Scene) {
-        let what = self.dice.throw(28);
+        let what = self.dice.throw(30);
         let owner = self.id == scene.bob;
         let msg = match what {
             0..=6 => {
@@ -163,10 +163,14 @@ impl Restless {
                     n => Some(format!("Surnom {n}")),
                 },
             },
-            18 if self.id != scene.alice && !owner => ClientMsg::LeaveServer {
+            18 if !owner => ClientMsg::LeaveServer {
                 server: scene.guild,
             },
-            19 => ClientMsg::JoinInvite {
+            18 | 28 if owner => ClientMsg::KickMember {
+                server: scene.guild,
+                member: scene.everyone[self.dice.throw(scene.everyone.len())],
+            },
+            19 | 28 | 29 => ClientMsg::JoinInvite {
                 code: scene.code.clone(),
             },
             20 if owner => ClientMsg::CreateChannel {
@@ -295,7 +299,13 @@ fn differences(known: &Model, truth: &Model, opened: bool) -> Vec<String> {
         }
     }
     for target in conversations(truth) {
-        let read = |m: &Model| format!("{:?}", m.unread(target));
+        let read = |m: &Model| {
+            let (unread, mentions) = m.unread(target);
+            format!(
+                "{unread}, dont {mentions} pour soi, après {}",
+                m.last_read(target)
+            )
+        };
         same(&format!("non lus de {target:?}"), read(known), read(truth));
         if !opened {
             continue;
@@ -525,8 +535,10 @@ async fn devices_that_arrive_in_the_middle_of_everything_know_the_same_in_the_en
             quiet.push(done.unwrap());
         }
     }
-    // Two stay, one of whom goes on with their call; two go.
     quiet.sort_by_key(|p| p.id);
+    let code = scene.code.clone();
+    quiet[0].ask(ClientMsg::JoinInvite { code }).await;
+    // Two stay, one of whom goes on with their call; two go.
     for gone in quiet.drain(2..) {
         gone.remote.close().await;
         gone.hearing.abort();

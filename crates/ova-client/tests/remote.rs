@@ -161,7 +161,7 @@ impl Peer {
 
     async fn connected(&mut self) -> (ServerInfo, Option<Box<ServerMsg>>) {
         self.until(|e| match e {
-            NetEvent::Connected { info, sync } => Some((info, sync)),
+            NetEvent::Connected { info, sync, .. } => Some((info, sync)),
             _ => None,
         })
         .await

@@ -306,7 +306,11 @@ impl App {
         };
         match event {
             NetEvent::Connecting => link.status = Status::Connecting,
-            NetEvent::Connected { info, sync } => {
+            NetEvent::Connected {
+                info,
+                sync,
+                meanwhile,
+            } => {
                 tracing::info!("connecté, serveur en version {}", info.version);
                 link.status = Status::Online;
                 let name = info.name.clone();
@@ -322,6 +326,11 @@ impl App {
                     Some(sync) => {
                         self.take_in(ServerMsg::clone(&sync));
                         self.after_sync(&sync);
+                        for event in meanwhile {
+                            self.call_event(&event);
+                            let out = self.model.apply_early(event, Instant::now());
+                            self.deal_with(out);
+                        }
                     }
                     // A session the server no longer knows was forgotten just
                     // before, with an explanation.

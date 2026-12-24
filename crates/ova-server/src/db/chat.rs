@@ -555,8 +555,7 @@ pub(super) fn mark_all_read(
     user: UserId,
     target: MessageTarget,
 ) -> rusqlite::Result<()> {
-    let newest = newest_message(c, target)?;
-    put_read_mark(c, user, target, newest)
+    put_read_mark(c, user, target, last_message(c)?)
 }
 
 /// The last number given to a message, whether or not it still exists.
@@ -568,18 +567,6 @@ fn last_message(c: &Connection) -> rusqlite::Result<MessageId> {
         |r| id_col(r, 0),
     )?;
     Ok(last.unwrap_or(0))
-}
-
-fn newest_message(c: &Connection, target: MessageTarget) -> rusqlite::Result<MessageId> {
-    let (kind, id) = target_cols(target);
-    Ok(one(
-        c,
-        "SELECT id FROM messages WHERE target_kind = ?1 AND target_id = ?2
-         ORDER BY id DESC LIMIT 1",
-        params![kind, id],
-        |r| id_col(r, 0),
-    )?
-    .unwrap_or(0))
 }
 
 fn put_read_mark(

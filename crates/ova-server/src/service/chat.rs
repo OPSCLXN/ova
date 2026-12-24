@@ -139,17 +139,22 @@ impl Service {
         limited(self.limits.searches.take(&me.user))?;
         let dm = self.db.open_dm_1to1(me.user, user).await?;
         // The other person hears of it with the first message.
-        let reply = self.show_dm(dm, Some(&[me.user]), Some(me.conn)).await;
+        let reply = self.show_dm(dm, |u| u == me.user, Some(me.conn)).await;
         self.tell_who_is_online(me.user, &[user]);
         reply
     }
 
-    /// Tell `people`, or else everyone in it, what a conversation now looks like.
-    async fn show_dm(&self, dm: DmId, people: Option<&[UserId]>, except: Option<ConnId>) -> Reply {
+    /// Tell those in a conversation, or `some` of them, what it now looks like.
+    async fn show_dm(
+        &self,
+        dm: DmId,
+        some: impl Fn(UserId) -> bool,
+        except: Option<ConnId>,
+    ) -> Reply {
         let _turn = self.describing.lock().await;
         let dm = self.summary(dm).await?;
-        let everyone: Vec<UserId> = dm.participants.iter().map(|p| p.id).collect();
-        let people = people.unwrap_or(&everyone).iter().copied();
+        let there = dm.participants.iter().map(|p| p.id);
+        let people: Vec<UserId> = there.filter(|u| some(*u)).collect();
         let msg = ServerMsg::DmOpened { dm };
         self.hub.push(people, except, msg.clone());
         Ok(msg)
@@ -179,7 +184,7 @@ impl Service {
             .db
             .create_group_dm(me.user, name, people.clone())
             .await?;
-        let reply = self.show_dm(dm, None, Some(me.conn)).await;
+        let reply = self.show_dm(dm, |_| true, Some(me.conn)).await;
         for user in &people {
             self.tell_who_is_online(*user, &people);
         }
@@ -195,7 +200,7 @@ impl Service {
                 "cette conversation n'a pas de nom",
             ));
         }
-        self.show_dm(dm, None, Some(me.conn)).await
+        self.show_dm(dm, |_| true, Some(me.conn)).await
     }
 
     pub(super) async fn add_to_group(&self, me: Caller, dm: DmId, user: UserId) -> Reply {
@@ -217,11 +222,13 @@ impl Service {
                 ))
             }
         }
-        let reply = self.show_dm(dm, None, Some(me.conn)).await;
+        let reply = self.show_dm(dm, |_| true, Some(me.conn)).await;
         if !self.calls.participants(target).is_empty() {
             self.announce_call(target).await;
         }
         self.introduce(user, &self.db.dm_participants(dm).await?);
+        // What was said before they came is not news to them.
+        self.tell_unread(user, target, MessageId::MAX).await;
         reply
     }
 
@@ -252,10 +259,14 @@ impl Service {
             ));
         }
         self.evict(target, me.user).await;
+        // The last to leave takes it along: there may be nothing left to show.
+        let _ = self.show_dm(dm, |_| true, None).await;
         let gone = ServerMsg::DmRemoved { dm };
-        self.hub.push([me.user], Some(me.conn), gone.clone());
-        // The last to leave takes it along.
-        let _ = self.show_dm(dm, None, None).await;
+        let _turn = self.describing.lock().await;
+        // Someone may have brought them back already.
+        if !self.db.dm_participants(dm).await?.contains(&me.user) {
+            self.hub.push([me.user], Some(me.conn), gone.clone());
+        }
         Ok(gone)
     }
 
@@ -325,10 +336,8 @@ impl Service {
         let target = MessageTarget::Dm(dm);
         let (earlier, _, _) = self.db.history(target, Some(first), 1).await?;
         if earlier.is_empty() {
-            let mut others = self.db.dm_participants(dm).await?;
-            others.retain(|p| *p != me.user);
-            self.show_dm(dm, Some(&others), None).await?;
-            self.introduce(me.user, &others);
+            self.show_dm(dm, |u| u != me.user, None).await?;
+            self.introduce(me.user, &self.db.dm_participants(dm).await?);
         }
         Ok(())
     }
@@ -443,12 +452,18 @@ impl Service {
         let there = place.audience();
         let concerned = concerned.into_iter().filter(|u| there.contains(u));
         for user in self.hub.online_among(concerned) {
-            let states = self.db.read_states(user, vec![target]).await;
-            for state in states.unwrap_or_default() {
-                if state.last_read < message {
-                    self.hub
-                        .push([user], None, ServerMsg::ReadUpdated { state });
-                }
+            self.tell_unread(user, target, message).await;
+        }
+    }
+
+    /// Tell `user` what they have left to read in `target`, unless they had read up to
+    /// `message`.
+    async fn tell_unread(&self, user: UserId, target: MessageTarget, message: MessageId) {
+        let states = self.db.read_states(user, vec![target]).await;
+        for state in states.unwrap_or_default() {
+            if state.last_read < message {
+                self.hub
+                    .push([user], None, ServerMsg::ReadUpdated { state });
             }
         }
     }

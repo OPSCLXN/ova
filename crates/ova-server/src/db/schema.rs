@@ -9,7 +9,8 @@ use rusqlite::Connection;
 use super::DbError;
 
 /// Bring `conn` up to date. `backup` receives the current version just before an
-/// existing database is changed.
+/// existing database is changed. Foreign keys must not be enforced yet: a table others
+/// refer to may have to be made again.
 pub(super) fn migrate(
     conn: &mut Connection,
     mut backup: impl FnMut(&Connection, usize) -> Result<(), DbError>,
@@ -44,7 +45,7 @@ pub(super) fn migrate(
     Ok(())
 }
 
-const MIGRATIONS: &[&str] = &[V1_FOUNDATION, V2_COMPLETE_SERVER];
+const MIGRATIONS: &[&str] = &[V1_FOUNDATION, V2_COMPLETE_SERVER, V3_LASTING_NUMBERS];
 
 /// Accounts, conversations, servers, attachments, channel overrides.
 /// `IF NOT EXISTS` throughout: databases created before versioning have it all.
@@ -245,3 +246,181 @@ ALTER TABLE invites ADD COLUMN uses INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX idx_invites_server ON invites(server_id);
 CREATE INDEX idx_assignments_role ON role_assignments(role_id);
 ";
+
+/// A number once given is never given again, even when what bore it is gone: a device
+/// that missed the deletion would take the new one for the old.
+///
+/// `AUTOINCREMENT` cannot be added to a table, so each is made again, the way SQLite
+/// recommends: <https://www.sqlite.org/lang_altertable.html#otheralter>.
+const V3_LASTING_NUMBERS: &str = "
+CREATE TABLE new_users (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    handle         TEXT NOT NULL UNIQUE,
+    display_name   TEXT NOT NULL,
+    email          TEXT NOT NULL UNIQUE,
+    created_ms     INTEGER NOT NULL,
+    email_verified INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO new_users SELECT id, handle, display_name, email, created_ms, email_verified
+    FROM users;
+DROP TABLE users;
+ALTER TABLE new_users RENAME TO users;
+
+CREATE TABLE new_sessions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    token_hash   TEXT NOT NULL UNIQUE,
+    device       TEXT NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL
+);
+INSERT INTO new_sessions SELECT id, user_id, token_hash, device, created_ms, last_seen_ms
+    FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE new_sessions RENAME TO sessions;
+CREATE INDEX idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE new_dms (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    is_group   INTEGER NOT NULL DEFAULT 0,
+    name       TEXT,
+    created_by INTEGER
+);
+INSERT INTO new_dms SELECT id, is_group, name, created_by FROM dms;
+DROP TABLE dms;
+ALTER TABLE new_dms RENAME TO dms;
+
+CREATE TABLE new_servers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id   INTEGER NOT NULL REFERENCES users(id),
+    name       TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+INSERT INTO new_servers SELECT id, owner_id, name, created_ms FROM servers;
+DROP TABLE servers;
+ALTER TABLE new_servers RENAME TO servers;
+
+CREATE TABLE new_channels (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    kind      INTEGER NOT NULL,   -- 0 = text, 1 = voice
+    name      TEXT NOT NULL,
+    topic     TEXT NOT NULL DEFAULT '',
+    position  INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO new_channels SELECT id, server_id, kind, name, topic, position FROM channels;
+DROP TABLE channels;
+ALTER TABLE new_channels RENAME TO channels;
+CREATE INDEX idx_channels_server ON channels(server_id, position);
+
+CREATE TABLE new_roles (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id INTEGER NOT NULL REFERENCES servers(id),
+    name      TEXT NOT NULL,
+    color     INTEGER NOT NULL DEFAULT 0,
+    position  INTEGER NOT NULL DEFAULT 0,
+    perms     INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO new_roles SELECT id, server_id, name, color, position, perms FROM roles;
+DROP TABLE roles;
+ALTER TABLE new_roles RENAME TO roles;
+CREATE INDEX idx_roles_server ON roles(server_id, position);
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One of everything, as a server of version 2 left it.
+    const FULL: &str = "
+        INSERT INTO users VALUES (7, 'sano', 'Sano', 'sano@example.com', 5, 1);
+        INSERT INTO users VALUES (9, 'lina', 'Lina', 'lina@example.com', 6, 0);
+        INSERT INTO credentials VALUES (7, 'phc');
+        INSERT INTO sessions VALUES (3, 7, 'vif', 'pc', 1, 2);
+        INSERT INTO dms VALUES (4, 1, 'Trio', 7);
+        INSERT INTO dm_participants VALUES (4, 7), (4, 9);
+        INSERT INTO servers VALUES (5, 7, 'Atelier', 8);
+        INSERT INTO members VALUES (5, 7, NULL, 8), (5, 9, 'Li', 8);
+        INSERT INTO channels VALUES (6, 5, 1, 'vocal', 'au calme', 2);
+        INSERT INTO roles VALUES (2, 5, 'Admin', 255, 1, 3);
+        INSERT INTO role_assignments VALUES (5, 9, 2);
+        INSERT INTO channel_overrides VALUES (6, 0, 2, 1, 0);
+        INSERT INTO messages VALUES (20, 1, 6, 9, 'coucou', 9, NULL, NULL);
+        INSERT INTO mentions VALUES (7, 20);
+        INSERT INTO read_marks VALUES (9, 1, 6, 20);";
+
+    const REBUILT: [&str; 6] = ["users", "sessions", "dms", "servers", "channels", "roles"];
+
+    /// Everything in a table, written out.
+    fn rows(c: &Connection, table: &str) -> Vec<String> {
+        let mut query = c.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let width = query.column_count();
+        let row = |r: &rusqlite::Row<'_>| {
+            let cells = (0..width).map(|i| format!("{:?}", r.get_ref(i).unwrap()));
+            Ok(cells.collect::<Vec<_>>().join(", "))
+        };
+        let rows = query.query_map([], row).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn names(c: &Connection, kind: &str) -> Vec<String> {
+        let all = "SELECT name FROM sqlite_master WHERE type = ?1 ORDER BY name";
+        let mut query = c.prepare(all).unwrap();
+        let names = query.query_map([kind], |r| r.get(0)).unwrap();
+        names.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn making_the_tables_again_loses_nothing_and_no_number_comes_back() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for sql in &MIGRATIONS[..2] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", 2).unwrap();
+        c.execute_batch(FULL).unwrap();
+        let tables = names(&c, "table");
+        let indexes = names(&c, "index");
+        let content = |c: &Connection| -> Vec<_> {
+            let tables = tables.iter().filter(|t| *t != "sqlite_sequence");
+            tables.map(|t| (t.clone(), rows(c, t))).collect()
+        };
+        let before = content(&c);
+
+        let mut copied = None;
+        migrate(&mut c, |_, version| {
+            copied = Some(version);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied, Some(2), "a copy is made first");
+        assert_eq!(content(&c), before);
+        assert_eq!(names(&c, "table"), tables);
+        assert_eq!(names(&c, "index"), indexes);
+
+        // Everything still refers to what it did.
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let broken = rows(&c, "pragma_foreign_key_check");
+        assert!(broken.is_empty(), "{broken:?}");
+        let refused = c.execute("DELETE FROM users WHERE id = 7", []);
+        assert!(refused.is_err(), "foreign keys are enforced");
+
+        // The last of each goes: the next one does not take its number.
+        c.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for table in REBUILT {
+            let last = |c: &Connection| -> i64 {
+                let sql = format!("SELECT seq FROM sqlite_sequence WHERE name = '{table}'");
+                c.query_row(&sql, [], |r| r.get(0)).unwrap()
+            };
+            let given = last(&c);
+            c.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            assert_eq!(last(&c), given, "{table}");
+        }
+        c.execute(
+            "INSERT INTO channels (server_id, kind, name) VALUES (5, 0, 'n')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(c.last_insert_rowid(), 7);
+    }
+}

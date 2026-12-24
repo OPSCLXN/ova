@@ -422,6 +422,8 @@ pub struct ServerSnapshot {
     pub channels: Vec<Channel>,
     /// The member's effective permissions in each of `channels`, same order.
     pub channel_permissions: Vec<Permissions>,
+    /// What the member has left to read in each of `channels`.
+    pub reads: Vec<ReadState>,
     /// The member's server-wide permissions.
     pub permissions: Permissions,
     /// Roles, by ascending position (`@everyone` first).

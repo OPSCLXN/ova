@@ -197,11 +197,14 @@ impl Service {
             })
             .filter(|c| !c.participants.is_empty())
             .collect();
+        let readable = channels.iter().map(|c| MessageTarget::Channel(c.id));
+        let reads = self.db.read_states(me.user, readable.collect()).await?;
         Ok(ServerMsg::ServerState {
             state: Box::new(ServerSnapshot {
                 server: access.guild.clone(),
                 channels,
                 channel_permissions,
+                reads,
                 permissions: access.permissions(me.user).unwrap_or_default(),
                 roles: access.sorted_roles(),
                 members: self.db.list_members(server).await?,
@@ -279,6 +282,10 @@ impl Service {
         }
         self.access.invalidate(server);
         self.refresh_calls(server).await; // hang up on them if need be
+        let _turn = self.describing.lock().await;
+        if self.db.member(server, user).await?.is_some() {
+            return Ok(()); // they are back already
+        }
         let others = access.members.keys().copied().filter(|m| *m != user);
         self.hub.push(
             others,
@@ -710,15 +717,19 @@ impl Service {
             .copied()
             .filter(|m| *m != me.user)
             .collect();
-        if let Some(member) = self.db.member(server, me.user).await? {
-            self.hub.push(
-                others.iter().copied(),
-                None,
-                ServerMsg::MemberJoined { server, member },
-            );
-        }
         let joined = ServerMsg::JoinedServer { server: guild };
-        self.hub.push([me.user], Some(me.conn), joined.clone());
+        {
+            let _turn = self.describing.lock().await;
+            // They may have been removed already.
+            if let Some(member) = self.db.member(server, me.user).await? {
+                self.hub.push(
+                    others.iter().copied(),
+                    None,
+                    ServerMsg::MemberJoined { server, member },
+                );
+                self.hub.push([me.user], Some(me.conn), joined.clone());
+            }
+        }
         self.introduce(me.user, &others);
         Ok(joined)
     }

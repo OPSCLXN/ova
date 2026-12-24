@@ -106,9 +106,10 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         // Deleted messages and accounts must not linger in free pages.
         conn.pragma_update(None, "secure_delete", "FAST")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.set_prepared_statement_cache_capacity(128);
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         schema::migrate(&mut conn, backup)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })

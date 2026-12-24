@@ -23,8 +23,8 @@ use std::time::Duration;
 use ova_auth::{AuthError, SecretKey};
 use ova_net::CloseCode;
 use ova_proto::{
-    ClientFrame, ClientMsg, ErrorCode, Presence, ServerId, ServerInfo, ServerMsg, SessionId,
-    UserId, UserProfile,
+    ClientFrame, ClientMsg, ErrorCode, Presence, RemovalReason, ServerId, ServerInfo, ServerMsg,
+    SessionId, UserId, UserProfile,
 };
 use ova_store::{BlobStore, StoreError};
 use tokio::sync::Semaphore;
@@ -230,7 +230,8 @@ pub struct Service {
     /// two things told at once, the older could otherwise be heard last, and
     /// believed until the next change.
     telling: Arc<Mutex<()>>,
-    /// The same for direct conversations, which are described from the database.
+    /// The same for what is read from the database: conversations, names, and who
+    /// belongs to a server.
     describing: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -305,7 +306,10 @@ impl Service {
             ServerMsg::LoginOk { .. } | ServerMsg::SessionResumed { .. }
         );
         let told = match &reply {
-            ServerMsg::VoiceState { .. } | ServerMsg::DmOpened { .. } => Some(reply.clone()),
+            ServerMsg::VoiceState { .. }
+            | ServerMsg::DmOpened { .. }
+            | ServerMsg::DmRemoved { .. }
+            | ServerMsg::JoinedServer { .. } => Some(reply.clone()),
             _ => None,
         };
         st.link.reply(frame.id, reply).await;
@@ -313,14 +317,17 @@ impl Service {
             // Only now, so that events never precede the login they depend on.
             self.go_online(st).await;
         }
-        if let Some(told) = told {
-            self.correct(&st.link, told).await;
+        if let (Some(told), Ok(me)) = (told, st.caller()) {
+            if let Err(e) = self.correct(&st.link, me.user, told).await {
+                tracing::warn!("état non confirmé : {}", e.detail);
+            }
         }
     }
 
-    /// `told` was just answered, and describes something that may have changed before
-    /// the answer left: the change was then heard too early, and must be told again.
-    async fn correct(&self, link: &Link, told: ServerMsg) {
+    /// `told` was just answered to `me`, and describes something that may have changed
+    /// before the answer left: the change was then heard too early, and must be told
+    /// again.
+    async fn correct(&self, link: &Link, me: UserId, told: ServerMsg) -> Result<(), Fail> {
         match told {
             ServerMsg::VoiceState {
                 target,
@@ -337,15 +344,32 @@ impl Service {
             }
             ServerMsg::DmOpened { dm: told } => {
                 let _turn = self.describing.lock().await;
-                match self.db.dm_summary(told.id).await {
-                    Ok(Some(dm)) if dm != told => {
-                        link.push(&Arc::new(ServerMsg::DmOpened { dm }));
-                    }
-                    _ => {}
+                let now = self.db.dm_summary(told.id).await?;
+                match now.filter(|dm| dm.participants.iter().any(|p| p.id == me)) {
+                    Some(dm) if dm == told => {}
+                    Some(dm) => link.push(&Arc::new(ServerMsg::DmOpened { dm })),
+                    None => link.push(&Arc::new(ServerMsg::DmRemoved { dm: told.id })),
+                }
+            }
+            ServerMsg::DmRemoved { dm } => {
+                let _turn = self.describing.lock().await;
+                let now = self.db.dm_summary(dm).await?;
+                if let Some(dm) = now.filter(|dm| dm.participants.iter().any(|p| p.id == me)) {
+                    link.push(&Arc::new(ServerMsg::DmOpened { dm }));
+                }
+            }
+            ServerMsg::JoinedServer { server } => {
+                let _turn = self.describing.lock().await;
+                if self.db.member(server.id, me).await?.is_none() {
+                    link.push(&Arc::new(ServerMsg::ServerRemoved {
+                        server: server.id,
+                        reason: RemovalReason::Kicked,
+                    }));
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Clean up after a connection that ended.

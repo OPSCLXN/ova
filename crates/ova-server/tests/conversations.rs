@@ -321,7 +321,7 @@ async fn groups_come_and_go() {
     );
     assert_eq!(a.events(), [here(b.id)]);
     let target = MessageTarget::Dm(dm.id);
-    a.say(target, "avant carol").await;
+    let before = a.say(target, "avant carol").await;
     quiet([&mut a, &mut b, &mut c]);
 
     // Anyone in it can bring someone.
@@ -338,9 +338,10 @@ async fn groups_come_and_go() {
         }),
         "she sees who is there: {got:?}"
     );
-    // What was said before she came is not marked as unread.
+    // What was said before she came is not marked as unread, and she is told so.
     let state = sync(&mut c).await.1[0];
-    assert_eq!(state.unread, 0);
+    assert_eq!((state.unread, state.last_read), (0, before.id));
+    assert!(got.contains(&ServerMsg::ReadUpdated { state }), "{got:?}");
     let msg = c.say(target, "me voilà").await;
     assert!(a
         .events()
