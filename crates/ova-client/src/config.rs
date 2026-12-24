@@ -366,6 +366,8 @@ fn read_target(text: &str) -> Option<MessageTarget> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct StoredState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<u16>,
     #[serde(default)]
     server: Vec<StoredServer>,
 }
@@ -375,6 +377,8 @@ struct StoredState {
 pub struct State {
     /// Known servers, the last used first.
     pub servers: Vec<KnownServer>,
+    /// How loud films and sounds are played, in percent, if not as they were recorded.
+    pub volume: Option<u16>,
 }
 
 impl State {
@@ -403,7 +407,10 @@ impl State {
             })
         };
         let servers: Result<_, String> = stored.server.into_iter().map(server).collect();
-        Ok(Self { servers: servers? })
+        Ok(Self {
+            servers: servers?,
+            volume: stored.volume,
+        })
     }
 
     /// Read the file; nothing is known if there is none.
@@ -437,6 +444,7 @@ impl State {
             volumes: s.volumes.iter().map(|(u, v)| (u.to_string(), *v)).collect(),
         };
         let stored = StoredState {
+            volume: self.volume,
             server: self.servers.iter().map(server).collect(),
         };
         let text = toml::to_string(&stored)

@@ -118,6 +118,7 @@ impl App {
             self.draw_welcome(surface, area);
         }
         self.draw_dialogs(surface, split_bottom(area, 1).0);
+        self.draw_ringing(surface);
         self.draw_toasts(surface, area);
         self.load_previews();
     }
@@ -128,7 +129,6 @@ impl App {
             let (whole, _) = split_bottom(surface.area(), 1);
             self.draw_stage(surface, whole, target);
             self.draw_status(&mut Pane::new(surface, layout.status));
-            self.draw_ringing(surface, whole);
             return;
         }
         if let Some(r) = layout.sidebar {
@@ -144,7 +144,6 @@ impl App {
             self.draw_members(&mut Pane::new(surface, r));
         }
         self.draw_status(&mut Pane::new(surface, layout.status));
-        self.draw_ringing(surface, layout.chat.or(layout.sidebar).unwrap_or_default());
     }
 
     /// When there is no conversation at all.
@@ -200,11 +199,20 @@ impl App {
     }
 
     /// Someone is calling: it cannot be missed, whatever is on the screen.
-    fn draw_ringing(&self, surface: &mut Surface, area: Rect) {
+    fn draw_ringing(&self, surface: &mut Surface) {
         let Some(r) = &self.ringing else { return };
         let name = self.model.name_of(r.user, None);
         let answer = self.keymap.key_of(Action::ToggleCall);
-        let text = format!("♪ {name} vous appelle · {answer} : répondre · Échap : ignorer");
+        let mut text = format!("♪ {name} vous appelle · {answer} : répondre");
+        let layout = self.layout();
+        let mut area = layout.chat.or(layout.sidebar).unwrap_or_default();
+        if !self.layers.is_empty() || self.stage_is_full() {
+            area = surface.area();
+        }
+        // That key closes what is open first.
+        if self.layers.is_empty() {
+            text.push_str(" · Échap : ignorer");
+        }
         let style = Style::new(self.theme.bg, self.theme.ok).with(Attrs::BOLD);
         let place = split_top(area, 1).0;
         surface.cover(place);
@@ -517,6 +525,10 @@ impl App {
 
     /// The keys that are useful right now.
     fn hints(&self) -> String {
+        // Whatever is open says what can be done there.
+        if !self.layers.is_empty() {
+            return String::new();
+        }
         let help = self.keymap.key_of(Action::Help);
         let palette = self.keymap.key_of(Action::Palette);
         match self.focus {

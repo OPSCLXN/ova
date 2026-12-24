@@ -406,6 +406,15 @@ impl Playback {
         }
     }
 
+    /// Whether it should be playing, but is not there yet: a jump takes time in films
+    /// whose pictures nearly all depend on others.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        let deck = self.shared.deck();
+        let waits = deck.stage == Stage::Open && !deck.begun && !deck.paused;
+        waits && deck.jumped.elapsed() > LOOK
+    }
+
     /// What is known of the file.
     #[must_use]
     pub fn about(&self) -> About {
@@ -779,7 +788,15 @@ impl SoundKeeper {
             return;
         };
         supply.of = Some(self.done);
-        supply.ready.extend(more);
+        // Some files give samples as they please.
+        let tame = |s: f32| {
+            if s.is_finite() {
+                s.clamp(-8.0, 8.0)
+            } else {
+                0.0
+            }
+        };
+        supply.ready.extend(more.into_iter().map(tame));
         supply.over = !result.unwrap_or_else(|e| {
             tracing::info!("son interrompu : {e}");
             false

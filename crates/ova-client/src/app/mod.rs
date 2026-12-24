@@ -20,6 +20,7 @@ mod forms;
 mod lists;
 mod net;
 mod pictures;
+mod player;
 mod screen;
 mod share;
 mod side;
@@ -89,8 +90,8 @@ pub enum AppEvent {
     Uploaded(MessageTarget, u64, Result<Attachment, String>),
     /// The preview of this content is ready, or never will be.
     Previewed(String, Result<Shown, String>),
-    /// A picture to be seen in full is ready.
-    Viewed(u64, Result<Shown, String>),
+    /// Something about a file being looked at.
+    Viewer(u64, viewer::ViewerEvent),
     /// This much of the files being saved was received.
     Saving(u64, String),
     /// Files were saved, or not.
@@ -378,7 +379,6 @@ async fn decode(
     background: ova_term::Rgb,
     pixels: Pixels,
 ) -> Result<Shown, String> {
-    let background = [background.r, background.g, background.b];
     let picture = viewer::decode_picture(path, fit, background).await?;
     Shown::new(picture, pixels).ok_or_else(|| "image illisible".into())
 }
@@ -495,10 +495,11 @@ impl App {
 
     /// Say goodbye to the server and remember what must be.
     pub async fn finish(&mut self) {
-        // The microphone first.
+        // The microphone first, then whatever is heard.
         self.call = None;
         self.trial = None;
         self.ringer = None;
+        self.layers.clear();
         self.write_state();
         if let Some(link) = self.link.take() {
             link.remote.close().await;
@@ -539,7 +540,7 @@ impl App {
                 };
                 self.pictures.put(&hash, preview);
             }
-            AppEvent::Viewed(request, shown) => self.viewed(request, shown),
+            AppEvent::Viewer(request, event) => self.viewer_event(request, event),
             AppEvent::Saving(id, text) => self.progress(id, text),
             AppEvent::Saved(id, result) => {
                 self.toasts.retain(|t| t.id != id);
@@ -585,7 +586,11 @@ impl App {
         let second = Duration::from_secs(1);
         let moving = self.pictures.next_change();
         let toast = self.toasts.iter().map(|t| t.until).min();
-        let soonest = moving.into_iter().chain(toast).min();
+        let viewed = self.layers.iter().filter_map(|l| match &l.dialog {
+            Dialog::Viewer(viewer) => viewer.next_change(),
+            _ => None,
+        });
+        let soonest = moving.into_iter().chain(toast).chain(viewed).min();
         soonest
             .map_or(second, |at| at.saturating_duration_since(now).min(second))
             .max(Duration::from_millis(15))
@@ -595,6 +600,7 @@ impl App {
     fn settle_down(&mut self) {
         self.update_reading();
         self.end_trial();
+        self.follow_call();
         if self.ringing.is_none() {
             self.ringer = None;
         }
@@ -1252,15 +1258,18 @@ impl App {
         }
     }
 
-    /// Where an attachment is on this device, once received.
+    /// Where an attachment is on this device, once received. It comes before others if
+    /// it is `urgent`; `progress` is told how many bytes came, and how many there are.
     fn fetch(
         &self,
         message: MessageId,
         a: Attachment,
+        urgent: bool,
+        progress: impl Fn(u64, u64) + Send,
     ) -> Option<impl Future<Output = Result<PathBuf, TransferError>>> {
         let remote = self.link.as_ref()?.remote.clone();
         let folder = self.paths.cache.join("images");
-        let permits = self.fetching.clone();
+        let permits = (!urgent).then(|| self.fetching.clone());
         Some(async move {
             // It becomes a file name: let it be what it should.
             if a.hash.len() != 64 || !a.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1272,8 +1281,11 @@ impl App {
                 pictures::touch(&path);
             } else {
                 private_folder(&folder)?;
-                let _permit = permits.acquire_owned().await;
-                remote.download(message, &a.hash, &path, |_, _| {}).await?;
+                let _permit = match permits {
+                    Some(permits) => permits.acquire_owned().await.ok(),
+                    None => None,
+                };
+                remote.download(message, &a.hash, &path, progress).await?;
             }
             Ok(path)
         })
@@ -1289,7 +1301,7 @@ impl App {
         }
         for (message, a) in self.pictures.take_wanted() {
             let hash = a.hash.clone();
-            let Some(fetch) = self.fetch(message, a) else {
+            let Some(fetch) = self.fetch(message, a, false, |_, _| {}) else {
                 continue;
             };
             let fit = pixels.metrics.box_pixels(60, 14);
@@ -1310,7 +1322,11 @@ impl App {
         let Some(m) = chat.and_then(|c| c.get(message)) else {
             return;
         };
-        let files = m.attachments.clone();
+        self.save_files(message, m.attachments.clone());
+    }
+
+    /// Save these files of a message.
+    fn save_files(&mut self, message: MessageId, files: Vec<Attachment>) {
         let Some(link) = self.link.as_ref().filter(|_| self.online()) else {
             return self.complain("Hors ligne : impossible de recevoir des fichiers.");
         };
@@ -2069,6 +2085,17 @@ impl App {
             ("Entrée", "Ouvrir : la conversation, l'image, le menu"),
             ("une lettre", "Directement un choix du menu (r : répondre…)"),
             ("← →", "Plier ou déplier un serveur, changer de zone"),
+        ] {
+            row(&mut lines, key, text);
+        }
+        title(&mut lines, "Devant une vidéo ou un son");
+        for (key, text) in [
+            ("Espace", "Pause, reprendre, recommencer"),
+            ("← →", "5 secondes en arrière, en avant ; 30 avec Maj"),
+            ("Début, 0 à 9", "Au début, puis de dixième en dixième"),
+            ("↑ ↓, m", "Plus fort, moins fort, muet"),
+            ("n, p", "Fichier suivant, précédent"),
+            ("s", "Enregistrer ce fichier"),
         ] {
             row(&mut lines, key, text);
         }

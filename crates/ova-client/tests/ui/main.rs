@@ -9,6 +9,7 @@ mod films;
 mod gallery;
 mod link;
 mod people;
+mod playing;
 mod preferences;
 mod servers;
 mod sound;

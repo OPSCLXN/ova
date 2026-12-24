@@ -65,6 +65,46 @@ pub fn copy(text: &str) {
     }
 }
 
+/// What to type to install `ffmpeg`, going by what a Linux system says of itself in
+/// `/etc/os-release`.
+fn ffmpeg_command(os_release: &str) -> Option<&'static str> {
+    let value = |key: &str| {
+        let of = |l: &'_ str| {
+            l.trim()
+                .strip_prefix(key)?
+                .strip_prefix('=')
+                .map(str::to_string)
+        };
+        os_release.lines().find_map(of).unwrap_or_default()
+    };
+    // Its own name, then those of the systems it is made from.
+    let names = format!("{} {}", value("ID"), value("ID_LIKE")).replace(['"', '\''], "");
+    let command = |name: &str| {
+        Some(match name {
+            "debian" | "ubuntu" => "sudo apt install ffmpeg",
+            "arch" => "sudo pacman -S ffmpeg",
+            "fedora" => "sudo dnf install ffmpeg-free",
+            "suse" | "opensuse" => "sudo zypper install ffmpeg",
+            "alpine" => "sudo apk add ffmpeg",
+            _ => return None,
+        })
+    };
+    names.split_whitespace().find_map(command)
+}
+
+/// How to get the program that plays what is not played here.
+pub fn how_to_get_ffmpeg() -> String {
+    if cfg!(windows) {
+        return "Pour l'installer : winget install Gyan.FFmpeg, puis rouvrez votre terminal."
+            .into();
+    }
+    let system = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    match ffmpeg_command(&system) {
+        Some(command) => format!("Pour l'installer : {command}, puis rouvrez ce fichier."),
+        None => "Installez-le, puis rouvrez ce fichier.".into(),
+    }
+}
+
 /// Whether a link can be given to the browser: a web page, and nothing the
 /// system could take for a file or a command.
 fn is_web(url: &str) -> bool {
@@ -92,6 +132,26 @@ pub fn open(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_system_installs_programs_its_own_way() {
+        for (system, command) in [
+            ("NAME=\"Debian GNU/Linux\"\nID=debian\n", "apt"),
+            ("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n", "apt"),
+            ("ID=manjaro\nID_LIKE=arch\n", "pacman"),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"",
+                "zypper",
+            ),
+            ("ID=nobara\nID_LIKE='fedora'", "dnf"),
+        ] {
+            let found = ffmpeg_command(system).unwrap_or_default();
+            assert!(found.contains(command), "{system}: {found}");
+        }
+        assert_eq!(ffmpeg_command("ID=plan9"), None);
+        assert_eq!(ffmpeg_command(""), None);
+        assert!(how_to_get_ffmpeg().contains("nstalle"));
+    }
 
     #[test]
     fn only_web_pages_are_opened() {

@@ -62,6 +62,11 @@ enum Way {
 }
 
 impl Stage {
+    /// How many tiles were last drawn.
+    pub(super) fn tiles(&self) -> usize {
+        self.places.len()
+    }
+
     /// The closest tile in a direction.
     fn neighbour(&self, from: Rect, way: Way) -> Option<FilmOf> {
         let middle = |r: Rect| {
@@ -281,7 +286,8 @@ impl App {
             if view.as_ref().and_then(|v| v.age()) > Some(STUCK) {
                 trouble = " · réseau lent";
             }
-            if !view.is_some_and(|v| self.draw_film(&mut pane, room, &v)) {
+            let films = self.stage.tiles();
+            if !view.is_some_and(|v| self.draw_film(&mut pane, room, &v, films)) {
                 pane.text_center(room.h / 2, "La vidéo arrive…", base.fg(theme.dim));
             }
         } else {
@@ -324,8 +330,15 @@ impl App {
     }
 
     /// Draw the latest picture of a film as large as `room` allows, and have the next
-    /// ones made at that size. Returns whether there is one.
-    pub(super) fn draw_film(&self, pane: &mut Pane<'_>, room: Size, view: &View) -> bool {
+    /// ones made at that size: so many `films` share what the terminal can take.
+    /// Returns whether there is one.
+    pub(super) fn draw_film(
+        &self,
+        pane: &mut Pane<'_>,
+        room: Size,
+        view: &View,
+        films: usize,
+    ) -> bool {
         let (Some(pixels), Some((nw, nh))) = (self.terminal.pixels, view.natural()) else {
             return false;
         };
@@ -338,9 +351,8 @@ impl App {
         // pixels than there are, or than the way to the terminal can take.
         let natural = pixels.enlarges() && w > nw;
         let made = if natural { (nw, nh) } else { (w, h) };
-        let films = self.stage.places.len().max(1) as u32;
         view.show_at(match self.film_pace.pixels {
-            Some(most) => ova_media::video::within(made, most / films),
+            Some(most) => ova_media::video::within(made, most / films.max(1) as u32),
             None => made,
         });
         let Some(picture) = view.picture(self.film_pace.held) else {

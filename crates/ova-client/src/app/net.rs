@@ -467,9 +467,8 @@ impl App {
             known.last = None;
         }
         self.save_state();
-        // What was received is not for whoever comes next.
-        let _ = std::fs::remove_dir_all(self.paths.cache.join("images"));
         self.close_all();
+        super::pictures::forget(self.paths.cache.join("images"));
         if self.link.is_some() {
             self.open_form(FormKind::Login);
         }

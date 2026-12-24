@@ -47,6 +47,23 @@ pub fn trim(folder: &Path) {
     }
 }
 
+/// Remove everything that was received: it is not for whoever comes next.
+pub fn forget(folder: PathBuf) {
+    if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+        return;
+    }
+    // Windows keeps files that are being read; whoever does is about to stop.
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                return;
+            }
+        }
+        tracing::warn!("{} n'a pas pu être vidé", folder.display());
+    });
+}
+
 /// Note that a file already here was of use again.
 pub fn touch(path: &Path) {
     let file = std::fs::File::options().append(true).open(path);
@@ -158,6 +175,12 @@ impl Shown {
         (size, self.frames[i].0.clone())
     }
 
+    /// When it changes, if it moves and was shown.
+    #[must_use]
+    pub fn next_change(&self) -> Option<Instant> {
+        self.changes.get()
+    }
+
     /// Whether it moves.
     #[must_use]
     pub fn is_moving(&self) -> bool {
@@ -254,7 +277,7 @@ impl Pictures {
             .values()
             .filter(|(_, used)| used.get() > recent)
             .filter_map(|(p, _)| match p {
-                Preview::Ready(shown) => shown.changes.get(),
+                Preview::Ready(shown) => shown.next_change(),
                 _ => None,
             })
             .min()

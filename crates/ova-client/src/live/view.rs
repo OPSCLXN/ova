@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ova_media::video::{fitted, mirror, Matrix, YuvView};
+use ova_media::play::Screen;
+use ova_media::video::{fitted, mirror, Colours, Matrix, YuvView};
 use ova_term::RgbImage;
 use tokio::sync::mpsc;
 
@@ -84,7 +85,7 @@ impl View {
         lock(&self.wanted).is_some_and(|wanted| wanted != size)
     }
 
-    /// Show a picture, left and right swapped if it is a `mirror`.
+    /// Show a picture of a call, left and right swapped if it is a `mirror`.
     pub(super) fn put(&self, film: &YuvView<'_>, mirrored: bool, events: &mpsc::Sender<AppEvent>) {
         let natural = (film.width, film.height);
         let (w, h) = self.target(natural);
@@ -92,9 +93,17 @@ impl View {
         if mirrored {
             mirror(&mut rgb, w);
         }
-        let Some(picture) = RgbImage::from_rgb(w, h, rgb) else {
-            return;
-        };
+        self.give(RgbImage::from_rgb(w, h, rgb), natural, events);
+    }
+
+    /// This is the picture to show, of a film of size `natural`.
+    fn give(
+        &self,
+        picture: Option<RgbImage>,
+        natural: (u32, u32),
+        events: &mpsc::Sender<AppEvent>,
+    ) {
+        let Some(picture) = picture else { return };
         let mut seen = lock(&self.seen);
         seen.picture = Some(Arc::new(picture));
         seen.natural = natural;
@@ -104,6 +113,28 @@ impl View {
         if !told && events.try_send(AppEvent::Picture).is_err() {
             self.told.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+/// Where the pictures of a file go: a [`View`], and word of it to who draws.
+#[derive(Debug)]
+pub struct Projector {
+    /// What it shows.
+    pub view: Arc<View>,
+    /// Where to say that there is something new.
+    pub events: mpsc::Sender<AppEvent>,
+}
+
+impl Screen for Projector {
+    fn show(&mut self, picture: &YuvView<'_>, colours: Colours, size: (u32, u32)) {
+        let (w, h) = self.view.target(size);
+        let rgb = picture.to_rgb(w, h, colours);
+        let picture = RgbImage::from_rgb(w, h, rgb);
+        self.view.give(picture, size, &self.events);
+    }
+
+    fn wants_again(&self) -> bool {
+        self.view.is_stale()
     }
 }
 
@@ -142,5 +173,29 @@ mod tests {
         assert!(picture.pixel(5, 5).g > 150);
         assert!(!view.is_stale());
         assert!(view.age().unwrap() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_pictures_of_a_file_have_their_own_shape() {
+        let (events, mut news) = mpsc::channel(8);
+        let view = Arc::new(View::default());
+        let mut projector = Projector {
+            view: view.clone(),
+            events,
+        };
+        assert!(!projector.wants_again());
+        // Stored narrower than it is to be seen, as television does.
+        let blue = Yuv::plain(720, 576, [20, 20, 200]);
+        let colours = Matrix::Bt601.into();
+        projector.show(&blue.view(), colours, (1024, 576));
+        assert!(news.try_recv().is_ok());
+        assert_eq!(view.natural(), Some((1024, 576)));
+        let picture = view.picture(false).unwrap();
+        assert_eq!((picture.width(), picture.height()), (640, 360));
+        assert!(picture.pixel(600, 300).b > 150);
+        view.show_at((320, 180));
+        assert!(projector.wants_again());
+        projector.show(&blue.view(), colours, (1024, 576));
+        assert!(!projector.wants_again());
     }
 }

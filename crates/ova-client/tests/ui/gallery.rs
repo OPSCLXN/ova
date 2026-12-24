@@ -20,7 +20,9 @@ async fn gallery() {
     let mut carole = server.person("carole", "Carole").await;
     alice.wait(5200).await; // the welcome words are gone
     write_to(&mut alice, "bob", "Bob").await;
-    say(&mut alice, "Salut Bob, **ça va** ? :coeur").await;
+    alice.write("Salut Bob, **ça va** ? :coeur");
+    alice.press("tab enter");
+    alice.calm().await;
     bob.see("ça va").await;
     let code = found(&mut alice, "Les copains").await;
     join(&mut bob, &code).await;
@@ -61,7 +63,9 @@ async fn gallery() {
     bob.press("v");
     bob.see("320 × 180").await;
     bob.shot("image");
-    bob.press("esc ctrl+k");
+    bob.press("esc");
+    crate::playing::shots(&mut alice, &mut bob).await;
+    bob.press("ctrl+k");
     bob.shot("palette");
     bob.press("esc f1");
     bob.shot("aide");

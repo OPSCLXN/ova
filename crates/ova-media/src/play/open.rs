@@ -88,10 +88,13 @@ pub fn open(path: &Path, leash: &Leash) -> Result<Opened, MediaError> {
     let mut music: Part<Box<dyn Music>> = Part::Absent;
     let mut is_hard = false;
     let mut is_silent = false;
+    let mut is_damaged = false;
     let mut known = None;
     if kind == Some("mov") {
         // If its tables make no sense, there may still be a sound.
-        if let Ok(movie) = Movie::read(&mut file, len) {
+        let movie = Movie::read(&mut file, len);
+        is_damaged = movie.is_err();
+        if let Ok(movie) = movie {
             is_hard = movie.is_montage;
             is_silent = movie.sound.is_none();
             known = movie.sound;
@@ -121,7 +124,8 @@ pub fn open(path: &Path, leash: &Leash) -> Result<Opened, MediaError> {
         match ask_for_help(path, leash, &mut film, &mut music, &mut opened, is_hard) {
             Ok(()) => {}
             Err(MediaError::Unsupported(PROGRAM)) => {
-                opened.needs_help = film.refused().or(music.refused()).is_some();
+                // Nobody reads what is not there.
+                opened.needs_help = !is_damaged && film.refused().or(music.refused()).is_some();
             }
             Err(e) => tracing::info!("ffmpeg n'y arrive pas non plus : {e}"),
         }
@@ -140,10 +144,13 @@ pub fn open(path: &Path, leash: &Leash) -> Result<Opened, MediaError> {
     opened.film = film.ready();
     opened.music = music.ready();
     if opened.film.is_none() && opened.music.is_none() {
-        return Err(if opened.needs_help {
-            MediaError::Unsupported(PROGRAM)
-        } else {
-            MediaError::Decode("ce fichier n'est ni un son ni une vidéo que l'on sache lire".into())
+        return Err(match (opened.needs_help, is_damaged) {
+            (true, _) => MediaError::Unsupported(PROGRAM),
+            (_, true) => MediaError::Decode("ce fichier est abîmé, ou incomplet".into()),
+            _ => {
+                let why = "ce fichier n'est ni un son ni une vidéo que l'on sache lire";
+                MediaError::Decode(why.into())
+            }
         });
     }
     let film = opened.film.as_ref().map(|f| f.end());

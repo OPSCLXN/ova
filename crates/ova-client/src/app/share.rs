@@ -491,7 +491,8 @@ impl App {
             let text = "Ce terminal ne montre pas la vidéo : les autres la verront.";
             say(text, theme.dim);
         } else if let Some(film) = share.film.as_ref().filter(|_| seen) {
-            self.draw_film(&mut screen, room, film.view());
+            let films = self.stage.tiles() + 1;
+            self.draw_film(&mut screen, room, film.view(), films);
         } else if share.device().is_some_and(|d| d.id == SYSTEM_ASKS) {
             let text = "Choisissez ce que vous montrez dans la fenêtre que votre bureau ouvre.";
             say(text, theme.fg);

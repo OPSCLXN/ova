@@ -1,9 +1,12 @@
 //! Everyone's voice, put together for the speakers.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Listener, ListenerStats};
+use crate::sound::Wanted;
 use crate::{MediaError, MediaPacket};
 
 /// Keeps a sum of voices from exceeding what speakers can do: rather than
@@ -34,6 +37,25 @@ struct Voice {
     volume: f32,
 }
 
+/// Something heard among the voices that is not one: the sound of a film, say.
+struct Guest {
+    /// Gives it, for both ears.
+    fill: Wanted,
+    gone: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guest").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Plays every voice of a call at once.
 #[derive(Debug)]
 pub struct Mixer {
@@ -45,6 +67,7 @@ pub struct Mixer {
     deaf: bool,
     /// Sounds of the program itself, about to be played.
     chime: VecDeque<f32>,
+    guest: Option<Guest>,
     limiter: Limiter,
     scratch: Vec<f32>,
 }
@@ -57,6 +80,7 @@ impl Default for Mixer {
             volume: 1.0,
             deaf: false,
             chime: VecDeque::new(),
+            guest: None,
             limiter: Limiter::default(),
             scratch: Vec::new(),
         }
@@ -115,6 +139,24 @@ impl Mixer {
         self.chime.extend(sound);
     }
 
+    /// Let something else be heard among the voices, in place of what was if anything
+    /// was: `fill` is asked for samples as speakers would, for both ears. What is
+    /// returned tells when it is over, and is how to [end it](Self::dismiss).
+    pub fn invite(&mut self, fill: Wanted) -> Arc<AtomicBool> {
+        let gone = Arc::new(AtomicBool::new(false));
+        self.guest = Some(Guest {
+            fill,
+            gone: gone.clone(),
+        });
+        gone
+    }
+
+    /// End what was [invited](Self::invite), or whatever there is.
+    pub fn dismiss(&mut self, guest: Option<&Arc<AtomicBool>>) {
+        self.guest
+            .take_if(|g| guest.is_none_or(|gone| Arc::ptr_eq(gone, &g.gone)));
+    }
+
     /// Fill `out` with what is to be heard at `now`.
     pub fn read(&mut self, out: &mut [f32], now: Duration) {
         out.fill(0.0);
@@ -130,6 +172,15 @@ impl Mixer {
         }
         for sum in out.iter_mut().take(self.chime.len()) {
             *sum += self.chime.pop_front().unwrap_or(0.0);
+        }
+        // Not a voice: asking not to hear the others is not asking for silence.
+        if let Some(guest) = &mut self.guest {
+            self.scratch.clear();
+            self.scratch.resize(2 * out.len(), 0.0);
+            (guest.fill)(&mut self.scratch);
+            for (sum, [left, right]) in out.iter_mut().zip(self.scratch.as_chunks().0) {
+                *sum += (left + right) / 2.0;
+            }
         }
         self.limiter.apply(out);
     }
@@ -212,6 +263,41 @@ mod tests {
         mixer.read(&mut out, Duration::from_secs(9));
         assert!(decibels(&out[..600]) > -20.0);
         assert!(out[600..].iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn a_film_is_heard_among_the_voices() {
+        let sound = voice(1.0, 130.0, false);
+        let mut mixer = Mixer::default();
+        let steady = |level: f32| -> Wanted {
+            Box::new(move |both| {
+                for pair in both.as_chunks_mut::<2>().0 {
+                    *pair = [level, 0.0];
+                }
+            })
+        };
+        let first = mixer.invite(steady(0.9));
+        let second = mixer.invite(steady(0.2));
+        assert!(first.load(Ordering::Relaxed) && !second.load(Ordering::Relaxed));
+        let mut heard = play(&mut mixer, &[(1, &sound)]);
+        heard.iter_mut().for_each(|s| *s -= 0.1);
+        assert!(alike(&sound, &heard, 9600).0 > 0.85);
+
+        // Only the voices of the others are not to be heard.
+        mixer.set_deaf(true);
+        let mut out = [0.0; FRAME];
+        mixer.read(&mut out, Duration::from_secs(9));
+        assert!(out.iter().all(|s| (s - 0.1).abs() < 1e-6));
+
+        mixer.dismiss(Some(&first));
+        assert!(!second.load(Ordering::Relaxed), "that one was over already");
+        mixer.dismiss(Some(&second));
+        assert!(second.load(Ordering::Relaxed));
+        mixer.read(&mut out, Duration::from_secs(9));
+        assert!(out.iter().all(|s| *s == 0.0));
+        let third = mixer.invite(steady(0.2));
+        drop(mixer);
+        assert!(third.load(Ordering::Relaxed));
     }
 
     #[test]

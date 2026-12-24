@@ -7,6 +7,7 @@
 
 mod chime;
 mod film;
+mod guest;
 mod view;
 mod voice;
 mod watch;
@@ -28,7 +29,8 @@ use crate::remote::Remote;
 
 pub use chime::{Chime, Ringer};
 pub use film::{figures, Film};
-pub use view::View;
+pub use guest::CallSpeakers;
+pub use view::{Projector, View};
 use watch::Watching;
 
 /// Received packets that may wait to be dealt with: a large picture comes in
@@ -236,6 +238,7 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.wish(|w| w.stop = true);
+        lock(&self.shared.mixer).dismiss(None);
         lock(&self.shared.watching).clear();
         if let Some(remote) = &self.remote {
             remote.set_media_sink(None);
