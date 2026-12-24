@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ova_proto::{
-    Attachment, Channel, ChannelKind, ChatMessage, DmId, DmSummary, ErrorCode, MessageId,
+    mentions, Attachment, Channel, ChannelKind, ChatMessage, DmId, DmSummary, ErrorCode, MessageId,
     MessageTarget, Permissions, ServerMsg, UserId,
 };
 
@@ -12,7 +12,7 @@ use super::{fail, limited, Caller, ConnFiles, Fail, Reply, Service};
 use crate::access::GuildAccess;
 use crate::db::{AddToGroup, NewMessage};
 use crate::now_ms;
-use crate::text::{clean_body, clean_file_name, clean_line, mentions};
+use crate::text::{clean_body, clean_file_name, clean_line};
 
 /// Longest message, in characters.
 const MAX_BODY: usize = 4000;

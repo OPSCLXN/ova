@@ -1038,19 +1038,22 @@ dependencies = [
 name = "ova-client"
 version = "0.0.0"
 dependencies = [
+ "blake3",
+ "bytes",
  "ova-auth",
  "ova-core",
- "ova-media",
  "ova-net",
  "ova-proto",
  "ova-server",
  "ova-store",
  "ova-term",
  "ova-ui",
+ "rand 0.8.8",
  "serde",
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 

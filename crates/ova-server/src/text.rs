@@ -70,33 +70,6 @@ pub fn clean_file_name(s: &str, max: usize) -> String {
     }
 }
 
-/// The handles mentioned in a message (`@sano`), without duplicates, at most
-/// `max` of them.
-#[must_use]
-pub fn mentions(body: &str, max: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut before = ' ';
-    let mut rest = body;
-    while let Some(at) = rest.find('@') {
-        let previous = rest[..at].chars().next_back().unwrap_or(before);
-        let after = &rest[at + 1..];
-        let end = after
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        let handle = after[..end].to_ascii_lowercase();
-        // `alice@example.com` is an address, not a mention.
-        if !handle.is_empty() && !previous.is_alphanumeric() && !out.contains(&handle) {
-            out.push(handle);
-            if out.len() == max {
-                break;
-            }
-        }
-        before = '@';
-        rest = after;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,15 +125,5 @@ mod tests {
             assert_eq!(clean_file_name(from, 100), to, "{from:?}");
         }
         assert_eq!(clean_file_name(&"x".repeat(300), 100).len(), 100);
-    }
-
-    #[test]
-    fn finds_mentions_but_not_addresses() {
-        assert_eq!(
-            mentions("@sano et (@Bob_2), @sano ! ecris a a@b.fr @@x é@y @", 10),
-            ["sano", "bob_2", "x"]
-        );
-        assert_eq!(mentions("@a @b @c", 2), ["a", "b"]);
-        assert!(mentions("rien", 10).is_empty());
     }
 }

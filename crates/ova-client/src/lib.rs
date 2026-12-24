@@ -1,19 +1,18 @@
 //! `ova-client` — the Ova TUI client.
 //!
-//! This library holds the client-side transport (a pinned QUIC [`Session`] over
-//! `ova-net`) and, in later work, the TUI application built on `ova-term` /
-//! `ova-ui`. The `ova` binary (`main.rs`) drives it. Keeping the engine in a
-//! library lets the end-to-end test drive real sessions against an in-process
-//! server.
+//! - [`remote`]: the link to the server, kept alive in the background;
+//! - [`model`]: a local copy of what the user may see;
+//! - [`config`] and [`keymap`]: what the user chose.
+//!
+//! The `ova` binary (`main.rs`) is a thin wrapper: keeping everything in a
+//! library lets tests drive the real client against an in-process server.
 
 #![forbid(unsafe_code)]
 
-pub mod app;
 pub mod config;
 pub mod keymap;
-pub mod net;
+pub mod model;
+pub mod remote;
 
-pub use app::{AppState, Focus, VoiceUi};
 pub use config::{Config, ConfigError, ServerConfig};
 pub use keymap::{Action, Key, KeyCode, Keymap};
-pub use net::{ClientError, Session, Transport};

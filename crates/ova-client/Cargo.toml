@@ -1,6 +1,6 @@
 [package]
 name = "ova-client"
-description = "Ova TUI client. M0: the terminal-foundation demo (half-block image + capability status + clean restore)."
+description = "Ova TUI client: chat, servers, calls and files in a terminal, entirely from the keyboard."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,22 +18,21 @@ ova-net.workspace = true
 ova-proto.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+rand.workspace = true
+# Content hashes of files sent and received (rented, §0).
+blake3.workspace = true
 # Config file: human-editable TOML (rented, §0).
 serde.workspace = true
 toml.workspace = true
 
-# Test-only: the end-to-end DM/2FA/reconnection test drives a real in-process
-# server over QUIC loopback. This dev-dependency is test-only and does not make
-# the server part of the client's shipped dependency graph (layering, §4).
+# Test-only: the end-to-end tests drive a real in-process server over loopback.
+# These never become part of the shipped client (layering, §4).
 [dev-dependencies]
 ova-server.workspace = true
-# To compute a live TOTP code when driving the 2FA flow end-to-end.
 ova-auth.workspace = true
-# The in-process server needs a content-addressed store for attachments.
 ova-store.workspace = true
-# The voice-call end-to-end test drives the media pipeline (codec + packet +
-# jitter buffer) across the SFU.
-ova-media.workspace = true
 tracing-subscriber.workspace = true
 
 [[bin]]

@@ -18,11 +18,13 @@
 
 pub mod error;
 pub mod frame;
+pub mod mention;
 pub mod message;
 pub mod types;
 
 pub use error::ProtoError;
 pub use frame::{FrameDecoder, FrameKind, MAX_FRAME_LEN, PROTOCOL_VERSION};
+pub use mention::{mention_ranges, mentions};
 pub use message::{
     CallEnd, ClientFrame, ClientMsg, ErrorCode, RemovalReason, Secret, ServerFrame, ServerFrameRef,
     ServerMsg, MAX_INLINE_ATTACHMENT,
