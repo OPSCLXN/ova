@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::digest;
 use minisign_verify::{PublicKey, Signature};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::Agent;
@@ -388,7 +389,7 @@ impl Updates {
         }
         let write = |e| UpdateError::Place(PathBuf::from(name), e);
         to.set_len(0).map_err(write)?;
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut hash = digest::Context::new(&digest::SHA256);
         let mut buffer = vec![0; 64 * 1024];
         let mut received = 0;
         loop {
@@ -438,7 +439,7 @@ fn agent(safe: bool) -> Agent {
         .collect();
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::new_with_certs(&certs))
-        .unversioned_rustls_crypto_provider(Arc::new(crate::tls::ring_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(crate::tls::cryptography()))
         .build();
     Agent::config_builder()
         .https_only(safe)
@@ -630,7 +631,7 @@ mod tests {
     }
 
     fn hash(data: &[u8]) -> [u8; 32] {
-        let sum = ring::digest::digest(&ring::digest::SHA256, data);
+        let sum = digest::digest(&digest::SHA256, data);
         sum.as_ref().try_into().unwrap()
     }
 

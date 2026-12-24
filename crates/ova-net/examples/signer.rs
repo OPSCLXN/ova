@@ -65,7 +65,7 @@ fn sign(key: &Path, folder: &Path, version: Version) -> Result<(), Box<dyn Error
         if name.starts_with("SHA256SUMS") || !entry.file_type()?.is_file() {
             continue;
         }
-        let sum = ring::digest::digest(&ring::digest::SHA256, &fs::read(entry.path())?);
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &fs::read(entry.path())?);
         files.push((name, sum.as_ref().try_into()?));
     }
     if files.is_empty() {
