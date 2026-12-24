@@ -6,6 +6,7 @@
 //! happens meanwhile is dealt with, and only the latest state is drawn.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ova_media::sight::SystemSight;
 use ova_media::sound::SystemSound;
@@ -13,7 +14,7 @@ use ova_net::ServerAddr;
 use ova_term::{Event, Surface, Terminal};
 use tokio::sync::{mpsc, Notify};
 
-use crate::app::{App, AppEvent, Effect, Setup};
+use crate::app::{App, AppEvent, Effect, FilmPace, Setup};
 use crate::config::{Config, Paths, State};
 use crate::desktop;
 
@@ -96,7 +97,12 @@ pub async fn run(options: Options) -> Result<(), String> {
             }
             dirty = true;
         }
+        let mut pause = terminal.film_wait();
         if dirty && terminal.is_ready() {
+            app.pace_films(FilmPace {
+                held: !pause.is_zero(),
+                pixels: terminal.film_pixels(),
+            });
             surface.resize(terminal.size());
             app.draw(&mut surface);
             if let Err(e) = terminal.present(&mut surface) {
@@ -104,8 +110,11 @@ pub async fn run(options: Options) -> Result<(), String> {
             }
             dirty = false;
         }
+        if pause.is_zero() {
+            pause = Duration::MAX;
+        }
 
-        let tick = tokio::time::sleep(app.next_tick());
+        let tick = tokio::time::sleep(app.next_tick().min(pause));
         tokio::select! {
             biased;
             event = inputs.recv() => match event {

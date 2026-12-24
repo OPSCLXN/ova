@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ova_proto::{MessageTarget, UserId, VideoSource, VoiceParticipant};
-use ova_term::{Attrs, CellMetrics, ImageTier, Key, KeyCode, Pixels, Rect, Size, Surface};
+use ova_term::{Attrs, CellMetrics, Key, KeyCode, Pixels, Rect, Size, Surface};
 use ova_ui::{split_bottom, Line, Pane};
 
 use super::command::{Command, Items, MenuItem};
@@ -334,10 +334,16 @@ impl App {
             return true;
         }
         let (w, h) = pixels.resolution(size);
-        // These terminals enlarge pictures by themselves, and better.
-        let enlarges = matches!(pixels.tier, ImageTier::Kitty | ImageTier::Iterm2);
-        view.show_at(if enlarges && w > nw { (nw, nh) } else { (w, h) });
-        let Some(picture) = view.picture() else {
+        // These terminals enlarge pictures by themselves, and better: no need for more
+        // pixels than there are, or than the way to the terminal can take.
+        let natural = pixels.enlarges() && w > nw;
+        let made = if natural { (nw, nh) } else { (w, h) };
+        let films = self.stage.places.len().max(1) as u32;
+        view.show_at(match self.film_pace.pixels {
+            Some(most) => ova_media::video::within(made, most / films),
+            None => made,
+        });
+        let Some(picture) = view.picture(self.film_pace.held) else {
             return false;
         };
         let x = (room.w - size.w.min(room.w)) / 2;

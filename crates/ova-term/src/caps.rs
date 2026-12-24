@@ -11,9 +11,10 @@
 
 /// The questions, the last being the one every terminal answers: synchronized
 /// output, size in pixels of a cell and of the whole, in cells of the whole,
-/// name, keyboard protocol, kitty graphics, primary attributes.
+/// name, keyboard protocol, largest sixel picture, kitty graphics, whether all is
+/// well, primary attributes.
 pub(crate) const QUERIES: &[u8] = b"\x1b[?2026$p\x1b[16t\x1b[14t\x1b[18t\x1b[>q\x1b[?u\
-    \x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+    \x1b[?2;4;0S\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[5n\x1b[c";
 
 /// How richly this terminal can display images, from least to most capable.
 ///
@@ -271,6 +272,10 @@ pub struct ProbeResult {
     pub cell_px: Option<(u16, u16)>,
     /// The kitty keyboard protocol is understood.
     pub keyboard: bool,
+    /// The largest sixel picture, in pixels (XTSMGRAPHICS).
+    pub sixel_max: Option<(u32, u32)>,
+    /// The terminal says when it is done with what came before the question.
+    pub settles: bool,
     /// The terminal's name and version (XTVERSION).
     pub name: Option<String>,
 }
@@ -369,6 +374,19 @@ fn handle_csi(params: &[u8], final_byte: u8, res: &mut ProbeResult) {
             }
         }
         b'u' if params.first() == Some(&b'?') => res.keyboard = true,
+        b'n' if params == b"0" => res.settles = true,
+        // Largest sixel picture: `?2;0;<width>;<height>S`; anything but 0 in the
+        // second place is a refusal.
+        b'S' => {
+            let mut size = params
+                .strip_prefix(b"?2;0;")
+                .unwrap_or(b"")
+                .split(|&b| b == b';');
+            let mut next = || size.next().and_then(parse_ascii_u32).filter(|n| *n > 0);
+            if let (Some(w), Some(h)) = (next(), next()) {
+                res.sixel_max = Some((w, h));
+            }
+        }
         // XTWINOPS report: `4;H;W` (pixels), `6;h;w` (pixels of a cell) or
         // `8;rows;cols` (cells). No `?`.
         b't' => {
@@ -543,6 +561,11 @@ mod tests {
 
     #[test]
     fn parse_decrpm_sync() {
+        let said = parse_probe(b"\x1b[?2;0;1000;800S\x1b[0n");
+        assert_eq!((said.sixel_max, said.settles), (Some((1000, 800)), true));
+        // xterm, when it does not draw sixels: refused.
+        assert_eq!(parse_probe(b"\x1b[?2;3S").sixel_max, None);
+        assert_eq!(parse_probe(b"\x1b[?2;0;0;9S").sixel_max, None);
         assert_eq!(parse_probe(b"\x1b[?2026;1$y").sync, Some(true));
         assert_eq!(parse_probe(b"\x1b[?2026;2$y").sync, Some(true));
         assert_eq!(parse_probe(b"\x1b[?2026;0$y").sync, Some(false));

@@ -85,6 +85,17 @@ impl Renderer {
         }
     }
 
+    /// The terminal is slow to show pictures, or is not any more.
+    pub fn set_hurried(&mut self, hurried: bool) {
+        self.pictures.hurried = hurried;
+    }
+
+    /// How many pixels of pictures the last frame has.
+    #[must_use]
+    pub fn sent_pixels(&self) -> u32 {
+        self.pictures.sent()
+    }
+
     /// Diff `next` against the on-screen state and return the bytes to write.
     ///
     /// The returned slice borrows an internal buffer; write it out, then draw
@@ -282,6 +293,7 @@ mod tests {
     use crate::caps::ImageTier;
     use crate::graphics::CellMetrics;
     use crate::image::RgbImage;
+    use crate::png;
     use ova_core::Rect;
 
     fn frame(r: &mut Renderer, s: &mut Surface) -> String {
@@ -435,10 +447,52 @@ mod tests {
         r.set_pixels(Pixels {
             tier,
             metrics: CellMetrics { w: 1, h: 1 },
+            largest: None,
+            smooth: true,
         });
         let mut s = Surface::new(Size::new(6, 4));
         let _ = r.render(&mut s);
         (r, s)
+    }
+
+    /// The pictures a frame sends the kitty way: their numbers, and what they show.
+    fn sent(s: &str) -> Vec<(u32, RgbImage)> {
+        let mut all = Vec::new();
+        let mut file = String::new();
+        let mut id = 0;
+        for part in s.split("\x1b_G").skip(1) {
+            let (keys, data) = part
+                .split_once("\x1b\\")
+                .unwrap()
+                .0
+                .split_once(';')
+                .unwrap_or_default();
+            if let Some(rest) = keys.strip_prefix("a=t,f=100,q=2,i=") {
+                id = rest.split(',').next().unwrap().parse().unwrap();
+            }
+            assert!(data.len() <= 4096);
+            file.push_str(data);
+            if keys.ends_with("m=0") {
+                all.push((id, png::decode(&base64(&std::mem::take(&mut file)))));
+            }
+        }
+        all
+    }
+
+    fn base64(text: &str) -> Vec<u8> {
+        let digit = |b: u8| match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let digits: Vec<u8> = text.trim_end_matches('=').bytes().map(digit).collect();
+        let whole = digits.chunks(4).flat_map(|c| {
+            let n = (0..4).fold(0, |n, i| n << 6 | u32::from(c.get(i).copied().unwrap_or(0)));
+            n.to_be_bytes()[1..c.len()].to_vec()
+        });
+        whole.collect()
     }
 
     /// Kitty numbers depend on the process: replace them.
@@ -454,11 +508,13 @@ mod tests {
         let (mut r, mut s) = screen(ImageTier::Kitty);
         let image = swatch();
         s.add_image(&at(&image, 1, 1));
-        assert_eq!(
-            numbers(&body(&mut r, &mut s)),
-            "\x1b_Ga=t,f=24,q=2,i=#1,s=2,v=2,m=0;/wAAAP8AAAD/////\x1b\\\
-             \x1b[2;2H\x1b_Ga=p,C=1,q=2,i=#1,p=#2,c=2,r=2,x=0,y=0,w=2,h=2\x1b\\"
-        );
+        let out = body(&mut r, &mut s);
+        assert_eq!(sent(&out).pop().unwrap().1, *image);
+        assert_eq!(r.sent_pixels(), 4);
+        let out = numbers(&out);
+        assert!(out.starts_with("\x1b_Ga=t,f=100,q=2,i=#1,m=0;iVBORw0KGgo"));
+        assert!(out
+            .ends_with("\x1b\\\x1b[2;2H\x1b_Ga=p,C=1,q=2,i=#1,p=1,c=2,r=2,x=0,y=0,w=2,h=2\x1b\\"));
         assert!(r.render(&mut s).is_empty(), "nothing moved");
         // Scrolled half out of sight.
         s.clear();
@@ -469,28 +525,35 @@ mod tests {
         });
         assert_eq!(
             numbers(&body(&mut r, &mut s)),
-            "\x1b_Ga=d,d=i,q=2,i=#1,p=#2\x1b\\\
-             \x1b[1;2H\x1b_Ga=p,C=1,q=2,i=#1,p=#3,c=2,r=1,x=0,y=1,w=2,h=1\x1b\\"
+            "\x1b_Ga=d,d=i,q=2,i=#1,p=1\x1b\\\
+             \x1b[1;2H\x1b_Ga=p,C=1,q=2,i=#1,p=2,c=2,r=1,x=0,y=1,w=2,h=1\x1b\\"
         );
+        assert_eq!(r.sent_pixels(), 0);
         s.clear();
         assert_eq!(
             numbers(&body(&mut r, &mut s)),
-            "\x1b_Ga=d,d=i,q=2,i=#1,p=#3\x1b\\"
+            "\x1b_Ga=d,d=i,q=2,i=#1,p=2\x1b\\"
         );
     }
 
     #[test]
     fn kitty_splits_large_pictures() {
         let (mut r, mut s) = screen(ImageTier::Kitty);
-        let image = Arc::new(RgbImage::new(64, 32)); // 6144 bytes: two chunks
+        // Too uneven to be made much smaller.
+        let image = Arc::new(RgbImage::from_fn(64, 32, |x, y| {
+            let [r, g, b, _] = (x * 7919 + y * 104_729)
+                .wrapping_mul(2_654_435_761)
+                .to_be_bytes();
+            Rgb::new(r, g, b)
+        }));
         s.add_image(&Placement {
             full: Size::new(64, 32),
             rect: Rect::new(0, 0, 6, 4),
             ..at(&image, 0, 0)
         });
         let out = body(&mut r, &mut s);
-        assert_eq!(out.matches("\x1b_G").count(), 3);
         assert!(out.contains(",m=1;") && out.contains("\x1b_Gm=0;"));
+        assert_eq!(sent(&out).pop().unwrap().1, *image);
     }
 
     #[test]
@@ -499,8 +562,8 @@ mod tests {
         let image = swatch();
         s.add_image(&at(&image, 1, 1));
         let picture = "\x1b[2;2H\x1bPq\"1;1;2;2\
-                       #0;2;100;0;0#1;2;0;0;100#2;2;0;100;0#3;2;100;100;100\
-                       #0@$#1A$#2?@$#3?A\x1b\\";
+                       #0;2;0;0;100#1;2;0;100;0#2;2;100;0;0#3;2;100;100;100\
+                       #2@$#0A$#1?@$#3?A\x1b\\";
         assert_eq!(body(&mut r, &mut s), picture);
         put(&mut s, 0, 0, "text elsewhere");
         assert!(!body(&mut r, &mut s).contains("\x1bPq"));
@@ -537,7 +600,7 @@ mod tests {
             .unwrap();
         let length = payload.len() / 4 * 3 - payload.matches('=').count();
         assert_eq!(size.parse(), Ok(length));
-        assert!(payload.starts_with("iVBORw0KGgo"), "the PNG signature");
+        assert_eq!(png::decode(&base64(payload)), *swatch());
     }
 
     #[test]
@@ -566,13 +629,48 @@ mod tests {
     #[test]
     fn old_pictures_are_let_go() {
         let (mut r, mut s) = screen(ImageTier::Kitty);
-        // As a video would: a new picture in each frame, 12 MB each.
+        // 12 MB each, and someone may want to see them again.
+        let kept: Vec<_> = (0..12)
+            .map(|_| Arc::new(RgbImage::new(2000, 2000)))
+            .collect();
         let mut freed = 0;
-        for _ in 0..12 {
+        for image in &kept {
             s.clear();
-            s.add_image(&at(&Arc::new(RgbImage::new(2000, 2000)), 0, 0));
+            s.add_image(&at(image, 0, 0));
             freed += body(&mut r, &mut s).matches("d=I").count();
         }
         assert!((7..12).contains(&freed), "{freed}");
+    }
+
+    #[test]
+    fn a_film_only_takes_the_room_of_two_pictures() {
+        let (mut r, mut s) = screen(ImageTier::Kitty);
+        let mut used = std::collections::BTreeSet::new();
+        for i in 0..20 {
+            let picture = RgbImage::from_fn(2, 2, |_, _| Rgb::new(i, i, i));
+            s.clear();
+            s.add_image(&at(&Arc::new(picture.clone()), 0, 0));
+            let out = body(&mut r, &mut s);
+            let (id, shown) = sent(&out).pop().unwrap();
+            assert_eq!(shown, picture);
+            used.insert(id);
+            assert_eq!(out.matches("d=I").count(), usize::from(i > 0));
+        }
+        assert_eq!(used.len(), 2, "Konsole frees nothing by itself");
+    }
+
+    #[test]
+    fn a_change_of_look_leaves_nothing_behind() {
+        let (mut r, mut s) = screen(ImageTier::Kitty);
+        let image = swatch();
+        s.add_image(&at(&image, 1, 1));
+        assert_eq!(sent(&body(&mut r, &mut s)).len(), 1);
+        r.set_pixels(Pixels {
+            metrics: CellMetrics { w: 2, h: 2 },
+            ..r.pixels()
+        });
+        let out = body(&mut r, &mut s);
+        assert_eq!(out.matches("d=I").count(), 1);
+        assert_eq!(sent(&out).len(), 1);
     }
 }

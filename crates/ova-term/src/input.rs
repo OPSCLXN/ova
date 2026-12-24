@@ -181,6 +181,9 @@ pub enum Event {
     FocusLost,
     /// The terminal was resized (synthesized by the terminal, not the parser).
     Resize(Size),
+    /// The terminal is done with what it was sent before being asked
+    /// ([`crate::Input`] keeps this to itself).
+    Settled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +475,7 @@ impl Parser {
             b'Z' => return self.key(KeyCode::Tab, Modifiers::SHIFT, out),
             // rxvt: Shift and an arrow.
             b'a'..=b'd' => return self.key(arrow(last), Modifiers::SHIFT, out),
+            b'n' if seq == b"0" => return out.push(Event::Settled),
             b'I' => return out.push(Event::FocusGained),
             b'O' => return out.push(Event::FocusLost),
             b'u' => match unicode_key(params.get(0, 0)) {

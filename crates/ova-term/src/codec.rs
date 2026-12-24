@@ -1,12 +1,10 @@
 //! Small, dependency-free byte codecs used by the graphics encoders.
 //!
-//! Standard Base64 (the payload encoding for the kitty and iTerm2 protocols)
-//! and the CRC-32 / Adler-32 checksums the PNG container needs. These are
-//! *encodings and checksums*, not media or cryptographic codecs, so writing
-//! them by hand is consistent with the project policy ("never home-grow crypto
-//! or media codecs"): there is no compression and no secret here. Being fully
-//! deterministic, they also keep the graphics golden tests byte-stable across
-//! toolchain and dependency versions. See docs/DECISIONS.md (ADR-0013).
+//! Standard Base64 (how the kitty and iTerm2 protocols carry pictures) and the
+//! CRC-32 a PNG file needs. These are *encodings and checksums*, not media or
+//! cryptographic codecs, so writing them by hand is consistent with the project
+//! policy ("never home-grow crypto or media codecs"). See docs/DECISIONS.md
+//! (ADR-0013).
 
 /// The standard Base64 alphabet (RFC 4648, with `+` and `/`).
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -65,24 +63,6 @@ pub fn crc32(data: &[u8]) -> u32 {
     c ^ 0xFFFF_FFFF
 }
 
-/// Adler-32 checksum of `data`, as the zlib stream in a PNG requires.
-#[must_use]
-pub fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    // Largest run before `b` can overflow a u32; reduce modulo at each block.
-    const NMAX: usize = 5552;
-    let (mut a, mut b) = (1u32, 0u32);
-    for block in data.chunks(NMAX) {
-        for &byte in block {
-            a += u32::from(byte);
-            b += a;
-        }
-        a %= MOD;
-        b %= MOD;
-    }
-    (b << 16) | a
-}
-
 /// Append the decimal digits of `n` to `out` without allocating.
 pub(crate) fn push_u32(out: &mut Vec<u8>, mut n: u32) {
     let mut buf = [0u8; 10];
@@ -134,13 +114,6 @@ mod tests {
         // Standard CRC-32 of the ASCII string "123456789".
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
-    }
-
-    #[test]
-    fn adler32_known_vectors() {
-        // Adler-32 of "Wikipedia" per the zlib/Adler reference.
-        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
-        assert_eq!(adler32(b""), 1);
     }
 
     #[test]

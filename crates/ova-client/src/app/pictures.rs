@@ -271,6 +271,8 @@ mod tests {
         Pixels {
             tier: ImageTier::Kitty,
             metrics: CellMetrics { w: 10, h: 20 },
+            largest: None,
+            smooth: true,
         }
     }
 

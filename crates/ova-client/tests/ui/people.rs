@@ -186,8 +186,15 @@ impl Person {
     /// In a terminal that shows pictures this way.
     pub fn tier(&mut self, tier: ImageTier) {
         let metrics = CellMetrics { w: 10, h: 20 };
-        self.app
-            .set_terminal(Pixels { tier, metrics }, tier.can_video());
+        self.app.set_terminal(
+            Pixels {
+                tier,
+                metrics,
+                largest: None,
+                smooth: true,
+            },
+            tier.can_video(),
+        );
     }
 
     pub fn no_pictures(&mut self) {

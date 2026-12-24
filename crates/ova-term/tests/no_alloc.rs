@@ -50,6 +50,8 @@ fn frames_allocate_nothing() {
         r.set_pixels(Pixels {
             tier,
             metrics: CellMetrics::FALLBACK,
+            largest: None,
+            smooth: true,
         });
         let mut s = Surface::new(Size::new(120, 40));
         let image = Arc::new(RgbImage::new(100, 100));

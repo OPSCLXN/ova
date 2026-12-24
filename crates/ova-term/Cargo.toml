@@ -20,6 +20,8 @@ ova-core.workspace = true
 # Unicode's tables: what a character is and how wide it shows (rented, §0).
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+# A compressor for pictures (rented, §0).
+fdeflate.workspace = true
 
 # Raw mode and terminal ioctls are OS FFI; isolated in `platform::`.
 [target.'cfg(unix)'.dependencies]

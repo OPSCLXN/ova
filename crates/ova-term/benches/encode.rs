@@ -31,6 +31,8 @@ fn bench_encode(c: &mut Criterion) {
         r.set_pixels(Pixels {
             tier,
             metrics: CellMetrics { w: 10, h: 20 },
+            largest: None,
+            smooth: true,
         });
         let mut s = Surface::new(Size::new(80, 24));
         let mut i = 0;

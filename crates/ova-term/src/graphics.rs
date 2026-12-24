@@ -4,7 +4,8 @@
 //! how to show it, and how to make it go away — which is the harder part:
 //!
 //! - **kitty**: a picture is sent once, then placed, moved and removed by its
-//!   number;
+//!   number. Numbers are used again: Konsole keeps the picture of each until
+//!   another takes it, whatever it is told;
 //! - **iTerm2** and **sixel**: a picture is painted over the cells, and goes when
 //!   these are painted again;
 //! - **half-blocks**: a picture is made of cells, two pixels in each.
@@ -66,6 +67,10 @@ pub struct Pixels {
     pub tier: ImageTier,
     /// The size of a cell.
     pub metrics: CellMetrics,
+    /// The largest picture the terminal takes, in pixels, if it has a limit.
+    pub largest: Option<(u32, u32)>,
+    /// If it enlarges pictures, it does so smoothly.
+    pub smooth: bool,
 }
 
 impl Pixels {
@@ -73,6 +78,7 @@ impl Pixels {
     /// within `max`: as large as fits, in proportion, but not larger than nature.
     #[must_use]
     pub fn fit(self, width: u32, height: u32, max: Size) -> Size {
+        let max = self.allowed(max);
         if max.is_empty() || width == 0 || height == 0 {
             return Size::ZERO;
         }
@@ -94,6 +100,18 @@ impl Pixels {
         Size::new(cells(width, cell_w, max.w), cells(height, cell_h, max.h))
     }
 
+    /// The cells of `max` that a picture can cover.
+    fn allowed(self, max: Size) -> Size {
+        let Some((w, h)) = self.largest.filter(|_| self.tier == ImageTier::Sixel) else {
+            return max;
+        };
+        let cells = |pixels: u32, cell: u16| (pixels / u32::from(cell.max(1))) as u16;
+        Size::new(
+            max.w.min(cells(w, self.metrics.w)),
+            max.h.min(cells(h, self.metrics.h)),
+        )
+    }
+
     /// The same, but as large as fits even if the picture is small: for films.
     #[must_use]
     pub fn fill(self, width: u32, height: u32, max: Size) -> Size {
@@ -108,6 +126,12 @@ impl Pixels {
             height.saturating_mul(times),
             max,
         )
+    }
+
+    /// Whether small pictures are better enlarged by the terminal than by us.
+    #[must_use]
+    pub fn enlarges(self) -> bool {
+        self.smooth && matches!(self.tier, ImageTier::Kitty | ImageTier::Iterm2)
     }
 
     /// The number of pixels actually visible in a box of this size: more is a
@@ -158,9 +182,44 @@ pub(crate) struct Pictures {
     prepared: Vec<Prepared>,
     shown: Vec<Shown>,
     frame: u64,
-    last_id: u32,
+    ids: Ids,
+    last_slot: u32,
     /// Whether the terminal may still show pictures by number (kitty).
     numbered: bool,
+    /// How many pixels were sent in the last frame.
+    sent: u32,
+    /// The terminal is slow: small pictures are left for it to enlarge, even badly.
+    pub(crate) hurried: bool,
+    sixel: sixel::Encoder,
+    png: png::Encoder,
+}
+
+/// Picture numbers (kitty).
+#[derive(Debug)]
+struct Ids {
+    last: u32,
+    /// Those whose picture is not needed any more, in the terminal still.
+    unwanted: Vec<u32>,
+    free: Vec<u32>,
+}
+
+impl Ids {
+    fn take(&mut self) -> u32 {
+        self.free.pop().unwrap_or_else(|| {
+            self.last += 1;
+            self.last
+        })
+    }
+
+    /// Have the terminal free the pictures that are not needed.
+    fn give_back(&mut self, out: &mut Vec<u8>) {
+        for id in self.unwanted.drain(..) {
+            out.extend_from_slice(b"\x1b_Ga=d,d=I,q=2,i=");
+            push_u32(out, id);
+            out.extend_from_slice(b"\x1b\\");
+            self.free.push(id);
+        }
+    }
 }
 
 impl Pictures {
@@ -169,15 +228,31 @@ impl Pictures {
             look: Pixels {
                 tier: ImageTier::None,
                 metrics: CellMetrics::FALLBACK,
+                largest: None,
+                smooth: true,
             },
             prepared: Vec::new(),
             shown: Vec::new(),
             frame: 0,
-            // Other programs may have pictures in this window: stay away from
-            // the numbers they are likely to use.
-            last_id: 0x4F56_0000 | (std::process::id() & 0xFF) << 8,
+            ids: Ids {
+                // Other programs may have pictures in this window: stay away from
+                // the numbers they are likely to use.
+                last: 0x4F56_0000 | (std::process::id() & 0xFF) << 8,
+                unwanted: Vec::new(),
+                free: Vec::new(),
+            },
+            last_slot: 0,
             numbered: false,
+            sent: 0,
+            hurried: false,
+            sixel: sixel::Encoder::default(),
+            png: png::Encoder::default(),
         }
+    }
+
+    /// How many pixels the last frame has sent.
+    pub(crate) fn sent(&self) -> u32 {
+        self.sent
     }
 
     pub(crate) fn look(&self) -> Pixels {
@@ -187,7 +262,8 @@ impl Pictures {
     pub(crate) fn set_look(&mut self, look: Pixels) {
         if self.look != look {
             self.look = look;
-            self.prepared.clear();
+            let gone = self.prepared.drain(..).filter_map(|p| p.id);
+            self.ids.unwanted.extend(gone);
         }
     }
 
@@ -197,6 +273,7 @@ impl Pictures {
         if std::mem::take(&mut self.numbered) {
             out.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
         }
+        self.ids.give_back(out);
     }
 
     /// What must be done before the text is painted: `front` is what is on the
@@ -208,6 +285,7 @@ impl Pictures {
         next: &mut Surface,
     ) {
         self.frame += 1;
+        self.sent = 0;
         match self.look.tier {
             ImageTier::None => {}
             ImageTier::HalfBlock => {
@@ -276,25 +354,30 @@ impl Pictures {
                 let id = match self.prepared[i].id {
                     Some(id) => id,
                     None => {
-                        self.last_id += 1;
-                        kitty_send(out, pixels, self.last_id);
-                        self.prepared[i].id = Some(self.last_id);
-                        self.last_id
+                        let id = self.ids.take();
+                        self.sent += pixels.width() * pixels.height();
+                        kitty_send(out, self.png.encode(pixels), id);
+                        self.prepared[i].id = Some(id);
+                        id
                     }
                 };
-                self.last_id += 1;
+                self.last_slot = self.last_slot.wrapping_add(1).max(1);
                 self.numbered = true;
-                ids = (id, self.last_id);
+                ids = (id, self.last_slot);
                 move_to(out, visible.origin());
                 kitty_place(out, ids, visible.size(), crop);
             }
             ImageTier::Iterm2 => {
+                self.sent += crop.w * crop.h;
                 move_to(out, visible.origin());
-                iterm2(out, &pixels.cropped(crop), visible.size());
+                let file = self.png.encode(&pixels.cropped(crop));
+                iterm2(out, file, visible.size());
             }
             _ => {
+                self.sent += crop.w * crop.h;
                 move_to(out, visible.origin());
-                sixel::encode_into(&pixels.cropped(crop), out);
+                let colors = sixel::DEFAULT_MAX_COLORS;
+                self.sixel.encode(&pixels.cropped(crop), colors, out);
             }
         }
         self.shown.push(Shown {
@@ -325,8 +408,10 @@ impl Pictures {
         let i = known.unwrap_or_else(|| {
             let (w, h) = self.look.resolution(p.full);
             let (sw, sh) = (p.image.width(), p.image.height());
-            // These terminals enlarge pictures themselves.
-            let enlarges = matches!(self.look.tier, ImageTier::Kitty | ImageTier::Iterm2);
+            let enlarges = match self.look.tier {
+                ImageTier::Kitty | ImageTier::Iterm2 => self.look.smooth || self.hurried,
+                _ => false,
+            };
             let as_is = (sw, sh) == (w, h) || (enlarges && sw <= w && sh <= h);
             self.prepared.push(Prepared {
                 source: p.image.clone(),
@@ -341,8 +426,14 @@ impl Pictures {
         i
     }
 
-    /// Let go of the pictures shown longest ago when there are too many.
+    /// Let go of the pictures nobody has any more, as those of a film once the next
+    /// one is there; then, if there are too many, of those shown longest ago.
     fn tidy(&mut self, out: &mut Vec<u8>) {
+        self.prepared.retain(|p| {
+            let kept = Arc::strong_count(&p.source) > 1;
+            self.ids.unwanted.extend(p.id.filter(|_| !kept));
+            kept
+        });
         let mut weight: usize = self.prepared.iter().map(Prepared::weight).sum();
         while weight > BUDGET {
             let oldest = self
@@ -353,15 +444,12 @@ impl Pictures {
                     p.last_used < self.frame && !self.shown.iter().any(|s| p.id == Some(s.ids.0))
                 })
                 .min_by_key(|(_, p)| p.last_used);
-            let Some((i, _)) = oldest else { return };
+            let Some((i, _)) = oldest else { break };
             let gone = self.prepared.swap_remove(i);
             weight -= gone.weight();
-            if let Some(id) = gone.id {
-                out.extend_from_slice(b"\x1b_Ga=d,d=I,q=2,i=");
-                push_u32(out, id);
-                out.extend_from_slice(b"\x1b\\");
-            }
+            self.ids.unwanted.extend(gone.id);
         }
+        self.ids.give_back(out);
     }
 }
 
@@ -411,19 +499,15 @@ fn move_to(out: &mut Vec<u8>, at: Point) {
 }
 
 /// Send a picture under a number, without showing it.
-fn kitty_send(out: &mut Vec<u8>, img: &RgbImage, id: u32) {
+fn kitty_send(out: &mut Vec<u8>, png: &[u8], id: u32) {
     // 3072 bytes make a 4096-character chunk, the most allowed.
-    let mut chunks = img.data().chunks(3072).peekable();
+    let mut chunks = png.chunks(3072).peekable();
     let mut first = true;
     while let Some(chunk) = chunks.next() {
         out.extend_from_slice(b"\x1b_G");
         if first {
-            out.extend_from_slice(b"a=t,f=24,q=2,i=");
+            out.extend_from_slice(b"a=t,f=100,q=2,i=");
             push_u32(out, id);
-            out.extend_from_slice(b",s=");
-            push_u32(out, img.width());
-            out.extend_from_slice(b",v=");
-            push_u32(out, img.height());
             out.push(b',');
             first = false;
         }
@@ -456,9 +540,8 @@ fn kitty_place(out: &mut Vec<u8>, (id, slot): (u32, u32), cells: Size, crop: Rec
     out.extend_from_slice(b"\x1b\\");
 }
 
-/// Show a picture at the cursor, as a PNG file.
-fn iterm2(out: &mut Vec<u8>, img: &RgbImage, cells: Size) {
-    let png = png::encode_rgb(img);
+/// Show a picture at the cursor.
+fn iterm2(out: &mut Vec<u8>, png: &[u8], cells: Size) {
     out.extend_from_slice(b"\x1b]1337;File=inline=1;size=");
     push_u32(out, png.len() as u32);
     out.extend_from_slice(b";width=");
@@ -466,7 +549,7 @@ fn iterm2(out: &mut Vec<u8>, img: &RgbImage, cells: Size) {
     out.extend_from_slice(b";height=");
     push_u32(out, u32::from(cells.h));
     out.extend_from_slice(b";preserveAspectRatio=0;doNotMoveCursor=1:");
-    base64_into(&png, out);
+    base64_into(png, out);
     out.push(0x07);
 }
 
@@ -478,6 +561,8 @@ mod tests {
         Pixels {
             tier,
             metrics: CellMetrics { w: 10, h: 20 },
+            largest: None,
+            smooth: true,
         }
     }
 
@@ -502,6 +587,13 @@ mod tests {
         assert_eq!(blocks.fit(40, 40, max), Size::new(40, 20));
         assert_eq!(kitty.fit(1, 9000, max), Size::new(1, 24));
         assert_eq!(kitty.fit(0, 5, max), Size::ZERO);
+        // xterm refuses to draw beyond a certain size.
+        let limited = Pixels {
+            largest: Some((405, 1000)),
+            ..look(ImageTier::Sixel)
+        };
+        assert_eq!(limited.fit(4000, 3000, max), Size::new(40, 15));
+        assert_eq!(limited.fill(16, 9, max), Size::new(40, 11));
     }
 
     #[test]

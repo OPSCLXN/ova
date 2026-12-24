@@ -1,90 +1,103 @@
-//! A minimal, deterministic PNG *container* writer — enough for the iTerm2
-//! inline-image protocol, which wants a real image file as its payload.
+//! A PNG writer for pictures on their way to the terminal.
 //!
-//! This is **not** an image codec in the sense the project policy forbids: there
-//! is no lossy or perceptual coding and no general-purpose compressor. Pixels
-//! are stored verbatim in DEFLATE "stored" (uncompressed) blocks wrapped in a
-//! zlib stream, with the two checksums PNG mandates (CRC-32 per chunk, Adler-32
-//! over the zlib data). The output is byte-for-byte deterministic, which is what
-//! lets the iTerm2 golden test pin an exact sequence. If real compression is
-//! ever needed we rent a PNG crate; stored mode is deliberate here.
-//! See docs/DECISIONS.md (ADR-0013).
+//! They are seen once, as soon as possible, and maybe from afar. Each row is
+//! written as what changes from a pixel to the next, then compressed by
+//! `fdeflate`, made for that: fast rather than tight. A shared screen becomes
+//! fifteen times smaller, in less time than it takes to write it whole.
+//!
+//! What comes out only depends on the picture. See docs/DECISIONS.md (ADR-0013).
 
-use crate::codec::{adler32, crc32};
+use fdeflate::Compressor;
+
+use crate::codec::crc32;
 use crate::image::RgbImage;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// Encode `img` as an 8-bit RGB (truecolor) PNG.
-#[must_use]
-pub fn encode_rgb(img: &RgbImage) -> Vec<u8> {
-    let w = img.width();
-    let h = img.height();
+/// 8 bits for each of three colours, not interlaced.
+const FORMAT: [u8; 5] = [8, 2, 0, 0, 0];
 
-    let mut out = Vec::with_capacity(64 + (img.data().len() * 2));
-    out.extend_from_slice(&SIGNATURE);
+/// The filter of a row: each byte less that of the pixel before.
+const SUB: u8 = 1;
 
-    // IHDR: width, height, bit depth 8, color type 2 (truecolor), no
-    // compression method/filter/interlace variants.
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
-
-    // IDAT: zlib stream over the filtered scanlines (filter 0 = None per row).
-    let raw = filtered_scanlines(img);
-    let mut zlib = Vec::with_capacity(raw.len() + 16);
-    zlib.extend_from_slice(&[0x78, 0x01]); // CMF/FLG: deflate, 32K window, no dict
-    deflate_stored_into(&raw, &mut zlib);
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-    chunk(&mut out, b"IDAT", &zlib);
-
-    chunk(&mut out, b"IEND", &[]);
-    out
+/// Writes pictures, and keeps its buffers from one to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Encoder {
+    rows: Vec<u8>,
+    file: Vec<u8>,
 }
 
-/// Prefix every scanline with filter byte 0 (None) and concatenate.
-fn filtered_scanlines(img: &RgbImage) -> Vec<u8> {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    let stride = w * 3;
-    let data = img.data();
-    let mut raw = Vec::with_capacity(h * (1 + stride));
-    for y in 0..h {
-        raw.push(0); // filter: None
-        raw.extend_from_slice(&data[y * stride..(y + 1) * stride]);
-    }
-    raw
-}
+impl Encoder {
+    /// The file `img` makes.
+    pub(crate) fn encode(&mut self, img: &RgbImage) -> &[u8] {
+        let (rows, out) = (&mut self.rows, &mut self.file);
+        rows.clear();
+        out.clear();
+        for row in img.data().chunks_exact(img.width().max(1) as usize * 3) {
+            let (first, others) = row.split_at(3);
+            rows.push(SUB);
+            rows.extend_from_slice(first);
+            rows.extend(others.iter().zip(row).map(|(v, w)| v.wrapping_sub(*w)));
+        }
 
-/// Write `data` as one or more DEFLATE stored (uncompressed) blocks.
-fn deflate_stored_into(data: &[u8], out: &mut Vec<u8>) {
-    if data.is_empty() {
-        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(!0u16).to_le_bytes());
-        return;
-    }
-    let mut chunks = data.chunks(0xFFFF).peekable();
-    while let Some(block) = chunks.next() {
-        let last = chunks.peek().is_none();
-        out.push(u8::from(last)); // BFINAL in bit 0, BTYPE=00
-        let len = block.len() as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(block);
+        out.extend_from_slice(&SIGNATURE);
+        chunk(out, *b"IHDR", |out| {
+            out.extend_from_slice(&img.width().to_be_bytes());
+            out.extend_from_slice(&img.height().to_be_bytes());
+            out.extend_from_slice(&FORMAT);
+        });
+        chunk(out, *b"IDAT", |out| {
+            // Writing to memory does not fail.
+            let _ = Compressor::new(out).and_then(|mut c| {
+                c.write_data(rows)?;
+                c.finish()
+            });
+        });
+        chunk(out, *b"IEND", |_| {});
+        out
     }
 }
 
-/// Append a PNG chunk: `[len][type][data][crc]`, CRC over type+data.
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let crc_start = out.len();
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let crc = crc32(&out[crc_start..]);
+/// Append a chunk: length, kind, what `fill` writes, checksum of the last two.
+fn chunk(out: &mut Vec<u8>, kind: [u8; 4], fill: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&kind);
+    fill(out);
+    let length = (out.len() - start - 8) as u32;
+    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+    let crc = crc32(&out[start + 4..]);
     out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// The picture in a file written here.
+#[cfg(test)]
+pub(crate) fn decode(file: &[u8]) -> RgbImage {
+    let number = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    assert_eq!(file[..8], SIGNATURE);
+    let (w, h) = (number(16), number(20));
+    let mut at = 8;
+    let mut data = Vec::new();
+    while at < file.len() {
+        let end = at + 8 + number(at) as usize;
+        assert_eq!(number(end), crc32(&file[at + 4..end]));
+        if &file[at + 4..at + 8] == b"IDAT" {
+            data = fdeflate::decompress_to_vec(&file[at + 8..end]).unwrap();
+        }
+        at = end + 4;
+    }
+    let row = w as usize * 3 + 1;
+    let pixels = RgbImage::from_fn(w, h, |x, y| {
+        let row = &data[y as usize * row..][..row];
+        assert_eq!(row[0], SUB);
+        let value = |c: usize| {
+            let changes = row[1..].iter().skip(c).step_by(3).take(x as usize + 1);
+            changes.fold(0u8, |v, change| v.wrapping_add(*change))
+        };
+        ova_core::Rgb::new(value(0), value(1), value(2))
+    });
+    assert_eq!(data.len(), row * h as usize);
+    pixels
 }
 
 #[cfg(test)]
@@ -93,35 +106,30 @@ mod tests {
     use ova_core::Rgb;
 
     #[test]
-    fn one_red_pixel_is_a_valid_png() {
+    fn a_red_pixel_is_a_valid_file() {
         let img = RgbImage::from_fn(1, 1, |_, _| Rgb::new(255, 0, 0));
-        let png = encode_rgb(&img);
+        let mut encoder = Encoder::default();
+        let png = encoder.encode(&img);
         assert_eq!(&png[..8], &SIGNATURE);
-        // IHDR declares 1x1.
         assert_eq!(&png[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
-        // Ends with IEND + its CRC (AE 42 60 82 is the fixed CRC of an empty IEND).
+        // The checksum of an empty end is always the same.
         assert_eq!(&png[png.len() - 8..], b"IEND\xAE\x42\x60\x82");
+        assert_eq!(decode(png), img);
     }
 
     #[test]
-    fn deterministic_output() {
-        let img = RgbImage::from_fn(3, 2, |x, y| Rgb::new(x as u8 * 40, y as u8 * 80, 7));
-        assert_eq!(encode_rgb(&img), encode_rgb(&img));
-    }
-
-    #[test]
-    fn idat_carries_filtered_rows() {
-        // 2x1 image → raw = [0, r,g,b, r,g,b] = 7 bytes; stored block preserves them.
-        let img = RgbImage::from_fn(2, 1, |x, _| Rgb::new(if x == 0 { 10 } else { 20 }, 0, 0));
-        let raw = filtered_scanlines(&img);
-        assert_eq!(raw, vec![0, 10, 0, 0, 20, 0, 0]);
-    }
-
-    #[test]
-    fn stored_block_header_is_well_formed() {
-        let mut out = Vec::new();
-        deflate_stored_into(&[1, 2, 3], &mut out);
-        // final stored block: BFINAL=1, LEN=3, NLEN=!3, then the bytes.
-        assert_eq!(out, vec![0x01, 0x03, 0x00, 0xFC, 0xFF, 1, 2, 3]);
+    fn pictures_come_back_exactly_and_smaller() {
+        let mut encoder = Encoder::default();
+        let noise = |x: u32, y: u32| (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+        let noisy = RgbImage::from_fn(61, 40, |x, y| {
+            let [r, g, b, _] = noise(x, y).to_be_bytes();
+            Rgb::new(r, g, b)
+        });
+        assert_eq!(decode(encoder.encode(&noisy)), noisy);
+        // The same encoder again, with less in it.
+        let flat = RgbImage::from_fn(300, 20, |x, _| Rgb::new((x / 50) as u8, 20, 90));
+        let file = encoder.encode(&flat);
+        assert!(file.len() * 10 < flat.data().len(), "{}", file.len());
+        assert_eq!(decode(file), flat);
     }
 }

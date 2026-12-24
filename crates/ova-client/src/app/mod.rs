@@ -262,6 +262,7 @@ pub struct App {
     stage: Stage,
     /// The films on the screen, as last drawn.
     films_wanted: BTreeSet<FilmOf>,
+    film_pace: FilmPace,
     /// The user is listening to themselves.
     trial: Option<Trial>,
     /// The last request for the list of devices.
@@ -281,6 +282,15 @@ pub struct App {
 struct TerminalLook {
     pixels: Option<Pixels>,
     video: bool,
+}
+
+/// How films should go for the terminal to keep up.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilmPace {
+    /// No new picture for now: the rest has its turn.
+    pub held: bool,
+    /// How many pixels all pictures may have together, if it matters.
+    pub pixels: Option<u32>,
 }
 
 impl std::fmt::Debug for App {
@@ -425,6 +435,7 @@ impl App {
             show_call: false,
             stage: Stage::default(),
             films_wanted: BTreeSet::new(),
+            film_pace: FilmPace::default(),
             trial: None,
             listing_devices: 0,
             last_request: 0,
@@ -464,6 +475,11 @@ impl App {
                 Duration::from_secs(12),
             );
         }
+    }
+
+    /// How films should go, from now on.
+    pub fn pace_films(&mut self, pace: FilmPace) {
+        self.film_pace = pace;
     }
 
     /// What is to be done outside since last asked.

@@ -31,17 +31,24 @@ pub struct View {
 #[derive(Debug, Default)]
 struct Seen {
     picture: Option<Arc<RgbImage>>,
+    /// The one drawn last.
+    drawn: Option<Arc<RgbImage>>,
     /// The size of the film itself.
     natural: (u32, u32),
     at: Option<Instant>,
 }
 
 impl View {
-    /// The latest picture, if there was one.
+    /// The picture to draw, if there is one: the latest, or the same as last time if
+    /// the film is `held` for a moment.
     #[must_use]
-    pub fn picture(&self) -> Option<Arc<RgbImage>> {
-        self.told.store(false, Ordering::Relaxed);
-        lock(&self.seen).picture.clone()
+    pub fn picture(&self, held: bool) -> Option<Arc<RgbImage>> {
+        let mut seen = lock(&self.seen);
+        if !held || seen.drawn.is_none() {
+            self.told.store(false, Ordering::Relaxed);
+            seen.drawn = seen.picture.clone();
+        }
+        seen.drawn.clone()
     }
 
     /// The film's own size in pixels, once known.
@@ -88,11 +95,11 @@ impl View {
         let Some(picture) = RgbImage::from_rgb(w, h, rgb) else {
             return;
         };
-        *lock(&self.seen) = Seen {
-            picture: Some(Arc::new(picture)),
-            natural,
-            at: Some(Instant::now()),
-        };
+        let mut seen = lock(&self.seen);
+        seen.picture = Some(Arc::new(picture));
+        seen.natural = natural;
+        seen.at = Some(Instant::now());
+        drop(seen);
         let told = self.told.swap(true, Ordering::Relaxed);
         if !told && events.try_send(AppEvent::Picture).is_err() {
             self.told.store(false, Ordering::Relaxed);
@@ -109,14 +116,14 @@ mod tests {
     async fn only_the_latest_picture_counts() {
         let (events, mut news) = mpsc::channel(8);
         let view = View::default();
-        assert!(view.picture().is_none() && view.natural().is_none());
+        assert!(view.picture(false).is_none() && view.natural().is_none());
         let red = Yuv::plain(1280, 720, [200, 20, 20]);
         let green = Yuv::plain(1280, 720, [20, 200, 20]);
         view.put(&red.view(), false, &events);
         view.put(&green.view(), true, &events);
         assert!(matches!(news.try_recv(), Ok(AppEvent::Picture)));
         assert!(news.try_recv().is_err(), "one announcement is enough");
-        let picture = view.picture().unwrap();
+        let picture = view.picture(true).unwrap();
         assert_eq!((picture.width(), picture.height()), (640, 360));
         assert!(picture.pixel(5, 5).g > 150);
         assert_eq!(view.natural(), Some((1280, 720)));
@@ -125,8 +132,14 @@ mod tests {
         assert!(view.is_stale());
         view.put(&red.view(), false, &events);
         assert!(news.try_recv().is_ok());
-        let picture = view.picture().unwrap();
+        // Held, a film stays as it is, and does not announce anything.
+        let same = view.picture(true).unwrap();
+        assert!(Arc::ptr_eq(&same, &picture));
+        view.put(&green.view(), false, &events);
+        assert!(news.try_recv().is_err());
+        let picture = view.picture(false).unwrap();
         assert_eq!((picture.width(), picture.height()), (100, 40));
+        assert!(picture.pixel(5, 5).g > 150);
         assert!(!view.is_stale());
         assert!(view.age().unwrap() < Duration::from_secs(5));
     }

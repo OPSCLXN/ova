@@ -141,6 +141,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # playback pipeline (frame queue, clock, A/V sync) around it. The FFmpeg video
 # backend is a feature-gated seam added when native libs are available (ADR-0028).
 gif = "0.13"
+# Pictures on their way to the terminal, compressed in no time (ADR-0013).
+fdeflate = "0.3"
 # Pictures: decoders only, for the formats people send.
 image = { version = "0.25", default-features = false, features = [
     "png",
@@ -214,4 +216,7 @@ opt-level = 2
 # So is what handles sound and pictures sample by sample: a call must keep up in
 # a dev build too.
 [profile.dev.package.ova-media]
+opt-level = 2
+
+[profile.dev.package.ova-term]
 opt-level = 2

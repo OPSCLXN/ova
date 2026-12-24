@@ -78,11 +78,12 @@
 - **Décision :** le gate « warnings = erreurs » passe par `cargo clippy --workspace --all-targets --all-features -- -D warnings` (n'affecte que nos crates). `setup-rust-toolchain` est invoqué avec `rustflags: ""` pour neutraliser son défaut `-D warnings`.
 - **Justification :** gate strict sur notre code sans fragilité vis-à-vis des warnings des dépendances.
 
-## ADR-0013 — base64/CRC-32/Adler-32 + écrivain PNG « stored » écrits main (payload iTerm2)
-- **Date :** 2026-12-22 · **Milestone :** M1
-- **Contexte :** le protocole iTerm2 (OSC 1337) veut un **fichier image** en payload ; kitty/iTerm2 veulent du base64. La politique interdit de réécrire crypto/codecs.
-- **Décision :** `ova-term::codec` fournit base64 (RFC 4648), CRC-32 (IEEE) et Adler-32 ; `ova-term::png` écrit un PNG 8-bit RGB en blocs **DEFLATE « stored » (non compressés)**. Aucun codec perceptuel ni compresseur généraliste, aucun secret.
-- **Justification :** ce ne sont **pas** les codecs visés par l'interdit (audio/vidéo/crypto) : un conteneur PNG sans compression + deux checksums est trivial et spécifié. Gain : zéro dépendance pour ce chemin **et** sortie **déterministe au octet près** (indispensable aux golden tests ; beaucoup d'encodeurs PNG ne garantissent pas des octets stables). Si une vraie compression devient utile, on louera une crate PNG. Respecte DoD/perf/sécurité/cross-platform.
+## ADR-0013 — Images vers le terminal : PNG écrit main, compression louée
+- **Date :** 2026-12-22, revue le 2026-12-24 · **Milestones :** M1, M12
+- **Contexte :** iTerm2 veut un **fichier image** ; kitty en accepte un, ou des points bruts ; les deux le veulent en base64. La politique interdit de réécrire crypto et codecs. Les premières versions envoyaient les points sans compression : bon pour une photo de temps en temps, pas pour un film.
+- **Décision :** `ova-term::codec` fournit base64 (RFC 4648) et CRC-32 ; `ova-term::png` écrit le conteneur et le filtre (chaque point moins le précédent) ; la compression est **louée** : `fdeflate`, faite pour cela et déjà dans l'arbre par `png`. kitty et iTerm2 reçoivent tous deux ce fichier.
+- **Mesuré** (`fdeflate`, filtre compris) : 0,25 ms par image de 640 × 360, 1,6 ms par écran de 1920 × 1080 ; 15 à 20 fois moins d'octets pour un écran, 3 à 5 pour une photo. Une image de 1280 × 720 prend 38 ms à Konsole au lieu de 182, 19 à kitty au lieu de 25.
+- **Numéros kitty réemployés :** Konsole garde l'image de chaque numéro jusqu'à ce qu'une autre le prenne, même quand on lui dit de la libérer (lu dans son code, vu : 4 Mo de plus par seconde de film). Un film n'emploie que deux numéros ; Konsole reste à 80 Mo.
 
 ## ADR-0014 — Deux modèles de rendu d'image : cellules (demi-blocs) vs hors-bande (graphiques)
 - **Date :** 2026-12-22 · **Milestone :** M1
@@ -96,11 +97,11 @@
 - **Décision :** le probe envoie désormais, **après** le passage à l'écran alternatif (`CSI ? 1049 h`), dans l'ordre : DECRQM 2026, `CSI 14 t` + `CSI 18 t` (taille zone texte px + cellules → **px par cellule**), la **requête graphique kitty** (`APC Gi=31,…,a=q;…`), puis `CSI c` (DA1, sentinelle). Parsing pur dans `parse_probe` (XTWINOPS `4;H;W` / `8;r;c`, APC `G…OK`). Nouvelle `Terminal::cell_metrics()`.
 - **Justification :** toute réponse parasite tombe sur l'écran alternatif (invisible). La taille de cellule alimente la rasterisation sixel/kitty/iTerm2 ; fallback 10×20 px si non sondée. I/O bornée (250 ms), jamais bloquante.
 
-## ADR-0016 — Quantizer sixel « median cut » maison, déterministe ; perf notée
-- **Date :** 2026-12-22 · **Milestone :** M1
-- **Contexte :** le plan demande une quantification de palette **maison** pour le sixel.
-- **Décision :** median cut jusqu'à 256 couleurs ; le tri de coupe casse les égalités par la couleur packée complète (indépendant de l'ordre instable du tri) → quantizer et golden tests **déterministes** multi-plateformes. Émission par bandes de 6 pixels, RLE `!n<char>`.
-- **Justification :** déterminisme = golden fiables. Perf mesurée (bench `encode`) : kitty ~5 ms, iTerm2 ~8 ms, sixel ~29 ms sur une image 800×480 **pire cas** (couleurs max/bande). Acceptable : placement d'image **occasionnel**, pas un chemin par-frame. Optimisation sixel (colonnes transposées, cache) notée pour plus tard (nécessaire seulement si sixel sert de transport **vidéo** en M4).
+## ADR-0016 — Couleurs du sixel : choix maison, assez rapide pour des films
+- **Date :** 2026-12-22, revue le 2026-12-24 · **Milestones :** M1, M12
+- **Contexte :** le sixel montre au plus 256 couleurs par image ; le plan demande que leur choix soit **maison**. La première version (« median cut » sur les couleurs exactes) prenait 11 à 46 ms par image : assez pour une photo, pas pour un film, qui arrivait dans xterm avec près d'une seconde de retard.
+- **Décision :** jusqu'à 256 couleurs, elles sont gardées telles quelles. Au-delà, les points sont comptés par nuance (6 bits par canal), le groupe **le plus inégal** est coupé à sa moyenne jusqu'à en avoir 256, et chaque couleur est la moyenne exacte de ses points. Chaque bande de 6 lignes est dessinée en une seule lecture, et les tables servent d'une image à l'autre. Rien ne dépend de l'ordre des points à égalité : même image, mêmes octets.
+- **Mesuré**, avant → après : fractale 23 → 3,3 ms et 30,9 → 36,9 dB ; dégradé 46 → 1,9 ms à qualité égale (47,8 dB) ; mire 11 → 2,6 ms et 43,3 → 46,4 dB ; écran de 1920 × 1080 81 → 17 ms et 39,3 → 46,3 dB.
 
 ## ADR-0017 — Secret TOTP chiffré au repos (XChaCha20-Poly1305), sécurité non différée
 - **Date :** 2026-12-22 · **Milestone :** M2
@@ -316,3 +317,36 @@ une statique, qui fait tout sauf l'écran sous Wayland, et le dit.
 jusqu'en 4K ; Wayland avec sway et avec le compositeur de GNOME, dont le refus et
 l'arrêt depuis le bureau ; Windows sous Wine, avec un film à la place de la caméra.
 **Pas vérifié** : une vraie caméra, un vrai Windows, KDE.
+
+## ADR-0037 — Les films avancent au pas du terminal
+
+**Contexte.** Un terminal lit nos octets à sa vitesse : 160 Mo/s pour kitty, 20 pour
+Konsole, bien moins à travers un réseau. Écrire plus vite qu'il ne montre remplit des
+tampons : le film prend du retard, et la frappe avec lui.
+
+**Décision.** Après chaque image, Ova demande au terminal s'il a fini (`CSI 5 n`, que
+tous ceux que nous connaissons comprennent ; on le vérifie au démarrage). Il n'envoie
+la suite qu'une fois la réponse reçue, et c'est l'image du moment qu'il envoie, pas
+celle qui attendait. Du temps que cela a pris découlent :
+
+- **la cadence** : après une image, les films laissent passer la moitié de ce temps
+  avant la suivante. La frappe a toujours son tour ;
+- **la taille** : au-delà de 120 ms, deux fois de suite, les images sont faites plus
+  petites, et le terminal les agrandit (kitty, iTerm2). Dès que cela va mieux, elles
+  regrandissent.
+
+Le terminal dit aussi la plus grande image sixel qu'il accepte (`CSI ? 2 ; 4 ; 0 S`) :
+xterm coupe sans rien dire ce qui dépasse 1000 × 1000 points.
+
+**Mesuré** dans de vrais terminaux, sans carte graphique, pendant qu'un écran de
+1920 × 1080 est partagé : l'image a 0,1 s de retard partout (0,9 s dans xterm avant).
+
+| | touche → écran, médiane | 99 % | processeur d'Ova |
+|---|---|---|---|
+| xterm (sixel) | 1,2 ms | 31 ms | 24 % d'un cœur |
+| kitty | 25 ms | 52 ms | |
+| Konsole | 18 ms | 46 ms | 19 % |
+| foot (sixel) | 30 ms | 65 ms | 25 % |
+
+Sans film : 24 ms dans kitty, 19 dans foot, 1,5 dans xterm, Ova compris : le reste est
+leur propre temps.
