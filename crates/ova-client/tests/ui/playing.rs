@@ -18,7 +18,8 @@ const BLUE: Rgb = Rgb::new(0x20, 0x40, 0x60);
 
 fn file(name: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ova-media/tests/films");
-    folder.join(name)
+    // With its drive, on Windows: that is how files are dropped into a terminal.
+    std::path::absolute(folder.join(name)).unwrap()
 }
 
 /// Send files, all in one message.

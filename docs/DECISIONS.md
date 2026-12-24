@@ -188,6 +188,9 @@
 - **Justification :** gagne le disque (une copie physique partagée) sans trahir l'existence, tout décidé côté serveur (déverrouillage par connexion, taille vérifiée, permissions). **Choix de sécurité/vie privée — hors du droit de déviation.**
 
 ## ADR-0028 — Pipeline de lecture maison derrière un joint `FrameSource` ; FFmpeg sous *feature*
+
+> Remplacée par l'ADR-0038.
+
 - **Date :** 2026-12-22 · **Milestone :** M4
 - **Contexte :** §0 impose « on loue les codecs, on écrit la cadence » ; la DoD M4 veut une lecture fluide bornée avec son synchro (vidéos/GIF). L'environnement de build **n'a pas** les bibliothèques FFmpeg natives.
 - **Décision :** tout décodeur passe par un **joint unique** `FrameSource` (pull, frames RGBA horodatées). Le différenciateur — `Player` (file de décodage anticipé **bornée** → mémoire constante ; sélection **drop-late** → fluidité), `PlaybackClock` (temps média depuis une entrée monotone **abstraite**, donc testable), `AudioRing` + `AudioClock` (**maître de synchro A/V** à l'échantillon près) — est **écrit par nous** et indépendant du codec. Décodeur livré : `GifSource` (LZW **loué** à `gif`, pur-Rust ; compositing/disposition/timeline à nous).
