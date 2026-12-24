@@ -1,0 +1,83 @@
+# Une étiquette « v1.2.3 » poussée construit cette version et prépare sa publication, en
+# brouillon : elle n'est visible de personne avant d'être signée. La clé n'est pas ici.
+# La suite : docs/PUBLIER.md.
+name: Publier
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  verifier:
+    name: numéro de version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: L'étiquette est la version du programme
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+  tests:
+    needs: verifier
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    needs: verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: dist/paquets.sh glibc statique
+      - run: dist/essaie-paquets.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: target/paquets/*
+          if-no-files-found: error
+
+  windows:
+    needs: verifier
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+      - run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - run: cargo build --release --locked -p ova-client -p ova-server
+      - name: Les deux démarrent
+        run: |
+          mkdir paquets
+          copy target\release\ova.exe paquets\ova-windows-x86_64.exe
+          copy target\release\ova-server.exe paquets\ova-server-windows-x86_64.exe
+          paquets\ova-windows-x86_64.exe version
+          if ($LASTEXITCODE) { exit 1 }
+          paquets\ova-server-windows-x86_64.exe version
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: paquets/*
+          if-no-files-found: error
+
+  brouillon:
+    needs: [tests, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: paquets
+          merge-multiple: true
+      - run: cp dist/installer-serveur.sh paquets/
+      - name: Brouillon de la publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --title "Ova ${GITHUB_REF_NAME#v}" \
+            --notes "À signer avant de publier : voir docs/PUBLIER.md." paquets/*

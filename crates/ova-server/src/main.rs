@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use ova_net::update::{by_hand, clean_up, Updates};
 use ova_net::{Server, ServerAddr};
 use ova_server::config::{Config, VARIABLES};
 use ova_server::mail::{LogMailer, Mail, MailKind, Mailer, Smtp, SmtpMailer};
@@ -24,9 +26,11 @@ ova-server — le serveur d'Ova
   ova-server verifier <adresse>     activer un compte sans passer par l'e-mail
   ova-server code <adresse>         créer un code de réinitialisation du mot de passe
   ova-server sans-2fa <adresse>     désactiver la double authentification d'un compte
+  ova-server maj                    installer la dernière version
   ova-server version
 
-Réglages, par variables d'environnement (toutes facultatives) :
+Réglages, par variables d'environnement (toutes facultatives). S'il n'y en a aucune, ce
+sont celles du service installé sur cet ordinateur, dans /etc/ova-server.env :
 ";
 
 fn main() -> ExitCode {
@@ -66,11 +70,38 @@ async fn command(args: &[&str]) -> Result<(), ServerError> {
         }
         _ => {}
     }
-    let config = Config::from_env().map_err(ServerError::Other)?;
+    let config = Config::usual().map_err(ServerError::Other)?;
     match args {
+        // Files made now would not belong to the user that the service runs as.
+        [] if config.installed => Err(ServerError::Other(
+            "le serveur est installé comme service sur cet ordinateur :\n  \
+             systemctl start ova-server     le démarrer\n  \
+             journalctl -u ova-server       voir ce qu'il dit"
+                .into(),
+        )),
         [] => run(config).await,
+        ["maj" | "update"] => {
+            let place = config.updates;
+            let done = tokio::task::spawn_blocking(move || {
+                let updates = Updates::at(place.as_deref());
+                by_hand("ova-server", &updates, &mut |text| println!("{text}"))
+            });
+            let done = done.await.map_err(|e| ServerError::Other(e.to_string()))?;
+            match done.map_err(|e| ServerError::Other(e.to_string()))? {
+                Some(version) => println!(
+                    "Ova {version} est installé, et servira au prochain démarrage du serveur{}.",
+                    if cfg!(target_os = "linux") {
+                        " : systemctl restart ova-server"
+                    } else {
+                        ""
+                    }
+                ),
+                None => println!("C'est la dernière version : {}.", env!("CARGO_PKG_VERSION")),
+            }
+            Ok(())
+        }
         ["lien"] => {
-            let keys = Keys::load_or_create(&config.state_dir)?;
+            let keys = Keys::load(&config.state_dir)?;
             println!("{}", link(&config, &keys));
             Ok(())
         }
@@ -152,12 +183,23 @@ async fn test_mail(config: &Config, to: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Say what happens: in colours to a person, plainly to a file. The system's own journal
+/// knows the time.
+fn keep_a_log() {
+    let wanted = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(wanted)
+        .with_ansi(std::io::stdout().is_terminal());
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        log.without_time().init();
+    } else {
+        log.init();
+    }
+}
+
 async fn run(config: Config) -> Result<(), ServerError> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    keep_a_log();
+    clean_up();
     let _lock = StateLock::acquire(&config.state_dir)?;
     let keys = Keys::load_or_create(&config.state_dir)?;
     let db = Db::open(&config.db)?;
@@ -186,10 +228,33 @@ async fn run(config: Config) -> Result<(), ServerError> {
             "aucun serveur d'e-mail : les codes de réinitialisation iront dans ce journal"
         );
     }
+    tell_the_system_we_are_ready();
     let service = Service::new(db, store, mailer, keys.master, config.settings);
     serve(server, service, config.capacity, stop_signal()).await;
     tracing::info!("arrêté");
     Ok(())
+}
+
+/// Whoever starts the server through systemd is answered once it works, or that it does
+/// not (`Type=notify`).
+fn tell_the_system_we_are_ready() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let Some(place) = std::env::var_os("NOTIFY_SOCKET") else {
+            return;
+        };
+        let address = match place.as_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name),
+            None => SocketAddr::from_pathname(&place),
+        };
+        let sent = address.and_then(|to| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &to));
+        if let Err(e) = sent {
+            tracing::warn!("systemd ne saura pas que le serveur est prêt : {e}");
+        }
+    }
 }
 
 /// Resolves when the operating system or the operator asks the server to stop.

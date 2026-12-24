@@ -120,3 +120,4 @@ les droits d'administration (`sudo ova maj`).
 |---|---|
 | `OVA_HOME=dossier` | tout garder dans ce dossier : clé USB, essais, deux comptes à la fois |
 | `OVA_LOG=fichier` | y noter ce qui se passe, pour comprendre un problème ; ni les messages ni les mots de passe n'y figurent |
+| `OVA_UPDATE_URL=lieu` | chercher les nouvelles versions ailleurs : une adresse `https://`, ou un dossier. Leur signature est vérifiée de la même façon |

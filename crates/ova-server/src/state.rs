@@ -21,6 +21,20 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// Load the keys in `dir`, which a server already used.
+    ///
+    /// # Errors
+    /// If it never did, or as for [`Self::load_or_create`].
+    pub fn load(dir: &Path) -> Result<Self, ServerError> {
+        if !dir.join("master.key").exists() {
+            return Err(ServerError::Other(format!(
+                "aucun serveur n'a encore démarré avec le dossier {} : démarrez-le d'abord",
+                dir.display()
+            )));
+        }
+        Self::load_or_create(dir)
+    }
+
     /// Load the keys in `dir`, creating the directory and any missing key.
     ///
     /// # Errors

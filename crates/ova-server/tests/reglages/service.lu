@@ -1,0 +1,15 @@
+OVA_NAME=Chez nous
+OVA_ADDR=127.0.0.1:4000
+OVA_A=Ova <a@b.fr>
+OVA_B=a="b #  
+OVA_C=ab'cd"ef#gh
+OVA_D=ab\c'd
+OVA_E=a\b\c"d$e
+OVA_F=a\b\\c
+OVA_G=
+OVA_H=deux   mots
+OVA_I=x=y
+OVA_J=undeuxtrois 'quatre'
+OVA_K=une suite
+OVA_L=sur\ndeux lignes
+OVA_M=dernier

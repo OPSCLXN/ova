@@ -1,0 +1,4 @@
+# Sous Windows, le programme emporte la bibliothèque C de Microsoft : il marche sans rien
+# installer.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

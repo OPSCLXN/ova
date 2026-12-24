@@ -1,107 +1,130 @@
 # Ova
 
-Plateforme de communication **native terminal**, cross-platform **Windows + Linux** :
-chat texte, partage d'images/fichiers, lecture vidéo, voix temps réel, vidéo & partage d'écran.
-Client TUI + serveur maison, écrits en **Rust**.
+Écrire, s'appeler, se montrer des images, des vidéos ou son écran, **sans quitter le
+terminal**. Un programme pour Windows et Linux, un petit serveur que vous tenez chez vous,
+et rien d'autre : pas de navigateur, pas de compte chez quelqu'un.
 
-- Architecture & feuille de route complètes : **[`docs/PLAN.md`](docs/PLAN.md)**
-- Journal de décisions (ADR) : **[`docs/DECISIONS.md`](docs/DECISIONS.md)**
-- Principe : on écrit nous-mêmes le cœur (terminal, rendu, protocole, transport) ;
-  on s'appuie sur des libs éprouvées pour les codecs, la crypto, les APIs OS et le runtime async.
-- Rendu média à **dégradation gracieuse** : HD (kitty/sixel) si le terminal le permet,
-  demi-blocs universels sinon — jamais bloquant, avec une ligne d'état de compatibilité.
+![Une conversation dans Ova](docs/images/salon.png)
 
-## Statut
+- **Des messages** à une personne, à un groupe, ou dans des serveurs avec leurs salons,
+  leurs rôles et leurs permissions. Réponses, modifications, mentions, mise en forme,
+  non-lus.
+- **Des fichiers** jusqu'à la taille choisie par le serveur. Les images s'affichent dans la
+  conversation, les vidéos et les sons se lisent sur place.
+- **Des appels** à deux ou à plusieurs, avec la voix, la caméra et le partage d'écran.
+  L'écho et les bruits sont effacés.
+- **Tout au clavier.** `Ctrl+K` cherche tout, `F1` montre toutes les touches. La souris ne
+  sert à rien.
+- **Votre terminal suffit.** Dans kitty, WezTerm, Konsole, foot, xterm ou Windows Terminal,
+  les images et les films sont de vraies images. Ailleurs, elles sont faites de blocs
+  colorés, et tout le reste est pareil.
 
-**M0 — Fondation terminal : livré.** ([compte-rendu](docs/M0.md))
-**M1 — Images HD : livré.** ([compte-rendu](docs/M1.md))
-**M2 — Comptes, transport & messagerie directe : livré.** ([compte-rendu](docs/M2.md))
-**M3 — Serveurs, rôles, DM de groupe & fichiers (CAS) : livré.** ([compte-rendu](docs/M3.md))
-**M4 — Vidéo asynchrone (lecture GIF/vidéo) : livré.** ([compte-rendu](docs/M4.md))
-**M5 — Voix temps réel (SFU, appels de groupe < 150 ms) : livré.** ([compte-rendu](docs/M5.md))
-**M6 — Caméra & partage d'écran : livré.** ([compte-rendu](docs/M6.md))
-**M7 — Finition & distribution : en cours** (permissions par salon, config/thèmes/keybindings, profil de distribution livrés ; TUI interactive et auto-update signé restants). ([compte-rendu](docs/M7.md))
+## Installer
 
-Le workspace (10 crates), la CI Windows+Linux et le cœur terminal sont en place :
-raw mode (termios / console Windows), parseur d'entrée VT, renderer double-buffer + damage
-(Synchronized Output, zéro alloc par frame), détection de capacités. Côté image : encodeurs
-**kitty / sixel / iTerm2** (sélection automatique selon le palier) en plus des demi-blocs.
-M2 ajoute la première chaîne bout en bout : protocole filaire (`ova-proto`), authentification
-(`ova-auth` : Argon2id, TOTP 2FA, jetons hachés), transport **QUIC épinglé** (`ova-net`),
-serveur autoritaire (`ova-server` : SQLite, présence en mémoire) et moteur de session client
-(`ova-client::net`). DoD atteinte : deux comptes se parlent en DM via le serveur, 2FA et
-reconnexion prouvés par des tests QUIC de bout en bout.
-M3 ajoute les serveurs/guildes (salons texte/voix), un **moteur de permissions autoritaire**
-(rôles, `@everyone`, contournement admin, anti-escalade), les **DM de groupe**, et l'envoi de
-fichiers/images par **magasin adressé par contenu** (`ova-store`) : dédup une-seule-copie,
-**sans oracle d'existence** (preuve de possession), refcount + GC. DoD atteinte : créer un
-serveur, gérer des rôles, partager une image, **renvoi identique = 0 téléversement**, prouvés
-de bout en bout sur QUIC.
-M4 ajoute la **pipeline de lecture** média (`ova-media`) : décodage GIF pur-Rust (LZW loué),
-**file de décodage anticipé bornée** + sélection **drop-late** (fluidité), horloge de lecture
-(play/pause/seek/vitesse) et **synchro A/V** pilotée par une horloge audio à l'échantillon près.
-On loue le codec, on écrit la cadence ; le backend vidéo FFmpeg est un joint sous feature
-(désactivé, faute de libs natives ici). DoD atteinte : lecture fluide bornée, son synchro.
-M5 ajoute la **voix temps réel** : plan média sur **datagrammes QUIC** (non fiables, jamais
-retransmis), cadrage de paquets maison (`MediaPacket`) + **jitter buffer** borné (réordre,
-dissimulation de perte, ~40 ms de latence en régime permanent), et un **SFU** serveur qui
-**relaie sans transcoder** (`VoiceRooms`/`MediaHub`) avec `SPEAK`/`CONNECT` autoritaires et
-mute. Le codec voix est un joint (`PassthroughCodec` pur-Rust livré ; Opus sous feature). DoD
-atteinte : appel de groupe à 3 sur QUIC réel, voix relayée à tous sauf soi, rejouée dans
-l'ordre et intacte, latence ≤ 150 ms — prouvé de bout en bout.
-M6 ajoute la **vidéo** (caméra & écran) sur le même plan média : joint `VideoCodec`
-(`RawVideoCodec` pur-Rust livré ; openh264/libvpx sous feature), **fragmentation/réassemblage**
-d'une frame sur plusieurs datagrammes (une frame perdue est **jetée**, pas affichée corrompue ;
-la keyframe suivante récupère), et un **SFU au courant du flux** qui lit la balise de paquet
-(pas le payload) pour que le **partage d'écran soit indépendant du micro**. Caméra/écran seront
-de simples backends `FrameSource` sous feature (`nokhwa`/`scap`). DoD atteinte : écran partagé
-reçu intact par tous les pairs, composité en RGB terminal, dégradation propre — prouvé via le
-vrai SFU.
-M7 (finition) ajoute les **permissions par salon** (overrides allow/deny empilés sur les rôles,
-ordre @everyone→rôles→membre, anti-escalade ; corrige aussi le gating `VIDEO`), la
-**configuration client** TOML (serveur, thèmes `dark`/`light`/`high-contrast`, keybindings —
-validée au chargement), et fixe le **profil de distribution** (binaire unique par OS).
-Restent la **TUI interactive** complète et l'**auto-update** (différé à dessein : exige des
-artefacts signés — la sécurité n'est jamais bâclée). Voir [docs/CONFIG.md](docs/CONFIG.md).
+Les programmes sont sur la [page des versions](https://github.com/OPSCLXN/ova/releases/latest).
+Il n'y a qu'un fichier, et rien à installer avec.
 
-## Lancer la démo
+**Linux**
 
-```sh
-cargo run -p ova-client        # binaire « ova »
-```
+    mkdir -p ~/.local/bin
+    curl -fLo ~/.local/bin/ova https://github.com/OPSCLXN/ova/releases/latest/download/ova-linux-x86_64
+    chmod +x ~/.local/bin/ova
+    ova
 
-- Dans un **vrai terminal** : plein écran, image de démo à la **meilleure qualité possible**
-  (kitty/sixel/iTerm2, sinon demi-blocs truecolor), bandeau de compatibilité si besoin,
-  **ligne d'état** permanente. Quitter : `q` / `Échap` / `Ctrl-C` (le terminal est restauré
-  proprement, même en cas de panique).
-- Dans un **pipe / la CI** (pas de TTY) : rapport de capacités + aperçu ASCII, puis sortie.
-  Pour voir la HD, utilisez kitty ou WezTerm (cf. `PLAN.md` §15).
+Si `ova` n'est pas trouvé, ouvrez une nouvelle session, ou lancez `~/.local/bin/ova`. Sur
+Alpine et les systèmes d'avant 2019, prenez `ova-linux-x86_64-statique`.
 
-## Développement
+**Windows 10 et 11** — téléchargez
+[`ova-windows-x86_64.exe`](https://github.com/OPSCLXN/ova/releases/latest/download/ova-windows-x86_64.exe),
+renommez-le `ova.exe` et ouvrez-le, de préférence dans Windows Terminal. Windows peut
+prévenir qu'il ne connaît pas ce programme : « Informations complémentaires », puis
+« Exécuter quand même ».
 
-```sh
-cargo test  --workspace --all-features                       # tests (unitaires + golden)
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo fmt   --all --check
-cargo deny  check                                            # CVE / licences / doublons
-cargo bench -p ova-term                                      # benches renderer + input + encode
-```
+Ensuite, Ova dit lui-même quand une nouvelle version paraît, et l'installe si vous le
+voulez. Elle est refusée si elle n'est pas signée par ses auteurs.
 
-Toolchain épinglée dans `rust-toolchain.toml`. La CI (`.github/workflows/ci.yml`) rejoue
-fmt + clippy + build + test sur **Linux et Windows**, un build **musl**, et `cargo-deny`.
+## Commencer
 
-## Organisation
+1. Lancez `ova`, ou `ova "ova://…"` avec le lien qu'on vous a donné.
+2. Créez un compte. S'il vous demande de vérifier l'empreinte du serveur, comparez-la avec
+   celle que vous donne la personne qui le tient.
+3. `Ctrl+K`, puis tapez ce que vous cherchez : une personne, un salon, « créer un
+   serveur », « réglages »…
 
-```
-crates/
-  ova-core    primitives partagées (géométrie, couleur, erreurs)
-  ova-term    cœur terminal : raw mode, input VT, renderer, capacités, encodeurs image
-  ova-ui      layout & widgets : thèmes (dark/light/high-contrast), bandeau, ligne d'état, place_image
-  ova-proto   protocole filaire : cadrage binaire + catalogue de messages (DM, serveurs, rôles, pièces jointes, vocal, vidéo, overrides)
-  ova-auth    auth : Argon2id, TOTP 2FA, secret chiffré au repos, jetons hachés
-  ova-net     transport QUIC (quinn + rustls, ring), certificat épinglé, flux de contrôle + datagrammes média
-  ova-server  serveur autoritaire : SQLite, présence/routage en mémoire, permissions (serveur + par salon), poignée CAS, SFU audio/vidéo ; binaire « ova-server »
-  ova-store   magasin adressé par contenu (BLAKE3) : écriture vérifiée, preuve de possession, GC
-  ova-media   plan média : lecture (GIF loué, file bornée + drop-late, synchro A/V) + voix (paquet, jitter) + vidéo (joint codec, fragmentation)
-  ova-client  client : session réseau QUIC + config TOML (serveur/thème/keybindings) ; binaire « ova »
-```
+| | |
+|---|---|
+| `Ctrl+K` | chercher une commande, une conversation, une personne |
+| `F1` | toutes les touches |
+| `Tab` | passer d'une zone à l'autre |
+| `Ctrl+N` | conversation non lue suivante |
+| `↑` puis `Espace` | choisir un message, et ce qu'on peut en faire |
+| `Ctrl+O` | joindre un fichier ; ou collez son chemin, ou glissez-le dans la fenêtre |
+| `F8` | appeler, rejoindre l'appel, raccrocher |
+| `F5` `F6` `F7` | micro, caméra, écran |
+| `Ctrl+Q` | quitter |
+
+Toutes les touches se changent. Les réglages sont décrits dans
+[docs/CONFIG.md](docs/CONFIG.md).
+
+![Un appel, avec un écran partagé](docs/images/appel.png)
+
+**Pour lire tous les formats de vidéo**, installez aussi
+[ffmpeg](https://ffmpeg.org/download.html). Sans lui, Ova lit déjà les MP4 et MOV en H.264,
+et presque tous les sons.
+
+## Tenir un serveur
+
+Un ordinateur allumé, un port ouvert en UDP, et une commande :
+
+    curl -fLO https://github.com/OPSCLXN/ova/releases/latest/download/installer-serveur.sh
+    sudo sh installer-serveur.sh
+
+Tout est dans [docs/SERVEUR.md](docs/SERVEUR.md) : Docker, e-mails, sauvegardes, mises à
+jour.
+
+## Vie privée
+
+- Tout ce qui circule est chiffré entre vous et le serveur (QUIC, TLS 1.3), et le serveur
+  est reconnu à son empreinte.
+- **Ce n'est pas du chiffrement de bout en bout** : la personne qui tient le serveur peut
+  lire ce qui y est écrit. Choisissez un serveur tenu par quelqu'un de confiance, ou le
+  vôtre.
+- Les mots de passe sont gardés sous forme d'empreintes Argon2id. La double
+  authentification est possible (TOTP).
+- Rien n'est mesuré, et rien n'est envoyé ailleurs qu'à votre serveur. Une seule exception,
+  qu'on peut arrêter : une fois par jour, Ova regarde si une nouvelle version est parue.
+
+## Construire
+
+Il faut [Rust](https://rustup.rs), un compilateur C++, et `nasm` pour des vidéos plus
+rapides.
+
+    cargo run --release -p ova-client                  # le client
+    cargo run --release -p ova-server                  # un serveur, dans ./ova-state
+
+    cargo test --workspace
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+`dist/paquets.sh` construit les programmes à distribuer, et
+[docs/PUBLIER.md](docs/PUBLIER.md) explique comment publier une version.
+
+| | |
+|---|---|
+| `ova-core` | formes, couleurs, erreurs |
+| `ova-term` | le terminal : clavier, texte, images (kitty, iTerm2, sixel, blocs) |
+| `ova-ui` | les éléments de l'interface |
+| `ova-media` | voix, films, lecture des fichiers, micros, caméras, écrans |
+| `ova-proto` | ce que se disent client et serveur |
+| `ova-net` | leur connexion, et les mises à jour |
+| `ova-auth` | mots de passe et double authentification |
+| `ova-store` | les fichiers du serveur, gardés une seule fois |
+| `ova-server` | le serveur |
+| `ova-client` | l'application |
+
+Pour comprendre les choix : [docs/PLAN.md](docs/PLAN.md) pour l'architecture,
+[docs/DECISIONS.md](docs/DECISIONS.md) pour les décisions et leurs raisons, et
+[docs/V1.md](docs/V1.md) pour ce qui est fait, et ce qui a été vérifié ou non.
+
+Le H.264 des appels et des vidéos passe par [OpenH264](https://www.openh264.org) de Cisco,
+compilé dans le programme. Ce format est couvert par des brevets dans certains pays : à
+vérifier avant une distribution commerciale.
