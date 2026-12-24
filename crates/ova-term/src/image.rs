@@ -3,7 +3,7 @@
 //! Decoding real files (PNG, JPEG…) is `ova-media`'s job; showing pictures is
 //! [`crate::graphics`]'s.
 
-use ova_core::Rgb;
+use ova_core::{scale::scale, Rgb};
 
 use crate::graphics::Rect32;
 
@@ -109,48 +109,18 @@ impl RgbImage {
         })
     }
 
-    /// Resample to `tw × th` pixels. Shrinking averages each target pixel's
-    /// source footprint (box filter, no aliasing); enlarging falls back to
-    /// nearest-neighbor. Deterministic, so encoder goldens stay stable.
+    /// The same picture at another size.
     #[must_use]
-    pub fn resized(&self, tw: u32, th: u32) -> RgbImage {
-        if tw == 0 || th == 0 || self.is_empty() {
-            return RgbImage::new(tw, th);
+    pub fn resized(&self, width: u32, height: u32) -> RgbImage {
+        if width == 0 || height == 0 || self.is_empty() {
+            return RgbImage::new(width, height);
         }
-        if tw == self.width && th == self.height {
-            return self.clone();
-        }
-        let footprint = |i: u32, target: u32, source: u32| {
-            let at = |i: u32| (u64::from(i) * u64::from(source) / u64::from(target)) as usize;
-            let start = at(i);
-            start..at(i + 1).clamp(start + 1, source as usize)
-        };
-        let columns: Vec<_> = (0..tw).map(|x| footprint(x, tw, self.width)).collect();
-        let stride = self.width as usize * 3;
-        let mut data = Vec::with_capacity(tw as usize * th as usize * 3);
-        let mut sums = vec![[0u32; 3]; tw as usize];
-        for y in 0..th {
-            let lines = footprint(y, th, self.height);
-            sums.fill([0; 3]);
-            for line in lines.clone() {
-                let line = &self.data[line * stride..][..stride];
-                for (sum, xs) in sums.iter_mut().zip(&columns) {
-                    for px in line[xs.start * 3..xs.end * 3].as_chunks::<3>().0 {
-                        for (s, v) in sum.iter_mut().zip(px) {
-                            *s += u32::from(*v);
-                        }
-                    }
-                }
-            }
-            for (sum, xs) in sums.iter().zip(&columns) {
-                let n = (xs.len() * lines.len()) as u32;
-                data.extend(sum.map(|s| (s / n) as u8));
-            }
-        }
+        let from = (self.width as usize, self.height as usize);
+        let to = (width as usize, height as usize);
         RgbImage {
-            width: tw,
-            height: th,
-            data,
+            width,
+            height,
+            data: scale::<3>(&self.data, from.0 * 3, from, to),
         }
     }
 }
@@ -204,11 +174,11 @@ mod tests {
     }
 
     #[test]
-    fn resize_upscale_is_nearest() {
+    fn resize_upscale_is_gradual() {
         let img = RgbImage::from_fn(2, 1, |x, _| Rgb::new(x as u8 * 100, 0, 0));
         let big = img.resized(4, 1);
-        assert_eq!(big.pixel(0, 0), Rgb::new(0, 0, 0));
-        assert_eq!(big.pixel(3, 0), Rgb::new(100, 0, 0));
+        let reds: Vec<u8> = (0..4).map(|x| big.pixel(x, 0).r).collect();
+        assert_eq!(reds, [0, 25, 75, 100]);
     }
 
     #[test]

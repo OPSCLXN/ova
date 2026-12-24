@@ -6,6 +6,8 @@
 //! [`YuvView::to_rgb`] is the way back, to show one. Sizes are changed by
 //! averaging what each new pixel covers, so that small text stays readable.
 
+use ova_core::scale::scale;
+
 /// How the bytes of a picture from a camera or a screen are arranged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -109,6 +111,16 @@ pub fn fitted((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> (u32, u32) {
         .min(f64::from(max_h) / f64::from(h.max(1)))
         .min(1.0);
     let side = |v: u32| (((f64::from(v) * scale / 2.0).round() as u32) * 2).max(2);
+    (side(w), side(h))
+}
+
+/// The largest size with the proportions of `size` that has at most so many pixels,
+/// or a few more; never larger than nature.
+#[must_use]
+pub fn within((w, h): (u32, u32), pixels: u32) -> (u32, u32) {
+    let whole = f64::from(w) * f64::from(h);
+    let scale = (f64::from(pixels) / whole.max(1.0)).sqrt().min(1.0);
+    let side = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
     (side(w), side(h))
 }
 
@@ -322,83 +334,6 @@ fn from_rgb<const C: usize>(px: &[u8], (w, h): (usize, usize), order: [usize; 3]
     data
 }
 
-/// What each new sample takes from the old ones, along one side.
-struct Axis {
-    /// The first old sample and how many, and where their weights begin.
-    spans: Vec<(usize, usize, usize)>,
-    /// They add up to 256 for each new sample.
-    weights: Vec<u16>,
-}
-
-impl Axis {
-    fn new(from: usize, to: usize) -> Self {
-        let mut axis = Self {
-            spans: Vec::with_capacity(to),
-            weights: Vec::with_capacity(to + from),
-        };
-        for i in 0..to {
-            // With `to` as the length of an old sample, a new one is `from` long.
-            let (start, end) = (i * from, (i + 1) * from);
-            let (first, last) = (start / to, (end - 1) / to);
-            axis.spans
-                .push((first, last - first + 1, axis.weights.len()));
-            let (mut covered, mut given) = (0, 0);
-            for old in first..=last {
-                covered += end.min((old + 1) * to) - start.max(old * to);
-                let due = (covered * 256 + from / 2) / from;
-                axis.weights.push((due - given) as u16);
-                given = due;
-            }
-        }
-        axis
-    }
-}
-
-/// Change the size of a plane with `C` bytes per sample.
-fn scale<const C: usize>(
-    data: &[u8],
-    stride: usize,
-    from: (usize, usize),
-    to: (usize, usize),
-) -> Vec<u8> {
-    let row = from.0 * C;
-    let mut out = Vec::with_capacity(to.0 * to.1 * C);
-    if from == to {
-        for line in data.chunks(stride).take(from.1) {
-            out.extend_from_slice(&line[..row]);
-        }
-        return out;
-    }
-    let (across, down) = (Axis::new(from.0, to.0), Axis::new(from.1, to.1));
-    // Rows first: that part is done many bytes at a time.
-    let mut sums = vec![0u16; row];
-    for (first, count, weights) in &down.spans {
-        sums.fill(0);
-        for (i, weight) in down.weights[*weights..][..*count].iter().enumerate() {
-            let line = &data[(first + i) * stride..][..row];
-            for (sum, v) in sums.iter_mut().zip(line) {
-                *sum += u16::from(*v) * weight;
-            }
-        }
-        if from.0 == to.0 {
-            out.extend(sums.iter().map(|v| ((v + 128) >> 8) as u8));
-            continue;
-        }
-        let samples = sums.as_chunks::<C>().0;
-        for (first, count, weights) in &across.spans {
-            let mut sample = [0u32; C];
-            let weights = &across.weights[*weights..][..*count];
-            for (old, weight) in samples[*first..][..*count].iter().zip(weights) {
-                for (s, v) in sample.iter_mut().zip(old) {
-                    *s += u32::from(*v) * u32::from(*weight);
-                }
-            }
-            out.extend(sample.map(|s| ((s + 0x8000) >> 16) as u8));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +364,15 @@ mod tests {
 
     fn pixel(rgb: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
         rgb.as_chunks::<3>().0[(y * w + x) as usize]
+    }
+
+    #[test]
+    fn a_size_is_brought_within_a_number_of_pixels() {
+        assert_eq!(within((1920, 1080), 1920 * 1080), (1920, 1080));
+        assert_eq!(within((640, 360), 9_999_999), (640, 360));
+        assert_eq!(within((1920, 1080), 960 * 540), (960, 540));
+        assert_eq!(within((4000, 2), 10), (141, 1));
+        assert_eq!(within((0, 0), 10), (1, 1));
     }
 
     #[test]
@@ -510,35 +454,6 @@ mod tests {
             };
             assert!(Yuv::from_raw(&raw, (4, 4)).is_none(), "{layout:?} {width}");
         }
-    }
-
-    #[test]
-    fn every_new_sample_is_an_average() {
-        for (from, to) in [
-            (1920, 1280),
-            (1920, 854),
-            (1366, 640),
-            (7, 3),
-            (3, 7),
-            (5000, 2),
-        ] {
-            let axis = Axis::new(from, to);
-            assert_eq!(axis.spans.len(), to);
-            for (first, count, weights) in axis.spans {
-                assert!(first + count <= from);
-                let sum: u16 = axis.weights[weights..][..count].iter().sum();
-                assert_eq!(sum, 256, "{from} to {to}");
-            }
-        }
-        // Fine stripes become an even grey, not coarse stripes.
-        let stripes: Vec<u8> = (0..1200 * 4)
-            .map(|i| if i % 2 == 0 { 0 } else { 200 })
-            .collect();
-        let grey = scale::<1>(&stripes, 1200, (1200, 4), (400, 2));
-        let (min, max) = (grey.iter().min().unwrap(), grey.iter().max().unwrap());
-        assert!(*min >= 60 && *max <= 140, "{min}..{max}");
-        let grey = scale::<1>(&stripes, 1200, (1200, 4), (600, 2));
-        assert!(grey.iter().all(|v| *v == 100));
     }
 
     #[test]

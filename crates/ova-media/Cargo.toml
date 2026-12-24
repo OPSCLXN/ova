@@ -15,6 +15,7 @@ workspace = true
 testing = []
 
 [dependencies]
+ova-core.workspace = true
 thiserror.workspace = true
 gif.workspace = true
 image.workspace = true

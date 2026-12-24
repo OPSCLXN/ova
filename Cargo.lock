@@ -1910,6 +1910,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "opus-pure",
+ "ova-core",
  "pulseaudio",
  "serde",
  "sonora",
@@ -1977,6 +1978,7 @@ name = "ova-term"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "fdeflate",
  "libc",
  "ova-core",
  "unicode-segmentation",

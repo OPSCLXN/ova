@@ -20,4 +20,4 @@ pub use h264::{Coded, Decoded, Decoder, Encoder, Footage};
 pub use pattern::Pattern;
 pub use receive::{Assembler, Needs, Received, ASKED_AT_ONCE};
 pub use send::{glance, Cutter, Glance, Recent, MAX_PIECES, REMEMBERED};
-pub use yuv::{fitted, mirror, Layout, Matrix, Raw, Yuv, YuvView};
+pub use yuv::{fitted, mirror, within, Layout, Matrix, Raw, Yuv, YuvView};
