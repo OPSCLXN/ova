@@ -116,7 +116,7 @@
 - **Justification :** même esprit qu'ADR-0013 — un encodage de présentation n'est pas un codec/crypto interdit. Garde le code typable (codes de secours) et déterministe, sans dépendance supplémentaire (`data-encoding`).
 
 ## ADR-0019 — Transport QUIC : quinn + rustls, provider `ring`, certificat épinglé en dev
-- **Remplacée par l'ADR-0047** pour la bibliothèque de cryptographie, et par l'ADR-0041 pour l'identité du serveur.
+- **Précisée par l'ADR-0041** pour l'identité du serveur, et par l'ADR-0047 pour l'avenir de `ring`.
 - **Date :** 2026-12-22 · **Milestone :** M2
 - **Contexte :** §8 impose QUIC (TLS 1.3, flux multiplexés, datagrammes) ; il faut du TLS **sans jamais accepter un certificat inconnu aveuglément**, mais sans CA en dev.
 - **Décision :** `ova-net` = `quinn` 0.11 + `rustls` 0.23 avec le provider **`ring`** (pas de toolchain C, contrairement à aws-lc-rs ; `default_provider` est `#[deprecated]` seulement pour l'absence de KEX post-quantique, hors périmètre M2). ALPN `ova/1`. En dev, le serveur génère un certificat auto-signé (`rcgen`) et le client **épingle ce certificat exact** via un `ServerCertVerifier` maison (comparaison DER ; les signatures restent vérifiées par le provider). `ControlStream` délimite les trames `ova-proto` sur un flux QUIC bi-directionnel fiable. Le plan média (datagrammes) viendra en M5.
@@ -433,7 +433,7 @@ autres, sur Alpine : un fichier qui n'a besoin de rien (il lui manque l'écran s
 ADR-0036). Pour Windows, par GitHub avec les outils de Microsoft, la bibliothèque C dedans.
 
 **Bibliothèques.** `ureq`, petit et sans tâches de fond, avec le TLS que nous avions déjà
-(rustls) et les certificats du système ; `minisign` pour signer, dans l'outil de
+(rustls et ring) et les certificats du système ; `minisign` pour signer, dans l'outil de
 publication et les tests seulement.
 
 ## ADR-0040 — Protocole v2 : des demandes numérotées, un état complet à l'arrivée
@@ -569,37 +569,32 @@ Ova (gardé parmi les essais). Et, en préparant celui des images, un GIF de 17 
 occupait un cœur deux minutes et demie chez tous ceux qui l'auraient reçu : le travail
 total est maintenant borné.
 
-## ADR-0047 — La cryptographie : AWS-LC, et des échanges de clés qui tiendront
+## ADR-0047 — La cryptographie reste celle de `ring` ; AWS-LC est proposé
 
-**Contexte.** Le TLS est celui de rustls, qui prend ses calculs ailleurs. L'ADR-0019 avait
-choisi `ring`, qui se construit sans rien demander. Trois raisons d'en changer :
+**Contexte.** Le brief demande `rustls` et `ring`, et dit que le droit de dérogation ne
+couvre jamais la cryptographie. Deux faits récents méritent pourtant une décision de la
+personne qui tient le projet :
 
-- **Ce qui est enregistré aujourd'hui pourra être lu demain** par un ordinateur quantique, si
-  les clés ont été échangées comme avant. `ring` ne sait rien faire d'autre ; c'est pourquoi
-  rustls en déconseille maintenant l'usage.
-- En décembre 2026, Mozilla a pris au sérieux l'annonce d'un progrès contre l'un au moins des
-  systèmes à clé publique courants, et rustls préfère depuis la courbe P-384 aux autres.
-- **Chez `ring`, P-384 est lent** : le serveur passait deux à quatre millisecondes sur chaque
-  arrivée, dans la tâche même qui reçoit les paquets de tout le monde. AWS-LC en demande la
-  moitié, calcul post-quantique compris. Cinq cents personnes qui reviennent ensemble après
-  un redémarrage sont là en une à trois secondes.
+- **Ce qui est enregistré aujourd'hui pourrait être lu dans des années** par un ordinateur
+  quantique, si les clés sont échangées comme avant. `ring` ne sait pas faire autrement ;
+  c'est pourquoi rustls en déconseille maintenant l'usage, et que Mozilla presse le web de
+  changer (décembre 2026).
+- Depuis cette annonce, rustls préfère la courbe P-384, plus solide. **Elle est lente chez
+  `ring`** : deux à quatre millisecondes de calcul pour le serveur à chaque arrivée.
 
-**Décision.**
+**Décision.** Rien ne change : `ring`, réglé exactement comme rustls le livre. Remettre une
+courbe plus rapide en tête suffirait à aller vite, mais c'est justement le genre de choix
+que ce projet s'interdit de faire à la légère. Pour les tailles visées, c'est assez : cinq
+cents personnes qui reviennent ensemble sont là en deux à quatre secondes.
 
-- **`aws-lc-rs`**, que rustls recommande, partout : connexions, certificats, empreintes,
-  mises à jour, e-mails. `ring` n'est plus dans les programmes.
-- **Aucun réglage n'est de nous**, ni les courbes, ni les chiffrements, ni leur ordre. Remettre
-  une courbe plus rapide en tête aurait suffi à aller vite, et c'était précisément ce qu'il
-  ne fallait pas décider ici.
-- **Entre deux Ova, les clés sont échangées par X25519 et ML-KEM-768 à la fois**
-  (`X25519MLKEM768`) : il faudrait défaire les deux. Un test refuse tout autre choix.
-- **Un nouveau serveur reçoit une clé P-384.** Un serveur qui existe garde la sienne, donc
-  son empreinte : la changer demanderait à chacun de la vérifier de nouveau.
+**Ce qui est proposé.** `aws-lc-rs`, la bibliothèque que rustls recommande. La branche
+`crypto-aws-lc` contient le changement, prêt et essayé :
 
-**Ce que cela ne fait pas.** Le serveur prouve toujours qui il est par une signature
-ordinaire, et les mises à jour sont signées par Ed25519 (`minisign`) : on ne peut pas
-tricher après coup sur une signature, il faudrait savoir la défaire le jour même. Il faudra y
-revenir quand des outils éprouvés signeront autrement.
+- entre deux Ova, les clés sont échangées par X25519 **et** ML-KEM-768 à la fois : il
+  faudrait défaire les deux ;
+- un serveur qui existe garde sa clé et son empreinte ; un ancien client parle avec un
+  nouveau serveur, et l'inverse ;
+- une arrivée coûte deux fois moins au serveur ;
+- en échange, les programmes prennent deux mégaoctets, et la construction un peu de temps.
 
-**Ce que cela coûte.** Un compilateur C, qu'il fallait déjà pour SQLite et OpenH264, et une
-construction un peu plus longue.
+Pour l'adopter : `git merge crypto-aws-lc`.

@@ -1,0 +1,36 @@
+# Donne n'importe quoi à Ova : une minute par programme à chaque changement, un quart
+# d'heure chaque semaine. Ce qui l'a fait tomber est joint au résultat. Voir
+# fuzz/LISEZMOI.md.
+name: Fuzzing
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: neuf programmes
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: fuzz/fuzz.sh "$SECONDES"
+        env:
+          SECONDES: ${{ github.event_name == 'schedule' && 900 || 60 }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: trouvailles
+          path: target/fuzz/artifacts
+          if-no-files-found: ignore
