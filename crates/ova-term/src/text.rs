@@ -10,7 +10,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Characters that never reach the terminal.
-fn is_forbidden(c: char) -> bool {
+#[must_use]
+pub fn is_forbidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{AD}' | '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}'
@@ -69,6 +70,20 @@ pub fn prefix(text: &str, max: usize) -> (&str, usize) {
         used += usize::from(w);
     }
     (text, used)
+}
+
+/// Where the character before position `at` of `text` begins.
+#[must_use]
+pub fn before(text: &str, at: usize) -> usize {
+    let last = text[..at].graphemes(true).next_back();
+    at - last.map_or(0, str::len)
+}
+
+/// Where the character at position `at` of `text` ends.
+#[must_use]
+pub fn after(text: &str, at: usize) -> usize {
+    let first = text[at..].graphemes(true).next();
+    at + first.map_or(0, str::len)
 }
 
 /// Whether every terminal agrees on the width of this cluster. They differ on

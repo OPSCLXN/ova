@@ -106,7 +106,12 @@ impl FromStr for ServerAddr {
                 None => return Err(bad("texte inattendu après l'adresse")),
             }
         } else if place.matches(':').count() > 1 {
-            (place, None) // a bare IPv6 address
+            // Only a bare IPv6 address has that many.
+            let ip = place.split('%').next().unwrap_or(place);
+            if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(bad("trop de « : »"));
+            }
+            (place, None)
         } else {
             match place.split_once(':') {
                 Some((h, p)) => (h, Some(p)),
@@ -173,6 +178,7 @@ mod tests {
             ":25565",
             "host:",
             "host:0",
+            "a:b:c",
             "host:70000",
             "host:abc",
             "[::1",
