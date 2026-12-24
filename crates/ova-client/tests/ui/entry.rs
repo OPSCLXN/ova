@@ -177,6 +177,34 @@ async fn an_account_confirmed_by_e_mail_then_a_forgotten_password() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_code_asked_again_then_later() {
+    let server = strict();
+    let mut p = Person::new(Size::new(100, 40));
+    p.app.start(Some(server.link()));
+    p.sign_up("alice", "Alice").await;
+    p.see("Un code a été envoyé à alice@exemple.fr").await;
+    let first = server.mailer.last_code_for("alice@exemple.fr").unwrap();
+    p.press("tab tab enter");
+    p.see("Un nouveau code a été envoyé").await;
+    let mut second = first.clone();
+    while second == first {
+        p.wait(10).await;
+        second = server.mailer.last_code_for("alice@exemple.fr").unwrap();
+    }
+    // Not at hand: nothing is lost by going away.
+    p.press("esc");
+    p.see("Connexion à Ova").await;
+    p.write("alice@exemple.fr");
+    p.press("enter");
+    p.write(PASSWORD);
+    p.press("enter");
+    p.see("Vérifier votre adresse").await;
+    p.write(&second);
+    p.press("enter");
+    p.see("Bienvenue, Alice").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_factors() {
     let server = TestServer::start();
     let mut p = server.person("alice", "Alice").await;

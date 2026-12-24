@@ -2,6 +2,7 @@
 //! and emojis.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ova_proto::{Attachment, MessageId};
@@ -42,6 +43,8 @@ pub struct Staged {
     pub size: u64,
     /// How far it is.
     pub state: StagedState,
+    /// It is sent for as long as this is held.
+    pub wanted: Arc<()>,
 }
 
 /// How far a file is on its way to the server.

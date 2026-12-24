@@ -10,8 +10,9 @@ async fn a_cut_and_what_was_said_meanwhile() {
     let mut bob = server.person("bob", "Bob").await;
     write_to(&mut alice, "bob", "Bob").await;
     say(&mut alice, "avant").await;
+    bob.unread(1).await;
     bob.press("ctrl+n");
-    bob.see("avant").await;
+    bob.see("Écrire à Alice").await;
 
     server.stop().await;
     alice.see("Hors ligne").await;

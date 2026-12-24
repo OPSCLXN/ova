@@ -265,6 +265,23 @@ impl ChatView {
         Some(((-top).max(0), (bottom - i32::from(self.size.h)).max(0)))
     }
 
+    /// What was chosen may be gone, or nothing was yet: choose something close.
+    pub fn keep_choice(&mut self, look: &Look<'_>) {
+        let Some(chat) = look.chat().filter(|c| c.has_items()) else {
+            return;
+        };
+        match self.selected {
+            Some(item) if exists(chat, item) => {}
+            Some(gone) => {
+                let index = index_of(chat, gone).min(count(chat) - 1);
+                self.selected = item_at(chat, index);
+            }
+            None => {
+                self.choose(look, false);
+            }
+        }
+    }
+
     /// Choose the previous or next item; within one larger than the screen,
     /// scroll first. Returns `false` past the last one.
     pub fn choose(&mut self, look: &Look<'_>, down: bool) -> bool {
@@ -560,7 +577,8 @@ impl ChatView {
                 line.push(name, dim.fg(name_color(look, m.author)));
                 line.push(format!(" : {}", describe(&m.body, &m.attachments)), dim);
             }
-            None => line.push("un message plus ancien, ou supprimé", dim),
+            None if chat.is_before(id) => line.push("un message plus ancien", dim),
+            None => line.push("un message supprimé", dim),
         }
         let width = usize::from(self.size.w.saturating_sub(INDENT + 1));
         let mut short = Line::new();
@@ -722,6 +740,8 @@ pub fn describe(body: &str, attachments: &[Attachment]) -> String {
     let text = markup::summary(body);
     match (text.is_empty(), attachments) {
         (false, _) => text,
+        // Nothing but signs that usually mean something else.
+        (true, []) => body.trim().into(),
         (true, [one]) => one.name.clone(),
         (true, several) => format!("{} fichiers", several.len()),
     }

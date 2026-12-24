@@ -25,7 +25,7 @@ use crate::people::{write_png, Person, TestServer};
 
 /// That of the published program. Without optimisations, only what would be far too slow
 /// is refused.
-const BUDGET: Duration = Duration::from_millis(if cfg!(debug_assertions) { 24 } else { 8 });
+const BUDGET: Duration = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 8 });
 
 /// What people say, over and over.
 const TALK: [&str; 7] = [

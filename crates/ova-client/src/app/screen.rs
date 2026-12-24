@@ -12,6 +12,7 @@ use super::compose::{Mode, StagedState};
 use super::net::{Link, Status};
 use super::{App, Focus};
 use crate::keymap::Action;
+use crate::model::Chat;
 use crate::when;
 
 /// Below this there is no room for anything useful.
@@ -53,7 +54,8 @@ impl App {
         }
         let mut chat = body;
         let mut sidebar = None;
-        if self.show_sidebar {
+        // Without a conversation, there is nothing else to do anything with.
+        if self.show_sidebar || self.current.is_none() {
             let w = (self.size.w / 4).clamp(22, 32);
             let (left, rest) = split_left(chat, w);
             (sidebar, chat) = (Some(left), rest);
@@ -77,8 +79,12 @@ impl App {
         if self.stage_is_full() {
             return vec![Focus::Chat];
         }
+        if self.current.is_none() {
+            return vec![Focus::Sidebar];
+        }
         let mut panels = vec![Focus::Composer];
-        if self.current.is_some() {
+        let said = self.current.and_then(|t| self.model.chats.get(&t));
+        if self.stage_is_shown() || said.is_some_and(Chat::has_items) {
             panels.push(Focus::Chat);
         }
         if !self.people_here().is_empty() {
@@ -88,6 +94,17 @@ impl App {
             panels.push(Focus::Sidebar);
         }
         panels
+    }
+
+    /// Whatever just happened, the keyboard is in a part that is there.
+    pub(super) fn settle_focus(&mut self) {
+        let panels = self.panels();
+        if !panels.contains(&self.focus) {
+            self.focus = panels[0];
+        }
+        if self.focus == Focus::Chat && !self.stage_is_shown() {
+            self.with_view(|v, l| v.keep_choice(l));
+        }
     }
 
     /// Whether the messages can be seen.
@@ -124,6 +141,7 @@ impl App {
     }
 
     fn draw_main(&mut self, surface: &mut Surface) {
+        self.settle_focus();
         let layout = self.layout();
         if let Some(target) = self.current.filter(|_| self.stage_is_full()) {
             let (whole, _) = split_bottom(surface.area(), 1);
@@ -234,7 +252,10 @@ impl App {
                 (if voice { "♪" } else { "#" }, topic)
             }
             MessageTarget::Dm(d) => match self.model.dm(d) {
-                Some(dm) if dm.is_group => ("◆", format!("{} personnes", dm.participants.len())),
+                Some(dm) if dm.is_group => {
+                    let people = dm.participants.len();
+                    ("◆", super::many(people, "personne", "personnes"))
+                }
                 Some(dm) => {
                     let other = self.model.others_in(dm);
                     let here = other.iter().any(|p| self.model.online.contains(&p.id));
@@ -549,6 +570,9 @@ impl App {
                         format!("{} : {}", i.key, first.to_lowercase())
                     })
                     .collect();
+                if keys.is_empty() {
+                    return "↑ ↓ : choisir · Échap".into();
+                }
                 format!("{} · Espace : tout", keys.join(" · "))
             }
             Focus::Composer => format!("{palette} : chercher · Tab : zones · {help} : aide"),

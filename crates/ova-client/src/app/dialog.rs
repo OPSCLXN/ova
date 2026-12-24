@@ -312,11 +312,13 @@ impl App {
         let step = self.size.h.saturating_sub(8).max(1);
         match key.code {
             KeyCode::Up => page.scroll = page.scroll.saturating_sub(1),
-            KeyCode::Down => page.scroll += 1,
+            KeyCode::Down => page.scroll = page.scroll.saturating_add(1),
             KeyCode::PageUp => page.scroll = page.scroll.saturating_sub(step),
-            KeyCode::PageDown | KeyCode::Char(' ') => page.scroll += step,
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                page.scroll = page.scroll.saturating_add(step);
+            }
             KeyCode::Home => page.scroll = 0,
-            KeyCode::End => page.scroll = u16::MAX - step,
+            KeyCode::End => page.scroll = u16::MAX,
             KeyCode::Enter => {
                 if let Some(next) = page.next.take() {
                     self.run(next);

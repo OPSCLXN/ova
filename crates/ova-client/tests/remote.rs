@@ -1,6 +1,6 @@
 //! The client's connection against a real server on the loopback interface.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,9 @@ struct TestServer {
     addr: ServerAddr,
     local: SocketAddr,
     running: Option<(oneshot::Sender<()>, Serving)>,
+    /// Keeps the port while the server is stopped: that of another test must not
+    /// answer in its place.
+    kept: Option<UdpSocket>,
     dir: PathBuf,
 }
 
@@ -53,6 +56,7 @@ impl TestServer {
             addr: ServerAddr::new("127.0.0.1", 0),
             local: "127.0.0.1:0".parse().unwrap(),
             running: None,
+            kept: None,
             dir,
         };
         s.resume();
@@ -61,6 +65,7 @@ impl TestServer {
 
     /// (Re)start on the same port, with the same identity and data.
     fn resume(&mut self) {
+        self.kept = None;
         let server = (0..100)
             .find_map(|_| {
                 Server::bind(self.local, &self.identity)
@@ -86,6 +91,7 @@ impl TestServer {
         let (stop, task) = self.running.take().unwrap();
         let _ = stop.send(());
         timeout(SOON, task).await.unwrap().unwrap().unwrap();
+        self.kept = UdpSocket::bind(self.local).ok();
     }
 
     fn client(&self, token: Option<String>) -> Peer {
@@ -295,6 +301,7 @@ async fn files_of_all_sizes_make_the_trip() {
             .remote
             .upload(&from, |done, total| {
                 steps.lock().unwrap().push((done, total));
+                true
             })
             .await
             .unwrap();
@@ -303,7 +310,7 @@ async fn files_of_all_sizes_make_the_trip() {
         assert!(steps.is_sorted());
         assert_eq!(steps.last(), Some(&(size as u64, size as u64)));
         // Again, from the other side: proving is enough.
-        let same = b.remote.upload(&from, |_, _| {}).await.unwrap();
+        let same = b.remote.upload(&from, |_, _| true).await.unwrap();
         assert_eq!(same, file);
 
         let msg = ClientMsg::SendMessage {
@@ -325,19 +332,66 @@ async fn files_of_all_sizes_make_the_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_same_content_several_times_at_once() {
+    let server = TestServer::start();
+    let (a, _, _) = server.user("alice").await;
+    // Within a message, and on a stream of its own.
+    for size in [500, 3 << 20] {
+        let files = ["un", "deux", "trois"].map(|name| server.dir.join(format!("{name}{size}")));
+        for file in &files {
+            std::fs::write(file, vec![7; size]).unwrap();
+        }
+        let send = |i: usize| a.remote.upload(&files[i], |_, _| true);
+        let (one, two, three) = tokio::join!(send(0), send(1), send(2));
+        let (one, two, three) = (one.unwrap(), two.unwrap(), three.unwrap());
+        assert!(one.hash == two.hash && two.hash == three.hash);
+        assert_eq!(two.name, format!("deux{size}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_given_up_can_begin_again_at_once() {
+    let server = TestServer::start();
+    let (a, _, _) = server.user("alice").await;
+    let file = server.dir.join("gros");
+    std::fs::write(&file, vec![9; 3 << 20]).unwrap();
+    let sent = std::sync::atomic::AtomicU64::new(0);
+    let begun = tokio::sync::Notify::new();
+    let gave_up = a.remote.upload(&file, |done, _| {
+        sent.store(done, std::sync::atomic::Ordering::Relaxed);
+        begun.notify_one();
+        false
+    });
+    let again = async {
+        begun.notified().await;
+        a.remote.upload(&file, |_, _| true).await
+    };
+    let (gave_up, again) = tokio::join!(gave_up, again);
+    assert!(
+        matches!(gave_up, Err(TransferError::GivenUp)),
+        "{gave_up:?}"
+    );
+    assert!(sent.into_inner() < 3 << 20, "the rest did not travel");
+    assert_eq!(again.unwrap().size, 3 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_transfers_say_why() {
     let server = TestServer::start();
     let (a, _, _) = server.user("alice").await;
-    let missing = a.remote.upload(&server.dir.join("absent"), |_, _| {}).await;
+    let missing = a
+        .remote
+        .upload(&server.dir.join("absent"), |_, _| true)
+        .await;
     assert!(
         matches!(missing, Err(TransferError::Local(_))),
         "{missing:?}"
     );
-    let folder = a.remote.upload(&server.dir, |_, _| {}).await;
+    let folder = a.remote.upload(&server.dir, |_, _| true).await;
     assert!(matches!(folder, Err(TransferError::Local(_))), "{folder:?}");
     let big = server.dir.join("gros");
     std::fs::write(&big, vec![0; (4 << 20) + 1]).unwrap();
-    let refused = a.remote.upload(&big, |_, _| {}).await;
+    let refused = a.remote.upload(&big, |_, _| true).await;
     assert!(
         matches!(&refused, Err(TransferError::Refused(why)) if why.contains("4 Mo")),
         "{refused:?}"

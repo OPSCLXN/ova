@@ -280,6 +280,7 @@ impl App {
         self.ringing = None;
         self.syncing = false;
         self.loading_older = None;
+        self.seeking = None;
         self.notified.clear();
         self.model = Model::default();
         self.current = None;

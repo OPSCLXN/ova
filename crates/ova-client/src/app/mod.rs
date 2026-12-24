@@ -233,6 +233,8 @@ pub struct App {
     reloading: HashSet<ServerId>,
     reload_again: HashSet<ServerId>,
     loading_older: Option<MessageTarget>,
+    /// A message looked for in what was said before, and how far back so far.
+    seeking: Option<(MessageTarget, MessageId, u32)>,
     /// Messages that never left for want of a connection.
     unsent: HashSet<u64>,
 
@@ -347,6 +349,11 @@ fn sentence(text: &str) -> String {
     first.chain(chars).collect()
 }
 
+/// A number of things, as French counts them: none is singular.
+fn many(n: usize, one: &str, several: &str) -> String {
+    format!("{n} {}", if n > 1 { several } else { one })
+}
+
 /// What a problem with a file means.
 fn plain_io(e: &std::io::Error) -> String {
     use std::io::ErrorKind;
@@ -419,6 +426,7 @@ impl App {
             reloading: HashSet::new(),
             reload_again: HashSet::new(),
             loading_older: None,
+            seeking: None,
             unsent: HashSet::new(),
             size: Size::new(80, 24),
             window_focused: true,
@@ -655,6 +663,9 @@ impl App {
             looking && self.chat_in_sight() && self.views.get(t).is_some_and(ChatView::at_end)
         });
         self.model.reading = reading;
+        self.model.reviewing = self
+            .current
+            .filter(|t| self.views.get(t).is_some_and(|v| !v.at_end()));
         let Some(target) = reading else { return };
         let chat = self.model.chats.get(&target);
         let last = chat.filter(|c| c.loaded).and_then(|c| c.messages.last());
@@ -931,7 +942,39 @@ impl App {
             before: Some(first.id),
             limit: PAGE,
         };
-        self.ask(msg, |app, _| app.loading_older = None);
+        self.ask(msg, |app, answer| {
+            app.loading_older = None;
+            let Some((place, id, pages)) = app.seeking.take() else {
+                return;
+            };
+            match answer {
+                Ok(_) if app.current == Some(place) => app.seek(id, pages),
+                Err(e) if !e.lost => app.complain(e.text),
+                _ => {}
+            }
+        });
+    }
+
+    /// Show a message of the current conversation, going back as far as needed.
+    fn seek(&mut self, id: MessageId, pages: u32) {
+        self.seeking = None;
+        let Some(target) = self.current else { return };
+        if self.with_view(|v, l| v.jump(l, id)) == Some(true) {
+            self.focus = Focus::Chat;
+            return;
+        }
+        let chat = self.model.chats.get(&target);
+        if !chat.is_some_and(|c| c.is_before(id)) {
+            return self.say("Ce message a été supprimé");
+        }
+        if !self.online() {
+            return self.complain("Hors ligne : ce message est plus ancien que ceux affichés.");
+        }
+        if pages == 3 {
+            self.say("Ce message est loin : n'importe quelle touche arrête la recherche");
+        }
+        self.seeking = Some((target, id, pages + 1));
+        self.load_older(target);
     }
 
     /// Everything one can go to, in the order of the column.
@@ -1201,19 +1244,32 @@ impl App {
 
     // --- Files -----------------------------------------------------------
 
-    /// Send a file, to go with the message being written.
-    fn attach(&mut self, path: PathBuf) {
-        let Some(target) = self.current else { return };
-        if !self.may_in(target, Permissions::ATTACH_FILES) || !self.may_write() {
-            return self.complain("Vous ne pouvez pas joindre de fichiers ici.");
+    /// Send a file, to go with the message being written. Returns its number, to
+    /// take it back.
+    fn attach(&mut self, path: PathBuf) -> Option<u64> {
+        match self.try_attach(path) {
+            Ok(key) => Some(key),
+            Err(why) => {
+                self.complain(why);
+                None
+            }
         }
+    }
+
+    fn try_attach(&mut self, path: PathBuf) -> Result<u64, String> {
+        let allowed = self
+            .current
+            .filter(|t| self.may_in(*t, Permissions::ATTACH_FILES) && self.may_write());
+        let Some(target) = allowed else {
+            return Err("Vous ne pouvez pas joindre de fichiers ici.".into());
+        };
         let Some(link) = self.link.as_ref().filter(|_| self.online()) else {
-            return self.complain("Hors ligne : les fichiers ne peuvent pas partir.");
+            return Err("Hors ligne : les fichiers ne peuvent pas partir.".into());
         };
         let size = match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() => meta.len(),
-            Ok(_) => return self.complain("Ce n'est pas un fichier."),
-            Err(e) => return self.complain(format!("{} : {}", path.display(), plain_io(&e))),
+            Ok(_) => return Err("Ce n'est pas un fichier.".into()),
+            Err(e) => return Err(format!("{} : {}", path.display(), plain_io(&e))),
         };
         let max = link
             .info
@@ -1221,12 +1277,12 @@ impl App {
             .map_or(u64::MAX, |i| i.max_attachment_bytes);
         if size > max {
             let max = when::size(max);
-            return self.complain(format!(
+            return Err(format!(
                 "Ce serveur n'accepte pas plus de {max} par fichier."
             ));
         }
         if size == 0 {
-            return self.complain("Ce fichier est vide.");
+            return Err("Ce fichier est vide.".into());
         }
         let remote = link.remote.clone();
         self.last_request += 1;
@@ -1234,13 +1290,16 @@ impl App {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let composer = self.composers.entry(target).or_default();
         if composer.files.len() >= MAX_FILES {
-            return self.complain(format!("Pas plus de {MAX_FILES} fichiers par message."));
+            return Err(format!("Pas plus de {MAX_FILES} fichiers par message."));
         }
+        let wanted = Arc::new(());
+        let still_wanted = Arc::downgrade(&wanted);
         composer.files.push(Staged {
             key,
             name: name.unwrap_or_default(),
             size,
             state: StagedState::Sending(0),
+            wanted,
         });
         let events = self.events.clone();
         tokio::spawn(async move {
@@ -1251,12 +1310,22 @@ impl App {
                     if pace.due() {
                         let _ = events.try_send(AppEvent::Uploading(target, key, sent));
                     }
+                    still_wanted.strong_count() > 0
                 }
             };
             let result = remote.upload(&path, progress).await;
             let result = result.map_err(|e| explain_transfer(&e));
             let _ = events.send(AppEvent::Uploaded(target, key, result)).await;
         });
+        Ok(key)
+    }
+
+    /// Take back a file that was to go with the message being written.
+    fn detach(&mut self, key: u64) {
+        if let Some(composer) = self.composer() {
+            composer.files.retain(|f| f.key != key);
+            composer.waiting = false;
+        }
     }
 
     fn uploaded(&mut self, target: MessageTarget, key: u64, result: Result<Attachment, String>) {
@@ -1447,10 +1516,14 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, key: Key) {
+    fn on_key(&mut self, mut key: Key) {
+        self.seeking = None;
         // Ctrl+C is a habit; it must do something sensible everywhere.
         if key == Key::new(KeyCode::Char('c'), Modifiers::CTRL) {
-            return self.interrupt();
+            if self.layers.is_empty() {
+                return self.interrupt();
+            }
+            key = Key::new(KeyCode::Esc, Modifiers::NONE);
         }
         let action = self.keymap.action(key);
         if !self.layers.is_empty() {
@@ -1480,6 +1553,7 @@ impl App {
         if !self.signed_in {
             return self.waiting_key(key, action);
         }
+        self.settle_focus();
         let helped =
             self.focus == Focus::Composer && self.composer().is_some_and(|c| c.help_key(key));
         if helped {
@@ -1524,13 +1598,6 @@ impl App {
     }
 
     fn interrupt(&mut self) {
-        if let Some(layer) = self.layers.pop() {
-            if let Dialog::Form(kind, _) = &layer.dialog {
-                let kind = kind.clone();
-                self.form_cancelled(&kind);
-            }
-            return self.dialog_closed();
-        }
         let quit = self.keymap.key_of(Action::Quit);
         let cleared = self.focus == Focus::Composer
             && self.composer().is_some_and(|c| {
@@ -1732,8 +1799,9 @@ impl App {
                 }
             }
             Action::ToggleSidebar => {
-                self.show_sidebar = !self.show_sidebar || self.is_narrow();
-                if self.is_narrow() {
+                let needed = self.is_narrow() || self.current.is_none();
+                self.show_sidebar = !self.show_sidebar || needed;
+                if needed {
                     self.focus_on(Focus::Sidebar);
                 } else if !self.show_sidebar && self.focus == Focus::Sidebar {
                     self.focus = Focus::Composer;
@@ -1840,7 +1908,9 @@ impl App {
                 }
             }
             Command::Insert(text) => self.insert(&text),
-            Command::Attach(path) => self.attach(path),
+            Command::Attach(path) => {
+                self.attach(path);
+            }
             Command::Reply(id) => {
                 self.close_all();
                 self.leave_messages();
@@ -1857,13 +1927,7 @@ impl App {
                     c.edit(id, &body);
                 }
             }
-            Command::GoTo(id) => {
-                if self.with_view(|v, l| v.jump(l, id)) == Some(true) {
-                    self.focus = Focus::Chat;
-                } else {
-                    self.say("Ce message est plus ancien que ceux affichés");
-                }
-            }
+            Command::GoTo(id) => self.seek(id, 0),
             Command::View(id, index) => self.view(id, index),
             Command::Save(id) => self.save(id),
             Command::Retry(key) => {

@@ -141,6 +141,12 @@ impl Chat {
         self.index(id).ok().map(|i| &self.messages[i])
     }
 
+    /// Whether there is anything to see, sent or on its way.
+    #[must_use]
+    pub fn has_items(&self) -> bool {
+        !self.messages.is_empty() || !self.outgoing.is_empty()
+    }
+
     fn index(&self, id: MessageId) -> Result<usize, usize> {
         self.messages.binary_search_by_key(&id, |m| m.id)
     }
@@ -151,11 +157,22 @@ impl Chat {
             Ok(i) => self.messages[i] = msg,
             Err(i) => self.messages.insert(i, msg),
         }
+    }
+
+    /// Let go of the oldest messages, when there are too many.
+    fn trim(&mut self) {
         if self.messages.len() > MAX_KEPT {
             let excess = self.messages.len() - MAX_KEPT;
             self.messages.drain(..excess);
             self.more = true;
         }
+    }
+
+    /// Whether a message is older than all those loaded. They are numbered in the
+    /// order they were sent.
+    #[must_use]
+    pub fn is_before(&self, id: MessageId) -> bool {
+        self.more && self.messages.first().is_some_and(|first| id < first.id)
     }
 
     /// Messages that seemed lost with the connection may have arrived: those
@@ -233,6 +250,9 @@ pub struct Model {
     pub chats: HashMap<MessageTarget, Chat>,
     /// The conversation on screen, if the user is looking at its end.
     pub reading: Option<MessageTarget>,
+    /// The conversation on screen, if the user went back in it: nothing of it is
+    /// let go meanwhile.
+    pub reviewing: Option<MessageTarget>,
     reads: HashMap<MessageTarget, ReadState>,
     typing: HashMap<MessageTarget, Vec<(UserId, Instant)>>,
     last_key: u64,
@@ -716,6 +736,9 @@ impl Model {
         if let Some(chat) = self.chats.get_mut(&target) {
             if chat.loaded && !chat.stale {
                 chat.put(msg);
+                if self.reviewing != Some(target) {
+                    chat.trim();
+                }
             }
         }
     }
@@ -1079,6 +1102,33 @@ mod tests {
         assert_eq!(ids(&m, DM), expected);
         apply(&mut m, page(DM, 91..=100, true));
         assert_eq!(ids(&m, DM), (91..=100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn old_messages_are_let_go_unless_someone_is_reading_them() {
+        let mut m = model();
+        let kept = MAX_KEPT as u64;
+        apply(&mut m, page(DM, 11..=60, true));
+        apply(&mut m, page(DM, 1..=10, false));
+        let next = |m: &mut Model, id| {
+            let msg = msg(id, DM, 2, "…");
+            apply(m, ServerMsg::Message { msg });
+            (m.chats[&DM].messages[0].id, m.chats[&DM].messages.len())
+        };
+        for id in 61..=kept {
+            next(&mut m, id);
+        }
+        assert!(!m.chats[&DM].more, "everything is there");
+        // Someone went back to the beginning: it stays in front of them.
+        m.reviewing = Some(DM);
+        assert_eq!(next(&mut m, kept + 1), (1, MAX_KEPT + 1));
+        assert_eq!(next(&mut m, kept + 2), (1, MAX_KEPT + 2));
+        assert!(!m.chats[&DM].is_before(1));
+        // Back to the end, or elsewhere: only the latest are kept.
+        m.reviewing = Some(CHANNEL);
+        assert_eq!(next(&mut m, kept + 3), (4, MAX_KEPT));
+        assert!(m.chats[&DM].more);
+        assert!(m.chats[&DM].is_before(3) && !m.chats[&DM].is_before(4));
     }
 
     #[test]

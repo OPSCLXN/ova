@@ -12,7 +12,7 @@ use ova_proto::{
 
 use super::command::{permission_name, BrowseKind, Command, FormKind};
 use super::dialog::{Browse, Data, Dialog, Entry};
-use super::{emoji, App};
+use super::{emoji, many, App};
 use crate::config::address_only;
 use crate::keymap::Action;
 use crate::when;
@@ -228,7 +228,8 @@ impl App {
             talks.sort_by_key(|(unread, _)| *unread == 0);
             all.extend(talks.into_iter().map(|(unread, mut e)| {
                 if unread > 0 {
-                    e.detail = format!("{unread} non lus · {}", e.detail);
+                    let unread = many(unread as usize, "non lu", "non lus");
+                    e.detail = format!("{unread} · {}", e.detail);
                 }
                 e
             }));
@@ -479,7 +480,11 @@ impl App {
                 )
                 .sure(
                     "Supprimer ce rôle ?",
-                    format!("Les {people} membres qui ont « {} » le perdront.", r.name),
+                    match people {
+                        0 => format!("Personne n'a « {} ».", r.name),
+                        1 => format!("Une personne a « {} » : elle le perdra.", r.name),
+                        _ => format!("Les {people} membres qui ont « {} » le perdront.", r.name),
+                    },
                     "Supprimer",
                 );
                 add('x', "Supprimer", delete);
@@ -488,8 +493,7 @@ impl App {
                 text: r.name.clone(),
                 detail: match (r.position, people) {
                     (0, _) => "tout le monde".into(),
-                    (_, 0 | 1) => format!("{people} membre"),
-                    _ => format!("{people} membres"),
+                    _ => many(people, "membre", "membres"),
                 },
                 color: (r.color != 0).then(|| ova_term::Rgb::from_u32(r.color)),
                 command: editable.then(|| Command::Menu(r.name.clone(), items)),
@@ -645,10 +649,10 @@ impl App {
         };
         let now = when::now_ms();
         for i in invites {
-            let uses = match i.max_uses {
-                Some(max) => format!("{}/{max} utilisations", i.uses),
-                None => format!("{} utilisations", i.uses),
-            };
+            let mut uses = many(i.uses as usize, "utilisation", "utilisations");
+            if let Some(max) = i.max_uses {
+                uses.push_str(&format!(" sur {max}"));
+            }
             let end = match i.expires_unix_ms {
                 Some(end) => format!("encore {}", when::span(end.saturating_sub(now))),
                 None => "sans fin".into(),

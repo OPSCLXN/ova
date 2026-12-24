@@ -4,10 +4,11 @@
 //! is not sent again: proving one holds it is enough. One received is checked
 //! against its hash before it appears under its name.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,8 +22,11 @@ use super::{lock, Live, Lost, Remote};
 /// Bytes read from disk at a time.
 const PIECE: usize = 64 * 1024;
 
-/// A download that receives nothing for this long is abandoned.
+/// A transfer without news for this long is abandoned.
 const STALLED: Duration = Duration::from_secs(45);
+
+/// How long the server may take to say that it saw an upload stop halfway.
+const GIVING_UP: Duration = Duration::from_secs(3);
 
 /// Why a transfer failed.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +37,9 @@ pub enum TransferError {
     /// The server said no.
     #[error("{0}")]
     Refused(String),
+    /// It was not wanted any more.
+    #[error("envoi abandonné")]
+    GivenUp,
     /// The connection was lost.
     #[error(transparent)]
     Lost(#[from] Lost),
@@ -60,19 +67,54 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
+/// Contents on their way to the server. Each travels once at a time: whoever has
+/// the same to send waits, and then only has to say so.
+pub(super) type Sending = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+/// One's place among those who send the same content, given back at the end.
+struct Turn<'a> {
+    sending: &'a Sending,
+    hash: String,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> Turn<'a> {
+    fn new(sending: &'a Sending, hash: &str) -> Self {
+        let turn = lock(sending).entry(hash.into()).or_default().clone();
+        Self {
+            sending,
+            hash: hash.into(),
+            turn,
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(self.sending);
+        // The one in the list, and this one: nobody else waits.
+        if Arc::strong_count(&self.turn) == 2 {
+            all.remove(&self.hash);
+        }
+    }
+}
+
 impl Remote {
-    /// Send the file at `path`, reporting `(bytes sent, total)` as it goes.
-    /// Returns what to attach to a message.
+    /// Send the file at `path`, telling `go_on` how far it is, as
+    /// `(bytes sent, total)`, and stopping there if it says so. Returns what to
+    /// attach to a message.
     ///
     /// # Errors
     /// See [`TransferError`].
     pub async fn upload(
         &self,
         path: &Path,
-        progress: impl Fn(u64, u64),
+        go_on: impl Fn(u64, u64) -> bool,
     ) -> Result<Attachment, TransferError> {
         let from = path.to_path_buf();
         let (hash, size) = blocking(move || hash_file(&from)).await?;
+        let turn = Turn::new(&self.shared.sending, &hash);
+        let _held = turn.turn.lock().await;
         let offer = ClientMsg::AttachOffer {
             hash: hash.clone(),
             size,
@@ -95,13 +137,13 @@ impl Remote {
                 if size <= MAX_INLINE_ATTACHMENT as u64 {
                     self.upload_inline(path, &hash).await?;
                 } else {
-                    self.upload_stream(path, &hash, size, ticket, &progress)
+                    self.upload_stream(path, &hash, size, ticket, &go_on)
                         .await?;
                 }
             }
             other => return Err(unexpected(other)),
         }
-        progress(size, size);
+        go_on(size, size);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         Ok(Attachment {
             hash,
@@ -130,7 +172,7 @@ impl Remote {
         hash: &str,
         size: u64,
         ticket: Ticket,
-        progress: &impl Fn(u64, u64),
+        go_on: &impl Fn(u64, u64) -> bool,
     ) -> Result<(), TransferError> {
         let (tx, verdict) = oneshot::channel();
         let conn = {
@@ -139,15 +181,22 @@ impl Remote {
             live.conn.clone()
         };
         let stream = conn.open_data(ticket).await.map_err(|_| Lost)?;
-        let sent = send_file(stream, path.to_path_buf(), size, progress).await;
-        if let Err(e) = sent {
-            return Err(e.into());
+        let sent = send_file(stream, path.to_path_buf(), size, go_on).await;
+        if !matches!(sent, Ok(true)) {
+            // The server says that it failed, unless it stopped before its
+            // beginning was read. Until then the same content must not be sent
+            // again: that answer would pass for its own.
+            let _ = timeout(GIVING_UP, verdict).await;
+            if let Some(live) = self.live() {
+                lock(&live.uploads).remove(hash);
+            }
+            return Err(sent.err().map_or(TransferError::GivenUp, Into::into));
         }
         // The server checks the content before accepting it.
-        match verdict.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(detail)) => Err(TransferError::Refused(detail)),
-            Err(_) => Err(Lost.into()),
+        match timeout(2 * STALLED, verdict).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(detail))) => Err(TransferError::Refused(detail)),
+            _ => Err(Lost.into()),
         }
     }
 
@@ -212,12 +261,13 @@ async fn claim(live: &Arc<Live>, ticket: Ticket) -> Result<ova_net::DataReader, 
     }
 }
 
+/// Returns whether it went to the end, as far as this side can tell.
 async fn send_file(
     mut stream: DataWriter,
     path: PathBuf,
     size: u64,
-    progress: &impl Fn(u64, u64),
-) -> std::io::Result<()> {
+    go_on: &impl Fn(u64, u64) -> bool,
+) -> std::io::Result<bool> {
     let (tx, mut pieces) = mpsc::channel::<std::io::Result<Bytes>>(4);
     tokio::task::spawn_blocking(move || {
         let mut file = match File::open(path) {
@@ -251,12 +301,15 @@ async fn send_file(
         sent += piece.len() as u64;
         if stream.write(piece).await.is_err() {
             // The server lost interest; its verdict says why.
-            return Ok(());
+            return Ok(true);
         }
-        progress(sent.min(size), size);
+        if !go_on(sent.min(size), size) {
+            stream.abort();
+            return Ok(false);
+        }
     }
     let _ = stream.finish().await;
-    Ok(())
+    Ok(true)
 }
 
 fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {

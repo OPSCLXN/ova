@@ -1,5 +1,6 @@
 //! Choosing files to send, folder by folder.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -15,8 +16,10 @@ const MAX_LISTED: usize = 5000;
 /// A file or folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
-    /// Its name.
+    /// Its name, for people.
     pub name: String,
+    /// Its name, for the system: not always a text.
+    file: OsString,
     /// Whether it is a folder.
     pub folder: bool,
     /// Its size.
@@ -38,8 +41,10 @@ pub struct Files {
     pub query: Editor,
     /// The current line.
     pub list: ListState,
-    /// How many were chosen so far.
-    pub chosen: usize,
+    /// Whether the last keys were to go through the list, not to search.
+    browsing: bool,
+    /// Those chosen so far, and their numbers among the files of the message.
+    pub chosen: Vec<(PathBuf, u64)>,
 }
 
 /// The contents of a folder: folders first, then the latest files. Hidden ones
@@ -50,12 +55,14 @@ pub fn list(folder: &Path) -> Result<Vec<Found>, String> {
         .filter_map(Result::ok)
         .take(MAX_LISTED)
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
+            let file = e.file_name();
+            let name = file.to_string_lossy().into_owned();
             // Through links, to what they lead to.
             let meta = std::fs::metadata(e.path()).ok()?;
             let changed = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
             (!name.starts_with('.')).then(|| Found {
                 name,
+                file,
                 folder: meta.is_dir(),
                 size: meta.len(),
                 changed: changed.as_millis() as u64,
@@ -73,6 +80,10 @@ pub fn list(folder: &Path) -> Result<Vec<Found>, String> {
 }
 
 impl Files {
+    fn place_of(&self, path: &Path) -> Option<usize> {
+        self.chosen.iter().position(|(p, _)| p == path)
+    }
+
     fn matching(&self) -> Vec<&Found> {
         let Some(Ok(found)) = &self.found else {
             return Vec::new();
@@ -87,8 +98,10 @@ impl Files {
     pub(super) fn draw(&mut self, surface: &mut Surface, area: Rect, theme: &Theme) {
         let size = Size::new(area.w.min(80), area.h.min(26));
         let base = theme.on_panel();
-        let title = if self.chosen > 0 {
-            format!("Joindre des fichiers ({} choisis)", self.chosen)
+        let some = !self.chosen.is_empty();
+        let title = if some {
+            let chosen = super::many(self.chosen.len(), "choisi", "choisis");
+            format!("Joindre des fichiers ({chosen})")
         } else {
             "Joindre un fichier".into()
         };
@@ -145,8 +158,11 @@ impl Files {
             } else {
                 base
             };
-            let max = usize::from(w.saturating_sub(detail_width + 3));
-            inside.text(1, y, &ellipsis(&name, max), style);
+            let max = usize::from(w.saturating_sub(detail_width + 5));
+            if self.place_of(&self.folder.join(&f.file)).is_some() {
+                inside.text(1, y, "✓", base.fg(theme.ok));
+            }
+            inside.text(3, y, &ellipsis(&name, max), style);
             inside.text(
                 w.saturating_sub(detail_width + 1),
                 y,
@@ -157,7 +173,11 @@ impl Files {
                 inside.restyle_row(y, |s| s.bg(theme.select));
             }
         }
-        let hint = "Entrée : joindre · Espace : en joindre d'autres · ← : dossier parent · Échap";
+        let hint = if some {
+            "Entrée : terminer · Espace : choisir ou non · ← : parent · Échap : annuler"
+        } else {
+            "Entrée : joindre · Espace : en choisir plusieurs · ← : parent · Échap"
+        };
         inside.short(0, h.saturating_sub(1), w, hint, base.fg(theme.dim));
     }
 }
@@ -178,7 +198,8 @@ impl App {
             found: None,
             query: Editor::line(400),
             list: ListState::default(),
-            chosen: 0,
+            browsing: true,
+            chosen: Vec::new(),
         };
         self.push(super::dialog::Dialog::Files(files));
         self.list_folder(self.last_request, folder);
@@ -197,6 +218,7 @@ impl App {
         self.last_request += 1;
         files.request = self.last_request;
         files.query.take();
+        files.browsing = true;
         files.list = ListState::default();
         files.found = None;
         files.folder.clone_from(&folder);
@@ -220,41 +242,53 @@ impl App {
         let page = self.size.h.saturating_sub(8).min(22);
         let edges = matches!(key.code, KeyCode::Home | KeyCode::End);
         if !(edges && !files.query.is_empty()) && files.list.key(key, count, page) {
+            files.browsing = true;
             return true;
         }
         let plain = key.mods.is_empty();
         let typed = config::expand_home(files.query.text().trim().trim_matches(['"', '\'']));
         match key.code {
-            KeyCode::Esc => return false,
+            KeyCode::Esc => {
+                for (_, number) in files.chosen.drain(..) {
+                    self.detach(number);
+                }
+                return false;
+            }
             // A whole path typed or pasted.
             KeyCode::Enter if plain && typed.is_absolute() && typed.exists() => {
                 if typed.is_dir() {
                     self.go_to_folder(files, typed);
                     return true;
                 }
-                self.attach(typed);
-                return false;
+                return self.attach(typed).is_none();
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
-                if plain && (key.code != KeyCode::Char(' ') || files.query.is_empty()) =>
+                if plain && (key.code != KeyCode::Char(' ') || files.browsing) =>
             {
-                let chosen = files
-                    .matching()
-                    .get(files.list.selected)
-                    .map(|f| (*f).clone());
-                let Some(chosen) = chosen else { return true };
-                let path = files.folder.join(&chosen.name);
-                if chosen.folder {
+                let line = files.matching().get(files.list.selected).copied();
+                let line = line.map(|f| (files.folder.join(&f.file), f.folder));
+                let Some((path, is_folder)) = line else {
+                    return true;
+                };
+                if is_folder {
                     self.go_to_folder(files, path);
                     return true;
                 }
-                if key.code == KeyCode::Right {
-                    return true;
+                match (key.code, files.place_of(&path)) {
+                    // Those already chosen are what is wanted.
+                    (KeyCode::Enter, _) if !files.chosen.is_empty() => return false,
+                    (KeyCode::Enter, _) => return self.attach(path).is_none(),
+                    (KeyCode::Right, _) => return true,
+                    (_, Some(at)) => {
+                        let (_, number) = files.chosen.remove(at);
+                        self.detach(number);
+                    }
+                    (_, None) => {
+                        let number = self.attach(path.clone());
+                        files.chosen.extend(number.map(|n| (path, n)));
+                    }
                 }
-                self.attach(path);
-                files.chosen += 1;
                 files.list.selected += 1;
-                return key.code != KeyCode::Enter;
             }
             KeyCode::Left | KeyCode::Backspace if plain && files.query.is_empty() => {
                 if let Some(parent) = files.folder.parent().map(Path::to_path_buf) {
@@ -264,6 +298,7 @@ impl App {
             _ => {
                 if files.query.key(key) {
                     files.list = ListState::default();
+                    files.browsing = files.query.is_empty();
                 }
             }
         }

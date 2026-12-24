@@ -127,6 +127,8 @@ struct Shared {
     /// Asks the background task to end.
     stop: Notify,
     done: Notify,
+    /// Contents on their way to the server, by hash.
+    sending: transfer::Sending,
 }
 
 /// One established connection.

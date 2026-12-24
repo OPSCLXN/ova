@@ -1,6 +1,6 @@
 //! A server, and people in front of Ova: keys in, screen out.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +37,9 @@ pub struct TestServer {
     pub addr: ServerAddr,
     local: SocketAddr,
     running: Option<(oneshot::Sender<()>, Serving)>,
+    /// Keeps the port while the server is stopped: that of another test must not
+    /// answer in its place.
+    kept: Option<UdpSocket>,
     dir: PathBuf,
 }
 
@@ -67,6 +70,7 @@ impl TestServer {
             addr: ServerAddr::new("127.0.0.1", 0),
             local: "127.0.0.1:0".parse().unwrap(),
             running: None,
+            kept: None,
             dir,
         };
         s.resume();
@@ -75,6 +79,7 @@ impl TestServer {
 
     /// (Re)start on the same port, with the same data.
     pub fn resume(&mut self) {
+        self.kept = None;
         let server = (0..100)
             .find_map(|_| {
                 Server::bind(self.local, &self.identity)
@@ -96,6 +101,7 @@ impl TestServer {
         let (stop, task) = self.running.take().unwrap();
         let _ = stop.send(());
         timeout(SOON, task).await.unwrap().unwrap().unwrap();
+        self.kept = UdpSocket::bind(self.local).ok();
     }
 
     /// Its address and fingerprint, as given to people.

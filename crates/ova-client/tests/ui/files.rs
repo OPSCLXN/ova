@@ -1,5 +1,7 @@
 //! Files: joining, seeing, saving.
 
+use std::time::Duration;
+
 use ova_term::ImageTier;
 
 use crate::people::{write_png, TestServer};
@@ -68,6 +70,101 @@ async fn a_picture_from_one_to_the_other() {
     bob.press("left enter");
     bob.see("Connexion à").await;
     assert!(!cache.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_files_from_several_folders() {
+    let mut server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    let folder = alice.dir.join("photos");
+    for (place, name, w) in [
+        ("mer", "a.png", 300),
+        ("mer", "b.png", 200),
+        ("ville", "c.png", 100),
+    ] {
+        std::fs::create_dir_all(folder.join(place)).unwrap();
+        let file = folder.join(place).join(name);
+        write_png(&file, w, 80);
+        // The latest come first: the widest.
+        let changed = std::time::SystemTime::now() - Duration::from_secs(u64::from(1000 - w));
+        let file = std::fs::File::options().append(true).open(file).unwrap();
+        file.set_modified(changed).unwrap();
+    }
+    alice.press("ctrl+o");
+    alice.see("Joindre un fichier").await;
+    alice.write(&folder.display().to_string());
+    alice.press("enter");
+    alice.see("ville/").await;
+    // In and out of folders with the arrows, ticking files on the way.
+    alice.press("home right");
+    alice.see("b.png").await;
+    alice.press("space");
+    alice.see("(1 choisi)").await;
+    alice.press("space");
+    alice.see("(2 choisis)").await;
+    // Once more on the last one: in fact, no; then yes.
+    alice.press("space");
+    alice.see("(1 choisi)").await;
+    alice.press("space");
+    alice.see("(2 choisis)").await;
+    alice.see("✓ a.png").await;
+    alice.see("✓ b.png").await;
+    alice.see("Échap : annuler").await;
+    alice.press("left");
+    alice.see("ville/").await;
+    alice.press("end enter");
+    alice.see("c.png").await;
+    alice.press("backspace");
+    alice.see("mer/").await;
+    alice.press("end right");
+    // Found by its name, chosen from the list; Enter then only ends.
+    alice.see("c.png").await;
+    alice.write("c.p");
+    alice.press("end up space");
+    alice.see("(3 choisis)").await;
+    alice.press("enter");
+    alice.not_see("Joindre").await;
+    alice
+        .until("trois fichiers prêts", |s| s.matches("prêt").count() == 3)
+        .await;
+
+    // Changing one's mind takes back what was chosen this time only.
+    alice.press("ctrl+o");
+    alice.see("│    c.png").await;
+    alice.press("space");
+    alice.see("(1 choisi)").await;
+    alice.press("esc");
+    alice.not_see("Joindre").await;
+    assert_eq!(alice.screen().matches("▤").count(), 3, "{}", alice.screen());
+    alice.press("enter");
+    alice.calm().await;
+    bob.see("Alice : 3 fichiers").await;
+    bob.press("ctrl+n");
+    bob.until_pictures(3).await;
+
+    // From one picture to the next, both ways, without going past either end.
+    bob.press("up v");
+    bob.see("300 × 80").await;
+    for (key, shown) in [
+        ("left", "300 × 80"),
+        ("right", "200 × 80"),
+        ("n", "100 × 80"),
+        ("right", "100 × 80"),
+        ("p", "200 × 80"),
+    ] {
+        bob.press(key);
+        bob.see(shown).await;
+    }
+    // Without the server, what was already seen still is.
+    server.stop().await;
+    bob.press("esc");
+    bob.see("Hors ligne").await;
+    bob.press("v");
+    bob.see("300 × 80").await;
+    bob.press("esc s");
+    bob.see("Hors ligne : impossible").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
