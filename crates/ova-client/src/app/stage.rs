@@ -186,18 +186,27 @@ impl App {
         films
     }
 
+    /// Whoever left, or stopped sharing, cannot stay chosen. To be known before anything is
+    /// drawn: a call that has the whole window is drawn without a title.
+    pub(super) fn settle_stage(&mut self) {
+        let Some(target) = self.current.filter(|_| self.stage_is_shown()) else {
+            return;
+        };
+        let films = self.films_in(target);
+        let chosen = self.stage.selected;
+        if !films.iter().any(|(film, _)| Some(*film) == chosen) {
+            self.stage.selected = None;
+            self.stage.zoom = Zoom::Shared;
+        }
+    }
+
     /// Draw the call. Notes which films are to be received.
     pub(super) fn draw_stage(&mut self, surface: &mut Surface, area: Rect, target: MessageTarget) {
         Pane::new(surface, area).clear(self.theme.text());
         let me = self.model.my_id();
         let films = self.films_in(target);
         let ids: Vec<FilmOf> = films.iter().map(|(film, _)| *film).collect();
-        // Whoever left, or stopped sharing, cannot stay chosen.
-        let selected = self.stage.selected.filter(|s| ids.contains(s));
-        let zoom = match selected {
-            Some(_) => self.stage.zoom,
-            None => Zoom::Shared,
-        };
+        let (selected, zoom) = (self.stage.selected, self.stage.zoom);
         let stage = Stage {
             selected,
             zoom,
@@ -252,7 +261,7 @@ impl App {
         if zoom == Zoom::Full && self.online() {
             // There is no title to say it in.
             let call = self
-                .call_line(None, edge * 2 / 3)
+                .call_line(None, edge - edge / 3)
                 .cut(edge.saturating_sub(1));
             let x = edge.saturating_sub(call.width() as u16 + 1);
             pane.line(x, 0, &Line::new().with(" ", bar));

@@ -199,6 +199,13 @@ async fn a_screen_takes_most_of_the_room() {
         p[0].films().is_empty()
     })
     .await;
+    // What had the whole window comes to its end: the others are there again.
+    bob.press("f4 ctrl+z up f");
+    bob.see("Écran · Alice").await;
+    assert!(!bob.screen().contains("Bob (vous)"));
+    alice.press("f7");
+    bob.see("Bob (vous)").await;
+    assert!(bob.line(0).contains("MESSAGES"), "{}", bob.line(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

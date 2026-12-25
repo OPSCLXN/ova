@@ -706,8 +706,8 @@ d'une zone à l'autre demandait d'appuyer plusieurs fois sur `Tab`.
 **Ce qui reste toujours en vue.** Que le serveur ne répond pas, et, pendant un appel, ce que
 les autres entendent et voient : micro, caméra, écran. C'est dit dans le titre de la
 conversation, ou sur la première ligne s'il n'y a pas de titre, et jamais recouvert. Pendant
-une coupure aussi, puisque l'appel reprend tout seul. Quand il n'y a rien de tel à dire, il
-n'y a rien.
+une coupure aussi, puisque l'appel reprend tout seul. Les essais le vérifient sur chaque écran
+qu'ils dessinent. Quand il n'y a rien de tel à dire, il n'y a rien.
 
 **Quitter par accident.** Ailleurs, `Ctrl+A` choisit souvent tout un texte. Ova demande donc
 avant de quitter s'il y a quelque chose à perdre : un appel, un message ou un formulaire

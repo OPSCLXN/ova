@@ -153,6 +153,7 @@ impl App {
 
     /// Whatever just happened, the keyboard is in a part that is there.
     pub(super) fn settle_focus(&mut self) {
+        self.settle_stage();
         let panels = self.panels();
         if !panels.contains(&self.focus) {
             self.focus = panels[0];

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::cinema::Cinema;
+use crate::cinema::{Cinema, PORTAL};
 use crate::sound::Studio;
 
 pub const PASSWORD: &str = "un bon mot de passe";
@@ -360,12 +360,55 @@ impl Person {
 
     /// What is on the screen.
     pub fn screen(&mut self) -> String {
+        let open = self.open_devices();
         self.app.draw(&mut self.surface);
         self.effects.extend(self.app.take_effects());
         let rows = 0..self.surface.size().h;
-        rows.map(|y| self.surface.row_text(y))
+        let screen = rows
+            .map(|y| self.surface.row_text(y))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        self.nothing_is_open_unsaid(&open, &screen);
+        screen
+    }
+
+    /// Microphones, cameras and screens at work, by what the screen calls them.
+    fn open_devices(&self) -> Vec<&'static str> {
+        let microphones = self.studio.at_work();
+        let microphone = microphones.iter().any(|id| id.starts_with("micro"));
+        let films = self.cinema.at_work();
+        let screen = |id: &&str| *id == PORTAL.0 || id.starts_with("ecran");
+        let camera = films.iter().any(|id| !screen(id));
+        let shared = films.iter().any(screen);
+        let all = [(microphone, "micro"), (camera, "caméra"), (shared, "écran")];
+        all.iter().filter(|d| d.0).map(|d| d.1).collect()
+    }
+
+    /// Whatever is going on, not a single screen fails to say what is open on this
+    /// computer: others may be hearing or seeing it.
+    fn nothing_is_open_unsaid(&self, open: &[&str], screen: &str) {
+        let trying = ["Arrêter l'essai", "╭ Montrer votre "];
+        if open.is_empty() || trying.iter().any(|t| screen.contains(t)) {
+            return;
+        }
+        let states = ["micro ouvert", "micro coupé", "son coupé"];
+        let said = screen
+            .lines()
+            .find(|l| states.iter().any(|s| l.contains(s)));
+        let is_said = |what: &&&str| said.is_some_and(|l| **what == "micro" || l.contains(**what));
+        let unsaid: Vec<&&str> = open.iter().filter(|what| !is_said(what)).collect();
+        if unsaid.is_empty() {
+            return;
+        }
+        // A device already let go takes a moment to close: one more picture, at most.
+        let end = Instant::now() + Duration::from_secs(2);
+        while unsaid.iter().any(|what| self.open_devices().contains(what)) {
+            assert!(
+                Instant::now() < end,
+                "ouvert sans que rien ne le dise : {unsaid:?}\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// With `OVA_SHOTS` set to a folder, write there what the screen looks like,
