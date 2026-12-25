@@ -136,6 +136,17 @@ impl App {
         found
     }
 
+    /// Whether the user tries their camera or their screen before showing it, or their
+    /// microphone if `None`: nobody else sees or hears it.
+    #[must_use]
+    pub fn is_trying(&self, film: Option<VideoSource>) -> bool {
+        let Some(source) = film else {
+            return self.trial.is_some();
+        };
+        let mut open = self.layers.iter().map(|l| &l.dialog);
+        open.any(|d| matches!(d, Dialog::Share(share) if share.source == source))
+    }
+
     fn open_share(&mut self) -> Option<&mut Share> {
         self.layers.iter_mut().find_map(|l| match &mut l.dialog {
             Dialog::Share(share) => Some(share),

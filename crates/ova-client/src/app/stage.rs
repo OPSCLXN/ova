@@ -255,17 +255,17 @@ impl App {
         let bar = self.theme.bar();
         let mut pane = Pane::new(surface, split_bottom(area, 1).1);
         let mut edge = area.w;
-        if hidden > 0 {
-            edge = pane.text_right(0, &format!(" +{hidden} "), bar.with(Attrs::BOLD));
-        }
         if zoom == Zoom::Full && self.online() {
             // There is no title to say it in.
-            let call = self
-                .call_line(None, edge - edge / 3)
-                .cut(edge.saturating_sub(1));
-            let x = edge.saturating_sub(call.width() as u16 + 1);
-            pane.line(x, 0, &Line::new().with(" ", bar));
-            pane.line(x + 1, 0, &call);
+            let mut call = Line::new().with(" ", bar);
+            call.0
+                .extend(self.call_line(None, edge - edge / 3, edge - 1).0);
+            edge -= call.width() as u16;
+            pane.line(edge, 0, &call);
+        }
+        let more = Line::new().with(format!(" +{hidden} "), bar.with(Attrs::BOLD));
+        if hidden > 0 && usize::from(edge) > more.width() {
+            pane.line(edge - more.width() as u16, 0, &more);
         }
         self.stage = Stage {
             places: tiles.into_iter().map(|(i, r)| (ids[i], r)).collect(),

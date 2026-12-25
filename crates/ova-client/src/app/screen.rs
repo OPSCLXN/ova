@@ -18,6 +18,10 @@ use crate::when;
 /// Below this there is no room for anything useful.
 const SMALLEST: Size = Size::new(24, 6);
 
+/// What a conversation keeps at least between the two lists: enough to be read, and to say
+/// in its title what the others see and hear.
+const CONVERSATION: u16 = 40;
+
 /// What a title keeps of its line, as far as possible, whatever is said beside it.
 const TITLE: u16 = 9;
 
@@ -106,19 +110,20 @@ impl App {
             return l;
         }
         let mut chat = body;
-        let mut sidebar = None;
-        // Without a conversation, there is nothing else to do anything with. Hidden, it is
-        // there for as long as the keyboard is.
-        if self.show_sidebar || self.current.is_none() || self.focus == Focus::Sidebar {
-            let w = (self.size.w / 4).clamp(22, 32);
-            let (left, rest) = split_left(chat, w);
-            (sidebar, chat) = (Some(left), rest);
-        }
         let mut members = None;
         let beside = self.room_for_members() && self.show_members;
         if self.focus == Focus::Members || (beside && !self.people_here().is_empty()) {
             let (rest, right) = split_right(chat, 24);
             (members, chat) = (Some(right), rest);
+        }
+        let mut sidebar = None;
+        // Without a conversation, there is nothing else to do anything with. Hidden, it is
+        // there for as long as the keyboard is.
+        let wanted = self.show_sidebar || self.current.is_none() || self.focus == Focus::Sidebar;
+        let w = (self.size.w / 4).clamp(22, 32);
+        if wanted && chat.w >= w + CONVERSATION {
+            let (left, rest) = split_left(chat, w);
+            (sidebar, chat) = (Some(left), rest);
         }
         Layout {
             news,
@@ -289,7 +294,7 @@ impl App {
         let answer = self.keymap.key_of(Action::ToggleCall);
         let mut text = format!("♪ {name} vous appelle · {answer} : répondre");
         let layout = self.layout();
-        let mut area = layout.chat.or(layout.sidebar).unwrap_or_default();
+        let mut area = layout.chat.or(layout.sidebar).unwrap_or(layout.body);
         if !self.layers.is_empty() || self.stage_is_full() {
             area = layout.body;
         }
@@ -332,7 +337,7 @@ impl App {
             },
         };
         let right = if self.online() {
-            self.call_line(Some(target), w.saturating_sub(TITLE)).cut(w)
+            self.call_line(Some(target), w.saturating_sub(TITLE), w)
         } else {
             Line::new() // said on the first line
         };
@@ -464,33 +469,42 @@ impl App {
             text.text(0, 0, "Vous ne pouvez pas écrire ici.", field.fg(theme.dim));
         }
 
-        // Suggestions, above.
+        // Suggestions, above, but never over the title: it says what others hear and see.
         let Some(help) = composer.completion.as_ref().filter(|_| focused) else {
             return;
         };
+        let bottom = match messages.h {
+            0..=2 => area.y + above.min(area.h),
+            _ => area.y,
+        };
+        let (len, room) = (help.choices.len() as u16, bottom - messages.y);
+        // The key goes first when there is hardly any room.
+        let with_key = u16::from(room > len.min(2));
+        let rows = len.min(room - with_key);
+        let h = rows + with_key;
+        let skipped = (help.selected + 1).saturating_sub(usize::from(rows));
         let widest = help
             .choices
             .iter()
             .map(|c| width(&c.insert) + width(&c.label) + 6)
             .max()
             .unwrap_or(0);
-        let h = help.choices.len() as u16 + 1;
         let w = (widest as u16).clamp(24, messages.w.max(24));
-        let bottom = area.y;
-        let place = Rect::new(messages.x + 2, bottom.saturating_sub(h), w, h);
+        let place = Rect::new(messages.x + 2, bottom - h, w, h);
         surface.cover(place);
         let mut list = Pane::new(surface, place);
         let bar = theme.bar();
         list.clear(bar);
-        for (i, c) in help.choices.iter().enumerate() {
-            let y = i as u16;
+        for (y, c) in (0..rows).zip(&help.choices[skipped..]) {
             let x = list.text(1, y, &c.insert, bar.with(Attrs::BOLD));
             list.short(x + 2, y, w, &c.label, bar);
-            if i == help.selected {
+            if skipped + usize::from(y) == help.selected {
                 list.restyle_row(y, |s| Style::new(theme.fg, theme.select).with(s.attrs));
             }
         }
-        list.text(1, h - 1, "Tab : compléter", bar);
+        if with_key > 0 {
+            list.text(1, rows, "Tab : compléter", bar);
+        }
     }
 
     /// What there is to read further down, or behind the call.
@@ -530,12 +544,11 @@ impl App {
         pane.clear(bar);
         let w = pane.width();
         let Some(trouble) = self.trouble() else {
-            let call = self.call_line(None, w - 1).cut(w - 1);
-            pane.line(1, 0, &call);
+            pane.line(1, 0, &self.call_line(None, w - 1, w - 1));
             return;
         };
         // A call goes on by itself after a break: what is on meanwhile must be known.
-        let call = self.call_line(None, w.saturating_sub(TROUBLE)).cut(w);
+        let call = self.call_line(None, w.saturating_sub(TROUBLE), w);
         let edge = w - call.width() as u16;
         let room = edge.saturating_sub(2);
         pane.line(1, 0, &fit(trouble, room, bar).cut(room));
@@ -564,7 +577,18 @@ impl App {
 
     /// The call the user is in, wherever they are looking: what the others hear and see of
     /// them must always be in sight. Beside the title of a conversation, the call of that one.
-    pub(super) fn call_line(&self, beside: Option<MessageTarget>, room: u16) -> Line {
+    ///
+    /// It keeps to `room`, but for what must be said: that has up to `most`, and shorter
+    /// words if it needs them.
+    pub(super) fn call_line(&self, beside: Option<MessageTarget>, room: u16, most: u16) -> Line {
+        let line = self.call_words(beside, room, false);
+        if line.width() <= usize::from(most) {
+            return line;
+        }
+        self.call_words(beside, room, true).cut(most)
+    }
+
+    fn call_words(&self, beside: Option<MessageTarget>, room: u16, short: bool) -> Line {
         let theme = &self.theme;
         let bar = theme.bar();
         let on_bar = |c| bar.fg(theme.readable(c, theme.bar_bg));
@@ -582,19 +606,20 @@ impl App {
                 bits.push(Bit::new(3, people, ok));
             }
             bits.push(Bit::new(2, when::counter(call.since.elapsed()), ok));
-            let (mic, color) = match (call.deafened, call.muted) {
-                (true, _) => ("son coupé", theme.warn),
-                (_, true) => ("micro coupé", theme.warn),
-                _ => ("micro ouvert", theme.ok),
+            let mut must = |long: &str, less: &str, color| {
+                let what = if short { less } else { long };
+                bits.push(Bit::new(0, what, on_bar(color).with(Attrs::BOLD)));
             };
-            bits.push(Bit::new(0, mic, on_bar(color).with(Attrs::BOLD)));
-            for (source, what) in [
-                (VideoSource::Camera, "caméra"),
-                (VideoSource::Screen, "écran"),
-            ] {
-                if call.film(source).is_some() {
-                    bits.push(Bit::new(0, what, on_bar(theme.warn).with(Attrs::BOLD)));
-                }
+            match (call.deafened, call.muted) {
+                (true, _) => must("son coupé", "sourd", theme.warn),
+                (_, true) => must("micro coupé", "muet", theme.warn),
+                _ => must("micro ouvert", "micro", theme.ok),
+            }
+            if call.film(VideoSource::Camera).is_some() {
+                must("caméra", "cam", theme.warn);
+            }
+            if call.film(VideoSource::Screen).is_some() {
+                must("écran", "écran", theme.warn);
             }
             // Only worth saying when it can be heard.
             let stats = self.link.as_ref().and_then(|l| l.stats);

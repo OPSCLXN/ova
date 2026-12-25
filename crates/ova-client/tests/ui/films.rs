@@ -240,8 +240,41 @@ async fn what_others_see_and_hear_is_always_in_sight() {
         "{title}"
     );
     assert!(told(&title), "{title}");
-    alice.press("f5");
-    alice.see("micro coupé · caméra").await;
+    alice.press("f7");
+    until(&mut [&mut alice], "elle voit son écran", |p| {
+        sees(p[0], SCREEN.2, false)
+    })
+    .await;
+    alice.press("enter");
+    alice.see("micro ouvert · caméra · écran").await;
+    // At every width, whichever part the keyboard is in; in shorter words where there is
+    // no room at all.
+    for w in 24..=130 {
+        alice.resize(w, 20);
+        for keys in ["ctrl+d", "ctrl+q", "ctrl+s"] {
+            alice.press(keys);
+            let first = alice.line(0);
+            let whole = first.contains("micro ouvert · caméra · écran");
+            let short = w <= 32 && first.contains("micro · cam · écran");
+            assert!(whole || short, "{w} {keys}\n{}", alice.screen());
+        }
+    }
+    // Nor do suggestions hide it, however low the window; the current one is in sight.
+    alice.write(":an");
+    for h in 6..=20 {
+        alice.resize(60, h);
+        for _ in 0..8 {
+            alice.press("down");
+            let first = alice.line(0);
+            assert!(
+                first.contains("micro ouvert · caméra · écran"),
+                "{h} {first}"
+            );
+            assert!(alice.marked().contains("an"), "{h}\n{}", alice.screen());
+        }
+    }
+    alice.press("esc ctrl+u f5");
+    alice.see("micro coupé · caméra · écran").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

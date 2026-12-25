@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::people::{Person, TestServer, SOON};
+use crate::servers::{found, join};
 use crate::talk::write_to;
 
 /// Loudness from which someone is heard.
@@ -262,6 +263,33 @@ async fn a_microphone_pulled_out_during_a_call() {
     alice.see("Micro indisponible").await;
     assert_eq!(alice.studio.at_work(), ["casque"]);
     alice.see("2 en appel").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_seen_from_everywhere() {
+    let server = TestServer::start();
+    let (mut alice, mut bob) = two_people(&server).await;
+    let code = found(&mut alice, "Club").await;
+    join(&mut bob, &code).await;
+    bob.press("ctrl+d");
+    alice.go("@ bob");
+    alice.press("f8");
+    bob.see("♪ Alice vous appelle").await;
+    // Whichever part the keyboard is in, one at a time or side by side.
+    for (w, h) in [(110, 32), (80, 24), (60, 16), (34, 8)] {
+        bob.resize(w, h);
+        for keys in ["ctrl+d", "ctrl+q", "ctrl+z", "ctrl+s", "f1", "ctrl+k"] {
+            bob.press(keys);
+            let screen = bob.screen();
+            assert!(
+                screen.contains("Alice vous appelle"),
+                "{w} {keys}\n{screen}"
+            );
+            if keys.starts_with('f') || keys == "ctrl+k" {
+                bob.press("esc");
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -707,7 +707,12 @@ d'une zone à l'autre demandait d'appuyer plusieurs fois sur `Tab`.
 les autres entendent et voient : micro, caméra, écran. C'est dit dans le titre de la
 conversation, ou sur la première ligne s'il n'y a pas de titre, et jamais recouvert. Pendant
 une coupure aussi, puisque l'appel reprend tout seul. Les essais le vérifient sur chaque écran
-qu'ils dessinent. Quand il n'y a rien de tel à dire, il n'y a rien.
+qu'ils dessinent, et l'un d'eux appuie sur des touches au hasard. Quand il n'y a rien de tel
+à dire, il n'y a rien.
+
+**Et la place.** Entre la liste des conversations et celle des membres, la conversation garde
+au moins 40 colonnes : dans une fenêtre trop étroite pour les trois, celle des membres prend la
+place de l'autre tant que le clavier y est.
 
 **Quitter par accident.** Ailleurs, `Ctrl+A` choisit souvent tout un texte. Ova demande donc
 avant de quitter s'il y a quelque chose à perdre : un appel, un message ou un formulaire

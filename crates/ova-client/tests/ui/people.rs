@@ -12,7 +12,7 @@ use ova_client::keymap::parse_key;
 use ova_client::model::Guild;
 use ova_client::{Config, KnownServer, Paths, State};
 use ova_net::{tls, Identity, Server, ServerAddr};
-use ova_proto::{MessageTarget, Permissions, Secret};
+use ova_proto::{MessageTarget, Permissions, Secret, VideoSource};
 use ova_server::db::CreateUser;
 use ova_server::limits::Limits;
 use ova_server::{serve, Capacity, Db, LogMailer, ServerError, Service, Settings};
@@ -372,7 +372,8 @@ impl Person {
         screen
     }
 
-    /// Microphones, cameras and screens at work, by what the screen calls them.
+    /// Microphones, cameras and screens at work for others too, by what the screen calls
+    /// them.
     fn open_devices(&self) -> Vec<&'static str> {
         let microphones = self.studio.at_work();
         let microphone = microphones.iter().any(|id| id.starts_with("micro"));
@@ -380,22 +381,44 @@ impl Person {
         let screen = |id: &&str| *id == PORTAL.0 || id.starts_with("ecran");
         let camera = films.iter().any(|id| !screen(id));
         let shared = films.iter().any(screen);
-        let all = [(microphone, "micro"), (camera, "caméra"), (shared, "écran")];
-        all.iter().filter(|d| d.0).map(|d| d.1).collect()
+        let all = [
+            (microphone, None, "micro"),
+            (camera, Some(VideoSource::Camera), "caméra"),
+            (shared, Some(VideoSource::Screen), "écran"),
+        ];
+        let others = all
+            .iter()
+            .filter(|(open, film, _)| *open && !self.app.is_trying(*film));
+        others.map(|(.., name)| *name).collect()
     }
 
     /// Whatever is going on, not a single screen fails to say what is open on this
     /// computer: others may be hearing or seeing it.
     fn nothing_is_open_unsaid(&self, open: &[&str], screen: &str) {
-        let trying = ["Arrêter l'essai", "╭ Montrer votre "];
-        if open.is_empty() || trying.iter().any(|t| screen.contains(t)) {
-            return;
-        }
-        let states = ["micro ouvert", "micro coupé", "son coupé"];
-        let said = screen
-            .lines()
-            .find(|l| states.iter().any(|s| l.contains(s)));
-        let is_said = |what: &&&str| said.is_some_and(|l| **what == "micro" || l.contains(**what));
+        // « ♪ salon · 0:17 · micro ouvert · caméra », in shorter words where there is no room.
+        let call = |l: &str| Some(l.split_once("♪ ")?.1.to_string());
+        let said: Vec<String> = screen.lines().filter_map(call).collect();
+        let is_said = |what: &&&str| {
+            let names: &[&str] = match **what {
+                "micro" => &[
+                    "micro ouvert",
+                    "micro coupé",
+                    "son coupé",
+                    "micro",
+                    "muet",
+                    "sourd",
+                ],
+                "caméra" => &["caméra", "cam"],
+                other => &[other],
+            };
+            let mut words = said.iter().flat_map(|l| l.split(" · "));
+            // In whole: what is beside it on the line comes after a space.
+            words.any(|w| {
+                names
+                    .iter()
+                    .any(|n| w == *n || w.starts_with(&format!("{n} ")))
+            })
+        };
         let unsaid: Vec<&&str> = open.iter().filter(|what| !is_said(what)).collect();
         if unsaid.is_empty() {
             return;
