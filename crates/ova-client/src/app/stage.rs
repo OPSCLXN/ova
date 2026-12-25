@@ -439,6 +439,13 @@ impl App {
         };
     }
 
+    /// The keyboard goes elsewhere: that must be seen.
+    pub(super) fn leave_full(&mut self) {
+        if self.stage.zoom == Zoom::Full {
+            self.stage.zoom = Zoom::Shared;
+        }
+    }
+
     /// Give the chosen tile the whole window, or back.
     pub(super) fn zoom_full(&mut self) {
         self.enter_stage();

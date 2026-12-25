@@ -1785,6 +1785,23 @@ impl App {
         }
     }
 
+    /// Straight to a part of the screen, from any other.
+    fn jump(&mut self, to: Focus) {
+        let missing = to == Focus::Members && self.people_here().is_empty();
+        if self.focus == to || missing {
+            return;
+        }
+        if self.focus == Focus::Chat {
+            self.with_view(|v, _| v.unselect());
+            self.leave_full();
+        }
+        if to == Focus::Sidebar {
+            // Even hidden: it shows until the keyboard leaves it.
+            self.focus = to;
+        }
+        self.focus_on(to);
+    }
+
     fn next_panel(&mut self, back: bool) {
         let panels = self.panels();
         let at = panels.iter().position(|p| *p == self.focus).unwrap_or(0);
@@ -1807,6 +1824,10 @@ impl App {
             Action::Palette => self.open_browse(BrowseKind::Palette),
             Action::NextPanel => self.next_panel(false),
             Action::PrevPanel => self.next_panel(true),
+            Action::FocusMessages => self.jump(Focus::Chat),
+            Action::FocusSidebar => self.jump(Focus::Sidebar),
+            Action::FocusComposer => self.jump(Focus::Composer),
+            Action::FocusMembers => self.jump(Focus::Members),
             Action::NextChat => self.neighbour(1),
             Action::PrevChat => self.neighbour(-1),
             Action::NextUnread => self.next_unread(),
@@ -1869,9 +1890,12 @@ impl App {
     /// What quitting would undo, if anything.
     fn would_be_lost(&self) -> Option<&'static str> {
         let unsent = self.composers.values().any(|c| !c.is_empty());
-        match (self.call.is_some(), unsent) {
-            (true, _) => Some("Vous êtes dans un appel : il se terminera pour vous."),
-            (_, true) => Some("Un message que vous écriviez n'est pas envoyé : il sera perdu."),
+        let mut open = self.layers.iter().map(|l| &l.dialog);
+        let filling = open.any(|d| matches!(d, Dialog::Form(_, form) if form.typed));
+        match (self.call.is_some(), unsent, filling) {
+            (true, ..) => Some("Vous êtes dans un appel : il se terminera pour vous."),
+            (_, true, _) => Some("Un message que vous écriviez n'est pas envoyé : il sera perdu."),
+            (.., true) => Some("Ce que vous remplissiez sera perdu."),
             _ => None,
         }
     }
@@ -2198,7 +2222,7 @@ impl App {
             (":", "Insérer un émoji par son nom : Tab complète"),
             ("↑", "Choisir un message (si rien n'est écrit)"),
             ("Ctrl+X", "Retirer le dernier fichier joint"),
-            ("Ctrl+Z, Ctrl+Y", "Annuler, refaire"),
+            ("Alt+Z, Alt+Y", "Annuler, refaire"),
             ("Ctrl+W, Ctrl+U", "Effacer un mot, effacer la ligne"),
             ("Échap", "Abandonner une réponse, revenir en bas"),
         ] {

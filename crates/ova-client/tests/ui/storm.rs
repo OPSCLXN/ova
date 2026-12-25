@@ -530,6 +530,10 @@ async fn devices_that_arrive_in_the_middle_of_everything_know_the_same_in_the_en
                 7 => device.press("esc"),
                 8 => device.look(false),
                 9..=10 => device.look(true),
+                11 => device.press("ctrl+z"),
+                12 => device.press("ctrl+q"),
+                13 => device.press("ctrl+s"),
+                14 => device.press("ctrl+d"),
                 _ => {}
             }
         }

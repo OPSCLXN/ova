@@ -17,7 +17,20 @@ async fn someone_new_is_never_lost() {
     let mut p = server.person("alice", "Alice").await;
     // There is only the column of conversations: whatever the keys, the
     // keyboard stays there.
-    for keys in ["tab", "shift+tab", "esc", "i", "left", "right", "f2", "f3"] {
+    for keys in [
+        "tab",
+        "shift+tab",
+        "esc",
+        "i",
+        "left",
+        "right",
+        "f2",
+        "f3",
+        "ctrl+z",
+        "ctrl+q",
+        "ctrl+s",
+        "ctrl+d",
+    ] {
         p.press(keys);
         p.see("Bienvenue, Alice").await;
         p.see("MESSAGES").await;
@@ -49,6 +62,65 @@ async fn someone_new_is_never_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_part_of_the_screen_has_its_key() {
+    let server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let mut bob = server.person("bob", "Bob").await;
+    let code = found(&mut alice, "Les copains").await;
+    join(&mut bob, &code).await;
+    say(&mut alice, "bonjour").await;
+    alice.see("EN LIGNE 2/2").await;
+
+    // From any of them to any other, in a large window and where only one fits.
+    let parts = [
+        ("ctrl+z", "bonjour"),
+        ("ctrl+q", "general"),
+        ("ctrl+d", "Alice"),
+        ("ctrl+s", ""),
+    ];
+    for (w, h) in [(110, 32), (50, 16)] {
+        alice.resize(w, h);
+        for (from, _) in parts {
+            for (to, there) in parts {
+                alice.press(from);
+                alice.press(to);
+                let marked = alice.marked();
+                let writing = there.is_empty();
+                let right = marked.contains(there) && marked.is_empty() == writing;
+                assert!(right, "{from} {to} : {marked}\n{}", alice.screen());
+                assert_eq!(alice.is_writing(), writing, "{from} {to}");
+            }
+        }
+    }
+
+    // What is hidden shows for as long as the keyboard is there.
+    alice.resize(110, 32);
+    alice.press("f2 f3");
+    let screen = alice.screen();
+    assert!(!screen.contains("MESSAGES") && !screen.contains("EN LIGNE"));
+    alice.press("ctrl+q");
+    alice.see("MESSAGES").await;
+    alice.press("ctrl+d");
+    alice.see("EN LIGNE").await;
+    assert!(!alice.screen().contains("MESSAGES"));
+    alice.press("ctrl+q enter");
+    assert!(!alice.screen().contains("MESSAGES"));
+    assert!(alice.is_writing());
+
+    // Where there is nobody to list, the keyboard stays where it was.
+    write_to(&mut alice, "bob", "Bob").await;
+    alice.press("ctrl+d ctrl+z");
+    assert!(alice.is_writing(), "nothing was said yet either");
+    // Undoing keeps a key of its own.
+    alice.write("un deux");
+    alice.press("alt+z");
+    alice.see("› un").await;
+    assert!(!alice.screen().contains("un deux"));
+    alice.press("alt+y");
+    alice.see("› un deux").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_is_sensible_everywhere() {
     let server = TestServer::start();
     let _bob = server.person("bob", "Bob").await;
@@ -59,7 +131,7 @@ async fn ctrl_c_is_sensible_everywhere() {
     p.not_see("en fait non").await;
     assert!(!p.screen().contains("Pour quitter"));
     p.press("ctrl+c");
-    p.see("Pour quitter : Ctrl+Q").await;
+    p.see("Pour quitter : Ctrl+A").await;
     p.press("f1");
     p.see("En écrivant").await;
     p.press("ctrl+c");
@@ -364,7 +436,7 @@ async fn the_keyboard_is_never_on_nothing() {
     bob.press("up up");
     alice.press("up up d left enter");
     bob.not_see("deuxième").await;
-    bob.see("r : répondre").await;
+    assert!(bob.marked().contains("troisième"), "{}", bob.marked());
     bob.press("c");
     let copied = Effect::Copy("troisième".into());
     assert!(bob.effects.contains(&copied), "{:?}", bob.effects);

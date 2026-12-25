@@ -53,7 +53,7 @@ quality = "normale"         # ce que vous montrez : econome, normale, haute
 mirror = true               # vous voir comme dans un miroir (vous seulement)
 
 [keys]
-quit = "ctrl+q"
+quit = "ctrl+a"
 ```
 
 ## Images
@@ -77,6 +77,10 @@ action la retire à celle qui l'avait.
 | `palette` | `ctrl+k` | Chercher une commande, une conversation, une personne |
 | `next-panel` | `tab` | Zone suivante |
 | `prev-panel` | `shift+tab` | Zone précédente |
+| `focus-messages` | `ctrl+z` | Aller aux messages |
+| `focus-sidebar` | `ctrl+q` | Aller aux conversations |
+| `focus-composer` | `ctrl+s` | Aller écrire un message |
+| `focus-members` | `ctrl+d` | Aller aux membres |
 | `next-chat` | `alt+down` | Conversation suivante |
 | `prev-chat` | `alt+up` | Conversation précédente |
 | `next-unread` | `ctrl+n` | Conversation non lue suivante |
@@ -91,7 +95,12 @@ action la retire à celle qui l'avait.
 | `toggle-screen` | `f7` | Partager l'écran ou arrêter |
 | `toggle-call` | `f8` | Appeler, rejoindre l'appel ou raccrocher |
 | `toggle-deafen` | `f9` | Couper ou rétablir le son |
-| `quit` | `ctrl+q` | Quitter Ova |
+| `quit` | `ctrl+a` | Quitter Ova |
+
+Sur un clavier français, `ctrl` avec Z, Q, S et D forme une croix disposée comme l'écran :
+les messages en haut, les conversations à gauche, ce que vous écrivez en bas, les membres à
+droite. Une colonne masquée se montre le temps d'y aller. En écrivant, on annule donc avec
+`alt+z`, et on refait avec `alt+y`.
 
 Certaines combinaisons n'existent pas dans un terminal, parce qu'elles y sont la
 même chose qu'une autre touche : `ctrl+i` (Tab), `ctrl+m` (Entrée), `ctrl+h`

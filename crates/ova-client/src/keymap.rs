@@ -51,6 +51,16 @@ actions! {
     NextPanel "next-panel" "tab" "Zone suivante";
     /// Go to the previous part of the screen.
     PrevPanel "prev-panel" "shift+tab" "Zone précédente";
+    // On a French keyboard these four are a cross, laid out like the screen: the messages
+    // above, the conversations on the left, what one writes below, the people on the right.
+    /// Go straight to the messages.
+    FocusMessages "focus-messages" "ctrl+z" "Aller aux messages";
+    /// Go straight to the conversations.
+    FocusSidebar "focus-sidebar" "ctrl+q" "Aller aux conversations";
+    /// Go straight to the message being written.
+    FocusComposer "focus-composer" "ctrl+s" "Aller écrire un message";
+    /// Go straight to the members.
+    FocusMembers "focus-members" "ctrl+d" "Aller aux membres";
     /// Open the next conversation.
     NextChat "next-chat" "alt+down" "Conversation suivante";
     /// Open the previous conversation.
@@ -80,7 +90,7 @@ actions! {
     /// Silence or restore everybody.
     ToggleDeafen "toggle-deafen" "f9" "Couper ou rétablir le son";
     /// Quit.
-    Quit "quit" "ctrl+q" "Quitter Ova";
+    Quit "quit" "ctrl+a" "Quitter Ova";
 }
 
 /// Read a key as written in the configuration: `ctrl+k`, `alt+entrée`, `f5`…
@@ -306,13 +316,17 @@ mod tests {
         let map = Keymap::with([("quit", "ctrl+x"), ("help", "ctrl+k")]).unwrap();
         let does = |k: &str| map.action(parse_key(k).unwrap());
         assert_eq!(does("ctrl+x"), Some(Action::Quit));
-        assert_eq!(does("ctrl+q"), None);
+        assert_eq!(does("ctrl+a"), None);
         assert_eq!(does("ctrl+k"), Some(Action::Help), "taken from the palette");
         assert_eq!(map.key_of(Action::Palette), "");
         // Two actions can trade places.
         let map = Keymap::with([("toggle-mute", "f6"), ("toggle-camera", "f5")]).unwrap();
         assert_eq!(map.key_of(Action::ToggleMute), "F6");
         assert_eq!(map.key_of(Action::ToggleCamera), "F5");
+        // Someone who had chosen a key that has since got a use keeps their choice.
+        let map = Keymap::with([("quit", "ctrl+q")]).unwrap();
+        assert_eq!(map.key_of(Action::Quit), "Ctrl+Q");
+        assert_eq!(map.key_of(Action::FocusSidebar), "");
         assert!(Keymap::with([("fly", "f1")]).is_err());
         assert!(Keymap::with([("quit", "f1"), ("attach", "f1")]).is_err());
     }

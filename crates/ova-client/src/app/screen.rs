@@ -54,8 +54,9 @@ impl App {
         }
         let mut chat = body;
         let mut sidebar = None;
-        // Without a conversation, there is nothing else to do anything with.
-        if self.show_sidebar || self.current.is_none() {
+        // Without a conversation, there is nothing else to do anything with. Hidden, it is
+        // there for as long as the keyboard is.
+        if self.show_sidebar || self.current.is_none() || self.focus == Focus::Sidebar {
             let w = (self.size.w / 4).clamp(22, 32);
             let (left, rest) = split_left(chat, w);
             (sidebar, chat) = (Some(left), rest);
@@ -90,7 +91,7 @@ impl App {
         if !self.people_here().is_empty() {
             panels.push(Focus::Members);
         }
-        if self.show_sidebar || self.is_narrow() {
+        if self.show_sidebar || self.is_narrow() || self.focus == Focus::Sidebar {
             panels.push(Focus::Sidebar);
         }
         panels

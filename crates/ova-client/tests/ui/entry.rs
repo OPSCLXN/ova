@@ -294,8 +294,18 @@ async fn leaving() {
     p.press("tab enter");
     p.see("Où se connecter ?").await;
     assert!(!p.effects.contains(&Effect::Quit));
-    p.press("ctrl+q");
-    assert!(p.effects.contains(&Effect::Quit));
+    // Elsewhere that key chooses a whole text: what is typed is not lost by accident.
+    p.press("down enter");
+    p.write("exemple.fr");
+    p.press("ctrl+a");
+    p.see("Ce que vous remplissiez sera perdu").await;
+    assert!(!p.effects.contains(&Effect::Quit));
+    p.press("esc");
+    p.see("exemple.fr").await;
+    p.press("esc");
+    p.not_see("Adresse").await;
+    p.press("ctrl+a");
+    assert!(p.effects.contains(&Effect::Quit), "nothing to lose");
 
     // A message being written is not lost by accident.
     let mut a = server.person("alice", "Alice").await;
@@ -305,10 +315,10 @@ async fn leaving() {
     a.press("enter");
     a.see("Écrire à Bob").await;
     a.write("je disais donc");
-    a.press("ctrl+q");
+    a.press("ctrl+a");
     a.see("n'est pas envoyé").await;
     assert!(!a.effects.contains(&Effect::Quit));
-    a.press("ctrl+q");
+    a.press("ctrl+a");
     assert!(a.effects.contains(&Effect::Quit), "asked twice, answered");
 }
 

@@ -55,13 +55,16 @@ voulez. Elle est refusée si elle n'est pas signée par ses auteurs.
 |---|---|
 | `Ctrl+K` | chercher une commande, une conversation, une personne |
 | `F1` | toutes les touches |
-| `Tab` | passer d'une zone à l'autre |
+| `Ctrl+Z` | aller aux messages, en haut |
+| `Ctrl+Q` | aller aux conversations, à gauche |
+| `Ctrl+S` | aller écrire, en bas |
+| `Ctrl+D` | aller aux membres, à droite |
 | `Ctrl+N` | conversation non lue suivante |
 | `↑` puis `Espace` | choisir un message, et ce qu'on peut en faire |
 | `Ctrl+O` | joindre un fichier ; ou collez son chemin, ou glissez-le dans la fenêtre |
 | `F8` | appeler, rejoindre l'appel, raccrocher |
 | `F5` `F6` `F7` | micro, caméra, écran |
-| `Ctrl+Q` | quitter |
+| `Ctrl+A` | quitter |
 
 Toutes les touches se changent. Les réglages sont décrits dans
 [docs/CONFIG.md](docs/CONFIG.md).

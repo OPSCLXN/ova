@@ -65,6 +65,8 @@ pub struct Form {
     pub error: Option<String>,
     /// Waiting for an answer: nothing can be changed.
     pub busy: bool,
+    /// Something was typed in it.
+    pub typed: bool,
     /// Rows scrolled by hand, from where the current field is in sight.
     scrolled: i32,
 }
@@ -86,6 +88,7 @@ impl Form {
             focus: 0,
             error: None,
             busy: false,
+            typed: false,
             scrolled: 0,
         }
     }
@@ -279,6 +282,7 @@ impl Form {
         }
         if let Some(Field::Text { editor, .. }) = self.focused() {
             editor.insert(text.trim());
+            self.typed = true;
         }
     }
 
@@ -303,6 +307,7 @@ impl Form {
         if let Some(Field::Text { editor, .. }) = self.focused() {
             if editor.key(key) {
                 self.error = None;
+                self.typed |= matches!(key.code, Char(_));
                 return FormEvent::Used;
             }
         }

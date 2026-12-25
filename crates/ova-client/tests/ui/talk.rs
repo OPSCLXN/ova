@@ -45,7 +45,7 @@ async fn a_conversation() {
 
     // Answer the last message.
     alice.press("up");
-    alice.see("r : répondre").await;
+    assert!(alice.marked().contains("Bonjour"), "{}", alice.marked());
     alice.press("r");
     alice.see("Réponse à Bob").await;
     say(&mut alice, "Ça va ?").await;
@@ -214,8 +214,8 @@ async fn a_group() {
     bob.see("Vacances").await;
 
     // Add Carole from the menu of the conversation.
-    alice.press("shift+tab");
-    alice.see("Entrée : ouvrir").await;
+    alice.press("ctrl+q");
+    assert!(alice.marked().contains("Vacances"), "{}", alice.marked());
     alice.press("space");
     alice.see("Ajouter quelqu'un").await;
     alice.press("i");

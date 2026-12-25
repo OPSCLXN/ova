@@ -148,11 +148,8 @@ async fn roles_and_permissions() {
     alice.press("f3");
     alice.press("f3");
     // Give it to Bob, from the members column.
-    alice.press("tab");
-    if !alice.screen().contains("Entrée : actions") {
-        alice.press("tab");
-    }
-    alice.see("Entrée : actions").await;
+    alice.press("ctrl+d");
+    assert!(alice.marked().contains("Alice"), "{}", alice.marked());
     alice.press("down enter");
     alice.see("Rôles").await;
     alice.press("r");

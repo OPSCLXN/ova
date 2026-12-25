@@ -416,6 +416,26 @@ impl Person {
         std::fs::write(Path::new(&folder).join(format!("{name}.cells")), out).unwrap();
     }
 
+    /// What the keyboard is on, as its mark shows; nothing while they write.
+    pub fn marked(&mut self) -> String {
+        self.screen();
+        let mark = ova_term::Color::Rgb(ova_ui::Theme::dark().select);
+        let size = self.surface.size();
+        let row = |y| -> String {
+            let cells = (0..size.w).filter_map(|x| self.surface.cell(x, y));
+            let marked = cells.filter(|c| c.style().bg == mark);
+            marked.map(|c| c.text().to_string()).collect()
+        };
+        let rows: Vec<String> = (0..size.h).map(row).filter(|r| !r.is_empty()).collect();
+        rows.join("\n")
+    }
+
+    /// Whether what they type goes in a text.
+    pub fn is_writing(&mut self) -> bool {
+        self.screen();
+        self.surface.cursor().is_some()
+    }
+
     pub fn pictures(&self) -> usize {
         self.surface.images().len()
     }

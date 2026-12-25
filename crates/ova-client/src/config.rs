@@ -624,7 +624,7 @@ mod tests {
         // It shows every setting, with its value by default.
         let mut usual = Config::default();
         assert_eq!(said.len(), toml::Table::try_from(&usual).unwrap().len());
-        usual.keys.insert("quit".into(), "ctrl+q".into());
+        usual.keys.insert("quit".into(), "ctrl+a".into());
         assert_eq!(config, usual);
         for a in crate::keymap::Action::ALL {
             let row = format!("| `{}` | `{}` | {} |", a.name(), a.default_key(), a.label());

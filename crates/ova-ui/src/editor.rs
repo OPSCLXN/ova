@@ -232,13 +232,13 @@ impl Editor {
             Delete if plain => self.delete(self.cursor..after(&self.text, self.cursor)),
             Delete if ctrl || alt => self.delete(self.cursor..self.word_right()),
 
-            Char('z') if ctrl => swap(
+            Char('z') if ctrl || alt => swap(
                 &mut self.undo,
                 &mut self.redo,
                 &mut self.text,
                 &mut self.cursor,
             ),
-            Char('y') if ctrl => swap(
+            Char('y') if ctrl || alt => swap(
                 &mut self.redo,
                 &mut self.undo,
                 &mut self.text,
@@ -514,6 +514,8 @@ mod tests {
         assert_eq!(state(&e), "ab cd|");
         press(&mut e, "c-u c-z");
         assert_eq!(state(&e), "ab cd|");
+        press(&mut e, "a-z a-z a-y");
+        assert_eq!(state(&e), "ab |", "where Ctrl+Z does something else");
     }
 
     #[test]
