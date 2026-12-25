@@ -425,6 +425,7 @@ coûterait le plus cher. L'ADR-0033 l'avait remise à plus tard, faute de signat
 - **Ce qui sort de l'ordinateur** : au plus une fois par jour, deux petits fichiers demandés
   en HTTPS à l'endroit où les versions sont publiées, par « ova », sans rien dire d'autre.
   `updates = false` arrête cela.
+- **Complétée par l'ADR-0052** : Ova regarde maintenant à chaque lancement, et propose aussitôt.
 
 **Construire.** Dans des conteneurs (`dist/paquets.sh`), pour que le résultat ne dépende pas
 de l'ordinateur ni n'en montre les chemins. Pour les Linux courants, sur AlmaLinux 8 : la
@@ -717,3 +718,27 @@ place de l'autre tant que le clavier y est.
 **Quitter par accident.** Ailleurs, `Ctrl+A` choisit souvent tout un texte. Ova demande donc
 avant de quitter s'il y a quelque chose à perdre : un appel, un message ou un formulaire
 commencé.
+
+## ADR-0052 — Une nouvelle version se propose dès le lancement
+
+**Contexte.** Ova cherchait une nouvelle version une fois par jour au plus, et le disait par un
+mot de quelques secondes dans un coin (ADR-0039). Une version parue depuis dix minutes pouvait
+donc n'être annoncée que le lendemain, et passer inaperçue.
+
+**Décision**, demandée par le propriétaire du projet : Ova regarde **à chaque lancement**, et
+pose la question aussitôt. S'il reste ouvert, il regarde encore une fois par jour. Sans réseau
+au lancement, il réessaie une minute après, puis de moins en moins souvent. Rien ne s'installe
+sans un oui, et `updates = false` arrête tout cela.
+
+**Une question que personne n'attendait ne gêne personne.** Elle ne se pose que si l'on ne fait
+rien d'autre à ce moment-là. Toute touche qui n'y répond pas la ferme et fait ce qu'elle aurait
+fait sans elle : qui commence à écrire ne perd pas une lettre, et n'installe rien en envoyant
+son message. Un mot dans un coin dit alors comment faire plus tard. Il en va de même quand la
+nouvelle version est prête et qu'il reste à redémarrer.
+
+**On ne propose que ce qui est possible.** Rien si la version n'existe pas pour cet
+ordinateur ; et si seul un administrateur peut remplacer le programme, la commande à taper
+plutôt qu'une question.
+
+**Ce qui sort de l'ordinateur** reste le même, plus souvent : deux petits fichiers demandés en
+HTTPS, par « ova », sans rien dire d'autre.

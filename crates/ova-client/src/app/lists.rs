@@ -4,7 +4,6 @@
 //! present; what they need besides is asked for when they open and after each
 //! change.
 
-use ova_net::update::Version;
 use ova_proto::{
     ChannelKind, ClientMsg, Member, MessageTarget, OverrideTarget, Permissions, ServerId,
     ServerMsg, UserId,
@@ -309,11 +308,11 @@ impl App {
         ] {
             all.push(entry(text, "", command));
         }
-        let version = match self.newer() {
-            Some(newer) => format!("la version {newer} est disponible"),
-            None => format!("vous avez la version {}", Version::current()),
-        };
-        all.push(entry("Mettre Ova à jour", version, Command::Update));
+        all.push(entry(
+            "Mettre Ova à jour",
+            self.version_known(),
+            Command::Update,
+        ));
         for action in Action::ALL.iter().filter(|a| **a != Action::Palette) {
             all.push(entry(
                 action.label(),

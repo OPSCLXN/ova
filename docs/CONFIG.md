@@ -35,7 +35,7 @@ previews = true             # montrer les images reçues sans qu'on le demande
 notifications = "bureau"    # bureau, cloche, aucune
 notification_text = true    # dire dans la notification ce qui est écrit
 downloads = ""              # dossier des fichiers enregistrés ; vide : l'habituel
-updates = true              # dire quand une nouvelle version d'Ova paraît
+updates = true              # proposer les nouvelles versions d'Ova
 
 [audio]
 input = ""                  # micro ; vide : celui du système
@@ -111,14 +111,17 @@ affichée devant chaque choix) ne se règlent pas ; `F1` les montre toutes.
 
 ## Mises à jour
 
-Une fois par jour au plus, Ova regarde si une nouvelle version est parue, et vous le dit.
-`Ctrl+K`, « Mettre Ova à jour » l'installe, puis redémarre Ova quand vous le voulez. Vous
-restez connecté.
+À chaque lancement, Ova regarde si une nouvelle version est parue, et vous propose aussitôt
+de l'installer. `Entrée` accepte, `Échap` remet au prochain lancement. Si vous faites déjà
+autre chose, la question s'efface d'elle-même : vos touches vont où elles seraient allées
+sans elle. `Ctrl+K`, « Mettre Ova à jour » le permet à tout moment. Une fois la nouvelle
+version installée, Ova redémarre quand vous le voulez, et vous restez connecté.
 
 Une version n'est installée que si elle est signée par les auteurs d'Ova, plus récente
-que la vôtre, et si elle démarre sur votre ordinateur. Pour cela, Ova demande deux
-petits fichiers en HTTPS là où les versions sont publiées, sans rien dire de vous.
-`updates = false` arrête cette vérification ; « Mettre Ova à jour » marche encore.
+que la vôtre, et si elle démarre sur votre ordinateur. Pour le savoir, Ova demande deux
+petits fichiers en HTTPS là où les versions sont publiées, sans rien dire de vous : quand
+il s'ouvre, puis une fois par jour s'il reste ouvert. `updates = false` arrête cette
+vérification ; « Mettre Ova à jour » marche encore.
 
 Sans ouvrir Ova : `ova maj`. S'il est installé dans un dossier du système, il faut
 les droits d'administration (`sudo ova maj`).

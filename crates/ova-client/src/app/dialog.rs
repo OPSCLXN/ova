@@ -145,10 +145,16 @@ impl App {
     /// Open a dialog above the others. Returns its number.
     pub(super) fn push(&mut self, dialog: Dialog) -> u64 {
         self.last_layer += 1;
-        self.layers.push(Layer {
+        let layer = Layer {
             id: self.last_layer,
             dialog,
-        });
+        };
+        // A question that came by itself is answered first: only what comes by itself too
+        // can open while it is there.
+        let top = self.layers.last().map(|l| l.id);
+        let waits = top.is_some() && top == self.update.unasked;
+        let place = self.layers.len() - usize::from(waits);
+        self.layers.insert(place, layer);
         self.last_layer
     }
 

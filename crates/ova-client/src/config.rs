@@ -138,7 +138,7 @@ pub struct Config {
     pub notification_text: bool,
     /// Where received files go; empty for the usual folder.
     pub downloads: String,
-    /// Whether to look for new versions of Ova, once a day.
+    /// Whether to look for new versions of Ova: when it opens, then once a day.
     pub updates: bool,
     /// Sound.
     pub audio: Audio,
@@ -372,8 +372,6 @@ fn read_target(text: &str) -> Option<MessageTarget> {
 struct StoredState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<u16>,
-    #[serde(default)]
-    looked: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     newer: Option<String>,
     #[serde(default)]
@@ -387,9 +385,7 @@ pub struct State {
     pub servers: Vec<KnownServer>,
     /// How loud films and sounds are played, in percent, if not as they were recorded.
     pub volume: Option<u16>,
-    /// When new versions of Ova were last looked for, in seconds since 1970.
-    pub looked: u64,
-    /// The one that was newer then.
+    /// The version of Ova that was newer when last looked for.
     pub newer: Option<Version>,
 }
 
@@ -422,7 +418,6 @@ impl State {
         Ok(Self {
             servers: servers?,
             volume: stored.volume,
-            looked: stored.looked,
             newer: stored.newer.and_then(|v| v.parse().ok()),
         })
     }
@@ -459,7 +454,6 @@ impl State {
         };
         let stored = StoredState {
             volume: self.volume,
-            looked: self.looked,
             newer: self.newer.map(|v| v.to_string()),
             server: self.servers.iter().map(server).collect(),
         };

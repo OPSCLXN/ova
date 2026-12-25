@@ -7,7 +7,7 @@ use ova_proto::{ClientMsg, MessageTarget, ServerInfo, ServerMsg};
 use tokio::sync::mpsc;
 
 use super::command::{BrowseKind, Command, FormKind, Question};
-use super::dialog::{Dialog, Page};
+use super::dialog::Page;
 use super::{App, AppEvent, Focus, Refusal, Why};
 use crate::config::address_only;
 use crate::model::Model;
@@ -124,6 +124,7 @@ impl App {
             Some(address) => self.go_to(address),
             None => self.choose_server(),
         }
+        self.tick_update();
     }
 
     /// Show the servers known.
@@ -174,8 +175,8 @@ impl App {
             Ok(f) => f,
             Err(why) => {
                 self.choose_server();
-                self.open_form(FormKind::AddServer(place.clone()));
-                if let Some(Dialog::Form(_, form)) = self.layers.last_mut().map(|l| &mut l.dialog) {
+                let again = FormKind::AddServer(place.clone());
+                if let (_, Some(form)) = self.open_form_to_fill(again) {
                     form.error = Some(format!("{place} : {why}."));
                 }
                 return;
@@ -334,7 +335,7 @@ impl App {
                     }
                     // A session the server no longer knows was forgotten just
                     // before, with an explanation.
-                    None if self.layers.is_empty() => self.open_form(FormKind::Login),
+                    None if self.is_clear() => self.open_form(FormKind::Login),
                     None => {}
                 }
             }

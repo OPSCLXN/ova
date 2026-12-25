@@ -83,8 +83,19 @@ fn handles(text: &str) -> Vec<String> {
 impl App {
     /// Open a form.
     pub(super) fn open_form(&mut self, kind: FormKind) {
+        self.open_form_to_fill(kind);
+    }
+
+    /// Open a form, there to be changed at once. Returns its number: it may not be the
+    /// one on top.
+    pub(super) fn open_form_to_fill(&mut self, kind: FormKind) -> (u64, Option<&mut Form>) {
         let form = self.build(&kind);
-        self.push(Dialog::Form(kind, form));
+        let id = self.push(Dialog::Form(kind, form));
+        let form = self.layer(id).and_then(|dialog| match dialog {
+            Dialog::Form(_, form) => Some(form),
+            _ => None,
+        });
+        (id, form)
     }
 
     /// Ask something before going on.
@@ -279,10 +290,12 @@ impl App {
             FormKind::Volume(user) => self.volume_form(*user),
             FormKind::Question(q) => {
                 let style = if q.danger { plain.fg(self.theme.warn) } else { plain };
+                // A new version will still be there.
+                let later = matches!(q.then, Command::Install | Command::Restart);
                 let mut form = Form::new(q.title.clone())
                     .note(&q.text, style)
                     .button(&q.yes)
-                    .button("Annuler");
+                    .button(if later { "Plus tard" } else { "Annuler" });
                 if q.danger {
                     // Enter pressed once too often must not do harm.
                     form.focus_on_button(1);
@@ -949,15 +962,12 @@ impl App {
     /// changing the password.
     fn log_in_again(&mut self, news: &str) {
         self.say(news);
-        self.open_form(FormKind::Login);
-        let Some((email, password)) = self.credentials.clone() else {
+        let credentials = self.credentials.clone();
+        let (id, form) = self.open_form_to_fill(FormKind::Login);
+        let Some((email, password)) = credentials else {
             return;
         };
-        let Some(layer) = self.layers.last_mut() else {
-            return;
-        };
-        let id = layer.id;
-        if let Dialog::Form(_, form) = &mut layer.dialog {
+        if let Some(form) = form {
             form.set_value("email", &email);
             form.set_value("passe", password.expose());
             form.busy = true;

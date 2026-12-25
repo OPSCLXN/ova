@@ -79,8 +79,6 @@ pub async fn run(options: Options) -> Result<Ending, String> {
         renewal: std::env::current_exe().ok().map(|program| Renewal {
             updates: Arc::new(Updates::usual()),
             program,
-            // Connecting comes first.
-            after: Duration::from_secs(10),
         }),
         events,
     });

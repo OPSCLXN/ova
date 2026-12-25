@@ -246,6 +246,8 @@ pub struct App {
     // The screen.
     size: Size,
     window_focused: bool,
+    /// When the keyboard was last used.
+    touched: Option<Instant>,
     focus: Focus,
     current: Option<MessageTarget>,
     views: HashMap<MessageTarget, ChatView>,
@@ -412,7 +414,7 @@ impl App {
     pub fn new(setup: Setup) -> Self {
         let keymap = setup.config.keymap().unwrap_or_default();
         let theme = setup.config.palette();
-        let update = Update::new(setup.renewal, setup.state.looked);
+        let update = Update::new(setup.renewal);
         let mut app = Self {
             memory: Memory::at(setup.paths.state.clone()),
             paths: setup.paths,
@@ -437,6 +439,7 @@ impl App {
             unsent: HashSet::new(),
             size: Size::new(80, 24),
             window_focused: true,
+            touched: None,
             focus: Focus::Composer,
             current: None,
             views: HashMap::new(),
@@ -544,6 +547,9 @@ impl App {
 
     /// Something came from the terminal.
     pub fn on_input(&mut self, event: Event) {
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            self.touched = Some(Instant::now());
+        }
         match event {
             Event::Key(key) => self.on_key(key),
             Event::Paste(text) => self.on_paste(&text),
@@ -1523,7 +1529,9 @@ impl App {
     // --- Keys ------------------------------------------------------------
 
     fn close_all(&mut self) {
-        self.layers.clear();
+        // A question that came by itself is not about what was open.
+        let unasked = self.update.unasked;
+        self.layers.retain(|l| Some(l.id) == unasked);
         self.closed_all = true;
     }
 
@@ -1549,6 +1557,7 @@ impl App {
             }
             key = Key::new(KeyCode::Esc, Modifiers::NONE);
         }
+        self.give_way(Some(key));
         let action = self.keymap.action(key);
         if !self.layers.is_empty() {
             let choosing_key =
@@ -1734,6 +1743,7 @@ impl App {
     }
 
     fn on_paste(&mut self, text: &str) {
+        self.give_way(None);
         if self.dialog_paste(text) || !self.signed_in {
             return;
         }

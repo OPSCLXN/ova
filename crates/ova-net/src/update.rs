@@ -170,6 +170,12 @@ impl Release {
     fn sum(&self, name: &str) -> Option<[u8; 32]> {
         self.files.iter().find(|(n, _)| n == name).map(|f| f.1)
     }
+
+    /// Whether this file is part of it: see [`file_name`].
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.sum(name).is_some()
+    }
 }
 
 fn from_hex(text: &str) -> Option<[u8; 32]> {
@@ -415,6 +421,23 @@ impl Updates {
             Err(UpdateError::Damaged)
         }
     }
+}
+
+/// Whether whoever runs this program may put another one in the place of this file: only
+/// an administrator writes where programs for everyone are.
+#[must_use]
+pub fn replaceable(place: &Path) -> bool {
+    // The file itself rather than a link to it, as for the update itself.
+    let Ok(place) = fs::canonicalize(place) else {
+        return false;
+    };
+    let number = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let trial = place.with_file_name(format!(".ova-essai-{}-{number}", std::process::id()));
+    let written = File::create_new(&trial).is_ok();
+    if written {
+        let _ = fs::remove_file(&trial);
+    }
+    written
 }
 
 /// What updates cut short left there. Those of today may still be under way.

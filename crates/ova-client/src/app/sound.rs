@@ -105,8 +105,8 @@ impl App {
             Ok(devices) => (devices, None),
             Err(why) => (Devices::default(), Some(super::sentence(&why))),
         };
-        self.open_form(FormKind::Sound(Box::new(devices)));
-        if let Some(Dialog::Form(_, form)) = self.layers.last_mut().map(|l| &mut l.dialog) {
+        let sound = FormKind::Sound(Box::new(devices));
+        if let (_, Some(form)) = self.open_form_to_fill(sound) {
             form.error = error;
         }
         if let Some(call) = &self.call {

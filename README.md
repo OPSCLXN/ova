@@ -40,8 +40,8 @@ renommez-le `ova.exe` et ouvrez-le, de préférence dans Windows Terminal. Windo
 prévenir qu'il ne connaît pas ce programme : « Informations complémentaires », puis
 « Exécuter quand même ».
 
-Ensuite, Ova dit lui-même quand une nouvelle version paraît, et l'installe si vous le
-voulez. Elle est refusée si elle n'est pas signée par ses auteurs.
+Ensuite, Ova propose lui-même les nouvelles versions, quand vous le lancez. Elles sont
+refusées si elles ne sont pas signées par ses auteurs.
 
 ## Commencer
 
@@ -96,7 +96,8 @@ jour.
 - Les mots de passe sont gardés sous forme d'empreintes Argon2id. La double
   authentification est possible (TOTP).
 - Rien n'est mesuré, et rien n'est envoyé ailleurs qu'à votre serveur. Une seule exception,
-  qu'on peut arrêter : une fois par jour, Ova regarde si une nouvelle version est parue.
+  qu'on peut arrêter : quand il s'ouvre, puis une fois par jour, Ova regarde si une
+  nouvelle version est parue.
 
 ## Construire
 
