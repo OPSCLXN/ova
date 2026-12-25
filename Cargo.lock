@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "ova-auth"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "ova-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -2042,14 +2042,14 @@ dependencies = [
 
 [[package]]
 name = "ova-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ova-media"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cpal",
  "edgefirst-v4l2",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "ova-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "ova-proto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "postcard",
  "serde",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "ova-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytes",
  "lettre",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "ova-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "rand 0.8.8",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "ova-term"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "criterion",
  "fdeflate",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "ova-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ova-core",
  "ova-term",
