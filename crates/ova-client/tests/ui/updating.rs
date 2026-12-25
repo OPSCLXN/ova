@@ -8,7 +8,7 @@ use minisign::{KeyAlgorithm, KeyPair};
 use ova_client::app::Effect;
 use ova_client::app::Renewal;
 use ova_client::{Config, State};
-use ova_net::update::{file_name, replaceable, Release, Updates, Version, SIGNATURE, SUMS};
+use ova_net::update::{file_name, Release, Updates, Version, SIGNATURE, SUMS};
 use ova_term::Size;
 
 use crate::people::{temporary, Person, TestServer};
@@ -295,6 +295,7 @@ async fn what_comes_meanwhile_waits_under_it() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn where_only_an_administrator_writes() {
+    use ova_net::update::replaceable;
     use std::os::unix::fs::PermissionsExt;
     let server = TestServer::start();
     let publisher = Publisher::new();
