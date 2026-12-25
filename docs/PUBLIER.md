@@ -20,30 +20,32 @@ version suivante, une fois que tout le monde a la nouvelle.
 
 ## Une nouvelle version
 
-1. Changer le numéro dans `Cargo.toml` (`[workspace.package]`), lancer `cargo check` pour
-   que `Cargo.lock` suive, enregistrer.
+1. Changer le numéro dans `Cargo.toml` (`[workspace.package]`), lancer `cargo check` ici et
+   dans `fuzz` pour que les deux `Cargo.lock` suivent. Écrire ce que la version apporte dans
+   [NOUVEAUTES.md](NOUVEAUTES.md) : ce texte sera sur sa page. Enregistrer.
 2. Poser l'étiquette et la pousser :
 
-       git tag v1.0.0
-       git push origin v1.0.0
+       git tag v1.2.3
+       git push origin v1.2.3
 
    GitHub rejoue tous les tests, construit les programmes et prépare un **brouillon** de
    publication, que personne ne voit.
 3. Signer. Avec l'outil `gh` de GitHub :
 
-       dist/publier.sh v1.0.0
+       dist/publier.sh v1.2.3
 
    Il prend les fichiers du brouillon, les signe, ajoute les signatures, puis demande
    confirmation avant de rendre la version publique.
 
    Sans `gh` : télécharger les fichiers du brouillon dans un dossier vide, puis
 
-       cargo run --release -p ova-net --example signer -- ~/.ova-signature/ova.key <dossier> 1.0.0
+       cargo run --release -p ova-net --example signer -- ~/.ova-signature/ova.key <dossier> 1.2.3
 
-   ajouter au brouillon les deux fichiers créés, `SHA256SUMS` et `SHA256SUMS.minisig`, et
-   le publier.
+   ajouter au brouillon les deux fichiers créés, `SHA256SUMS` et `SHA256SUMS.minisig`,
+   enlever « à signer » de son titre, et le publier.
 
-Une fois la version publique, chaque Ova la propose dans la journée.
+Une fois la version publique, chaque Ova la propose à son prochain lancement, ou dans la
+journée s'il reste ouvert.
 
 ## Ce qui est publié
 

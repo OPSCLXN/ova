@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: L'étiquette est la version du programme
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Ce qu'elle apporte est écrit
+        run: dist/nouveautes.sh "${GITHUB_REF_NAME#v}"
 
   # Tous les essais, et les programmes à publier.
   tests:
@@ -40,6 +42,16 @@ jobs:
       - name: Brouillon de la publication
         env:
           GH_TOKEN: ${{ github.token }}
+        # Le titre dit qu'il reste à signer : dist/publier.sh l'enlève ensuite.
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --title "Ova ${GITHUB_REF_NAME#v}" \
-            --notes "À signer avant de publier : voir docs/PUBLIER.md." paquets/*
+          version=${GITHUB_REF_NAME#v}
+          {
+            dist/nouveautes.sh "$version"
+            echo
+            echo "**Quel fichier prendre :** \`ova-windows-x86_64.exe\` pour Windows," \
+              "\`ova-linux-x86_64\` pour Linux. Le reste est pour les serveurs et les" \
+              "systèmes particuliers :" \
+              "[le mode d'emploi]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#installer)."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --title "Ova $version, à signer" \
+            --notes-file notes.md paquets/*

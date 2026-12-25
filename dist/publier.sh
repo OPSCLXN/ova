@@ -20,11 +20,12 @@ chmod +x "$dossier/ova-linux-x86_64"
 [ "$("$dossier/ova-linux-x86_64" version)" = "ova ${etiquette#v}" ] || { echo "le programme n'est pas de cette version" >&2; exit 1; }
 cargo run -q --release -p ova-net --example signer -- "$cle" "$dossier" "${etiquette#v}"
 gh release upload "$etiquette" --clobber "$dossier/SHA256SUMS" "$dossier/SHA256SUMS.minisig"
+gh release edit "$etiquette" --title "Ova ${etiquette#v}"
 
 read -r -p "Rendre Ova ${etiquette#v} publique maintenant ? [oui/non] " reponse
 if [ "$reponse" = oui ]; then
   gh release edit "$etiquette" --draft=false --latest
-  echo "C'est fait : chaque Ova la proposera dans la journée."
+  echo "C'est fait : chaque Ova la proposera à son prochain lancement."
 else
   echo "Elle reste en brouillon, signée. Pour la publier : gh release edit $etiquette --draft=false --latest"
 fi
