@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::keymap::Keymap;
 
 /// The server offered when none is known yet.
-pub const DEFAULT_SERVER: &str = "82.66.160.4:25565";
+pub const DEFAULT_SERVER: &str = "82.66.160.4:24454";
 
 /// Why a file cannot be used.
 #[derive(Debug, thiserror::Error)]

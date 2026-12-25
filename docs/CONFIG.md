@@ -27,7 +27,7 @@ qui n'a pas de sens est refusée au démarrage, avec l'explication.
 ```toml
 # Serveur proposé la première fois : une adresse, ou un lien ova://… complet
 # (qui contient aussi l'empreinte du serveur).
-server = "82.66.160.4:25565"
+server = "82.66.160.4:24454"
 
 theme = "sombre"            # sombre, clair, contraste
 images = "auto"             # auto, aucune, blocs, sixel, iterm2, kitty

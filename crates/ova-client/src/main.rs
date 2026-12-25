@@ -12,7 +12,7 @@ const HELP: &str = "\
 Ova — discuter, s'appeler et partager, dans un terminal.
 
   ova                 revenir au dernier serveur utilisé
-  ova <adresse>       se connecter à un serveur : exemple.fr, exemple.fr:25565
+  ova <adresse>       se connecter à un serveur : exemple.fr, exemple.fr:24454
                       ou le lien complet ova://… donné par qui le tient
   ova fichiers        où sont les réglages et les fichiers reçus
   ova maj             installer la dernière version d'Ova
@@ -171,7 +171,7 @@ mod tests {
         let Ok(Wish::Run(Some(a))) = wish_of(&["exemple.fr"]) else {
             panic!("an address");
         };
-        assert_eq!(a.to_string(), "exemple.fr:25565");
+        assert_eq!(a.to_string(), "exemple.fr:24454");
         assert!(matches!(wish_of(&["--help"]), Ok(Wish::Say(t)) if t.contains("Ctrl+K")));
         assert!(matches!(wish_of(&["version"]), Ok(Wish::Say(_))));
         for bad in [&["--rapide"][..], &["a:b:c"], &["a", "b"]] {

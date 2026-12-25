@@ -105,7 +105,7 @@ impl App {
             FormKind::AddServer(address) => Form::new("Autre serveur")
                 .note("L'adresse, ou le lien complet que donne la personne qui tient le serveur.", dim)
                 .text("adresse", "Adresse", address, 400)
-                .hint("exemple.fr:25565 ou ova://…")
+                .hint("exemple.fr:24454 ou ova://…")
                 .button("Se connecter"),
             FormKind::Login => {
                 let known = self.link.as_ref().and_then(|l| self.state.find(&l.address));

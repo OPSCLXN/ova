@@ -84,7 +84,7 @@ if [ ! -e "$reglages" ]; then
 #OVA_NAME=Ova
 
 # L'adresse et le port où écouter, en UDP.
-#OVA_ADDR=0.0.0.0:25565
+#OVA_ADDR=0.0.0.0:24454
 
 # Accepter de nouveaux comptes : non, une fois que tout le monde a le sien.
 #OVA_OPEN_REGISTRATION=oui

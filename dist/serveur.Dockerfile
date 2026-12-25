@@ -12,5 +12,5 @@ COPY ova-server-linux-x86_64-statique /usr/local/bin/ova-server
 USER ova-server
 ENV OVA_STATE_DIR=/donnees
 VOLUME /donnees
-EXPOSE 25565/udp
+EXPOSE 24454/udp
 ENTRYPOINT ["ova-server"]

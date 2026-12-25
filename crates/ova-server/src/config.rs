@@ -13,7 +13,7 @@ use crate::service::Settings;
 
 /// Every variable, with its meaning and default, for `ova-server help`.
 pub const VARIABLES: &[(&str, &str)] = &[
-    ("OVA_ADDR", "adresse et port d'écoute (0.0.0.0:25565)"),
+    ("OVA_ADDR", "adresse et port d'écoute (0.0.0.0:24454)"),
     (
         "OVA_PUBLIC_HOST",
         "nom ou adresse à mettre dans le lien donné aux utilisateurs",
@@ -271,10 +271,10 @@ impl Config {
             },
         };
 
-        let addr = text("OVA_ADDR").unwrap_or_else(|| "0.0.0.0:25565".into());
+        let addr = text("OVA_ADDR").unwrap_or_else(|| "0.0.0.0:24454".into());
         let addr = addr
             .parse()
-            .map_err(|_| format!("OVA_ADDR doit être de la forme 0.0.0.0:25565, pas {addr:?}"))?;
+            .map_err(|_| format!("OVA_ADDR doit être de la forme 0.0.0.0:24454, pas {addr:?}"))?;
         let state_dir = PathBuf::from(text("OVA_STATE_DIR").unwrap_or_else(|| "ova-state".into()));
         let db = text("OVA_DB").map_or_else(|| state_dir.join("ova.db"), PathBuf::from);
         let smtp = smtp(&text, &number)?;
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn works_with_nothing_configured() {
         let c = read(&[]).unwrap();
-        assert_eq!(c.addr.to_string(), "0.0.0.0:25565");
+        assert_eq!(c.addr.to_string(), "0.0.0.0:24454");
         assert_eq!(c.db, PathBuf::from("ova-state/ova.db"));
         assert!(c.smtp.is_none() && !c.settings.require_email);
         assert!(c.settings.open_registration);
@@ -534,7 +534,7 @@ mod tests {
     fn mistakes_are_explained_not_ignored() {
         let clear = ("OVA_SMTP_SECURITY", "aucune");
         for (vars, about) in [
-            (vec![("OVA_ADDR", "25565")], "OVA_ADDR"),
+            (vec![("OVA_ADDR", "24454")], "OVA_ADDR"),
             (vec![("OVA_MAX_ATTACH_MB", "beaucoup")], "OVA_MAX_ATTACH_MB"),
             (vec![("OVA_MAX_ATTACH_MB", "0")], "OVA_MAX_ATTACH_MB"),
             (

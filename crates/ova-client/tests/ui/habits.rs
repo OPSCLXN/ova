@@ -200,7 +200,7 @@ async fn an_address_where_nobody_answers() {
     // Reserved: this name leads nowhere, anywhere.
     p.write("serveur.invalid");
     p.press("enter");
-    p.see("serveur.invalid:25565 : ").await;
+    p.see("serveur.invalid:24454 : ").await;
     p.see("introuvable").await;
     // It is still there to be corrected.
     p.press("esc");

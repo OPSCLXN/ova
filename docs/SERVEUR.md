@@ -4,7 +4,7 @@ Un serveur Ova tient sur un petit ordinateur : un seul programme, `ova-server`, 
 de données à installer. Il garde les comptes, les messages et les fichiers, et relaie les
 appels.
 
-Il lui faut **un port ouvert en UDP**, 25565 par défaut : sur l'ordinateur s'il a un
+Il lui faut **un port ouvert en UDP**, 24454 par défaut : sur l'ordinateur s'il a un
 pare-feu, et sur votre box, où ce port doit être redirigé vers lui. C'est bien de l'UDP :
 rediriger le TCP ne suffit pas.
 
@@ -123,7 +123,7 @@ ignorée.
 
 | Réglage | Rôle | Par défaut |
 |---|---|---|
-| `OVA_ADDR` | adresse et port d'écoute | `0.0.0.0:25565` |
+| `OVA_ADDR` | adresse et port d'écoute | `0.0.0.0:24454` |
 | `OVA_PUBLIC_HOST` | nom ou adresse à mettre dans le lien | |
 | `OVA_NAME` | nom du serveur, montré à tous | `Ova` |
 | `OVA_STATE_DIR` | dossier des données | `./ova-state` |

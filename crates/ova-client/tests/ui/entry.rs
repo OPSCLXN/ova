@@ -30,7 +30,7 @@ async fn the_first_visit_then_the_following_ones() {
     let mut p = Person::new(Size::new(100, 30));
     p.app.start(None);
     p.see("Où se connecter ?").await;
-    p.see("82.66.160.4:25565").await;
+    p.see("82.66.160.4:24454").await;
     p.press("down enter");
     p.write(&server.addr.to_string());
     p.press("enter");

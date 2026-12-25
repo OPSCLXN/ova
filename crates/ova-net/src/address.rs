@@ -4,7 +4,7 @@
 //! or without port, and the full invitation link a server prints at startup:
 //!
 //! ```text
-//! ova://chat.example.org:25565#a1b2…   (address + certificate fingerprint)
+//! ova://chat.example.org:24454#a1b2…   (address + certificate fingerprint)
 //! ```
 //!
 //! A link carries the fingerprint, so whoever receives it over a trusted channel
@@ -17,7 +17,7 @@ use crate::tls::Fingerprint;
 use crate::NetError;
 
 /// The port an Ova server listens on unless told otherwise.
-pub const DEFAULT_PORT: u16 = 25565;
+pub const DEFAULT_PORT: u16 = 24454;
 
 /// Scheme of an invitation link.
 const SCHEME: &str = "ova://";
@@ -148,12 +148,12 @@ mod tests {
 
     #[test]
     fn accepts_every_way_people_write_an_address() {
-        assert_eq!(parse("example.org"), ServerAddr::new("example.org", 25565));
+        assert_eq!(parse("example.org"), ServerAddr::new("example.org", 24454));
         assert_eq!(parse(" example.org:4000 ").port, 4000);
-        assert_eq!(parse("82.66.160.4:25565").host, "82.66.160.4");
-        assert_eq!(parse("::1"), ServerAddr::new("::1", 25565));
+        assert_eq!(parse("82.66.160.4:24454").host, "82.66.160.4");
+        assert_eq!(parse("::1"), ServerAddr::new("::1", 24454));
         assert_eq!(parse("[2001:db8::1]:9"), ServerAddr::new("2001:db8::1", 9));
-        assert_eq!(parse("[::1]").port, 25565);
+        assert_eq!(parse("[::1]").port, 24454);
         assert_eq!(parse("ova://example.org:1/").host, "example.org");
     }
 
@@ -175,7 +175,7 @@ mod tests {
         for s in [
             "",
             ":",
-            ":25565",
+            ":24454",
             "host:",
             "host:0",
             "a:b:c",
