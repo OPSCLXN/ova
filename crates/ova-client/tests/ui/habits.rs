@@ -121,6 +121,40 @@ async fn each_part_of_the_screen_has_its_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_what_matters_is_on_the_screen() {
+    let mut server = TestServer::start();
+    let mut alice = server.person("alice", "Alice").await;
+    let _bob = server.person("bob", "Bob").await;
+    write_to(&mut alice, "bob", "Bob").await;
+    alice.wait(5200).await; // the welcome words are gone
+    assert!(alice.line(-1).contains("› "), "{}", alice.line(-1));
+    assert!(alice.line(0).contains("Bob — en ligne"));
+    let screen = alice.screen();
+    for what in ["F1", "Tab", "Ctrl", "kitty", "vidéo"] {
+        assert!(!screen.contains(what), "{what}\n{screen}");
+    }
+
+    // But a server that does not answer is, wherever the keyboard is.
+    server.stop().await;
+    alice.see("Hors ligne").await;
+    let places = ["ctrl+s", "ctrl+q", "f1", "esc ctrl+k"];
+    for (w, h) in [(110, 32), (50, 16)] {
+        alice.resize(w, h);
+        for keys in places {
+            alice.press(keys);
+            let first = alice.line(0);
+            let told = first.contains("Hors ligne") || first.contains("Connexion…");
+            assert!(told, "{w} {keys} : {first}");
+        }
+        alice.press("esc ctrl+s");
+    }
+    server.resume();
+    alice.not_see("Hors ligne").await;
+    alice.not_see("Connexion…").await;
+    assert!(alice.line(0).contains("Bob"), "{}", alice.line(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_is_sensible_everywhere() {
     let server = TestServer::start();
     let _bob = server.person("bob", "Bob").await;

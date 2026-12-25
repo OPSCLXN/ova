@@ -262,7 +262,7 @@ pub struct App {
     after_key: Vec<Later>,
     toasts: Vec<Toast>,
     title: String,
-    /// The way pictures and videos show, for the status line.
+    /// The way pictures and videos show.
     terminal: TerminalLook,
     pictures: Pictures,
 
@@ -2238,6 +2238,15 @@ impl App {
         ] {
             row(&mut lines, key, text);
         }
+        title(&mut lines, "Dans un appel");
+        for (key, text) in [
+            ("← ↑ ↓ →", "Choisir une personne, ou l'écran qu'elle montre"),
+            ("Entrée", "L'agrandir, ou revenir"),
+            ("f", "Lui donner toute la fenêtre, ou revenir"),
+            ("Espace", "Tout ce qu'on peut en faire"),
+        ] {
+            row(&mut lines, key, text);
+        }
         title(&mut lines, "Devant une vidéo ou un son");
         for (key, text) in [
             ("Espace", "Pause, reprendre, recommencer"),
@@ -2259,6 +2268,21 @@ impl App {
             ("> texte", "citation"),
         ] {
             row(&mut lines, key, text);
+        }
+        title(&mut lines, "Ici");
+        let server = self.link.as_ref().map(Link::name).unwrap_or_default();
+        let images = match self.terminal.pixels.map_or(ImageTier::None, |p| p.tier) {
+            ImageTier::None => "non : elles s'enregistrent comme des fichiers".into(),
+            ImageTier::HalfBlock => "en blocs de couleur".into(),
+            tier => format!("oui ({})", tier.label()),
+        };
+        let video = if self.terminal.video { "oui" } else { "non" };
+        for (what, text) in [
+            ("Serveur", server.as_str()),
+            ("Images", &images),
+            ("Vidéos", video),
+        ] {
+            row(&mut lines, what, text);
         }
         self.open_page(Page {
             title: "Aide".into(),

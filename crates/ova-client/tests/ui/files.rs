@@ -46,7 +46,7 @@ async fn a_picture_from_one_to_the_other() {
     bob.see("plage.png").await;
     bob.until_pictures(1).await;
     bob.press("up");
-    bob.see("v : voir").await;
+    assert!(bob.marked().contains("plage.png"), "{}", bob.marked());
     bob.press("v");
     bob.see("640 × 360").await;
     bob.press("s");
@@ -209,7 +209,11 @@ async fn without_pictures_files_can_still_be_saved() {
     let mut alice = server.person("alice", "Alice").await;
     let mut bob = server.person("bob", "Bob").await;
     bob.tier(ImageTier::None);
-    bob.see("images ✗").await;
+    // Why is told where keys are.
+    bob.press("f1 end");
+    bob.see("non : elles s'enregistrent comme des fichiers")
+        .await;
+    bob.press("esc");
     write_to(&mut alice, "bob", "Bob").await;
     let photo = alice.dir.join("photo.png");
     write_png(&photo, 64, 64);
@@ -246,6 +250,6 @@ async fn a_file_that_is_not_what_it_says() {
     bob.wait(200).await;
     assert_eq!(bob.pictures(), 0);
     bob.press("up v");
-    bob.see("image").await;
+    bob.see("Image abîmée").await;
     bob.press("esc");
 }

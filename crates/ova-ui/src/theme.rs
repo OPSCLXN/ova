@@ -122,7 +122,7 @@ impl Theme {
         Style::new(self.fg, self.panel)
     }
 
-    /// Text on the status bar.
+    /// Text on a bar: a title, a list, a word from the program.
     #[must_use]
     pub fn bar(&self) -> Style {
         Style::new(self.bar_fg, self.bar_bg)

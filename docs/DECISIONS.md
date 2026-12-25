@@ -689,3 +689,26 @@ La même version note, personne par personne, si une conversation à deux est da
 elle y entre quand on l'ouvre, ou quand l'autre y écrit ou appelle, et n'en sort plus. Avant,
 seul le premier à l'ouvrir la gardait tant qu'elle était vide, et appeler quelqu'un à qui
 l'on n'avait jamais écrit ne lui montrait rien.
+
+## ADR-0051 — Rien en bas de l'écran, et une croix de touches pour s'y déplacer
+
+**Contexte.** Le brief demandait une ligne d'état permanente. Elle disait l'état du terminal,
+les touches de base et le nom du serveur : utile le premier jour, de trop ensuite. Et passer
+d'une zone à l'autre demandait d'appuyer plusieurs fois sur `Tab`.
+
+**Décision**, demandée par le propriétaire du projet.
+- La dernière ligne est rendue à la conversation. Les touches et ce que sait faire le terminal
+  sont dans l'aide (`F1`).
+- `Ctrl` avec Z, Q, S, D mène droit aux messages, aux conversations, à ce qu'on écrit, aux
+  membres : une croix sur un clavier français, disposée comme l'écran. `Ctrl+A` quitte.
+  `Alt+Z` annule en écrivant, à la place de `Ctrl+Z`.
+
+**Ce qui reste toujours en vue.** Que le serveur ne répond pas, et, pendant un appel, ce que
+les autres entendent et voient : micro, caméra, écran. C'est dit dans le titre de la
+conversation, ou sur la première ligne s'il n'y a pas de titre, et jamais recouvert. Pendant
+une coupure aussi, puisque l'appel reprend tout seul. Quand il n'y a rien de tel à dire, il
+n'y a rien.
+
+**Quitter par accident.** Ailleurs, `Ctrl+A` choisit souvent tout un texte. Ova demande donc
+avant de quitter s'il y a quelque chose à perdre : un appel, un message ou un formulaire
+commencé.

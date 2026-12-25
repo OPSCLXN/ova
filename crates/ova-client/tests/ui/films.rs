@@ -164,14 +164,23 @@ async fn a_screen_takes_most_of_the_room() {
     assert!(screen.contains("Bob (vous)"), "{screen}");
     let small = bob.largest_picture();
 
-    // To the whole window: nothing else is left but the last line.
-    bob.press("tab f");
+    // To the whole window: nothing else is left but who it is, and what others hear.
+    bob.press("ctrl+z f");
     bob.not_see("Bob (vous)").await;
     let large = bob.largest_picture();
     assert!(large.w > small.w + 20, "{small:?} {large:?}");
-    assert!(bob.screen().contains("micro ouvert"));
+    let last = bob.line(-1);
+    assert!(last.contains("Écran · Alice"), "{last}");
+    assert!(last.contains("micro ouvert"), "{last}");
     bob.press("esc");
     bob.see("Bob (vous)").await;
+    // Going elsewhere leaves it too.
+    bob.press("ctrl+z f");
+    bob.not_see("Bob (vous)").await;
+    bob.press("ctrl+s");
+    bob.see("Bob (vous)").await;
+    assert!(bob.is_writing());
+    bob.press("ctrl+z");
 
     // He chooses to see Bob larger, then comes back to his message.
     bob.press("down enter");
@@ -190,6 +199,42 @@ async fn a_screen_takes_most_of_the_room() {
         p[0].films().is_empty()
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_others_see_and_hear_is_always_in_sight() {
+    let server = TestServer::start();
+    let (mut alice, _bob) = talking(&server).await;
+    alice.press("f6");
+    until(&mut [&mut alice], "elle se voit", |p| {
+        sees(p[0], WEBCAM.2, true)
+    })
+    .await;
+    alice.press("enter");
+    let told = |line: &str| line.contains("micro ouvert · caméra");
+    alice
+        .until("dans le titre", |s| s.lines().next().is_some_and(told))
+        .await;
+    // Whatever is open, and in a narrow window where there is no title.
+    for (w, h) in [(110, 32), (80, 24), (50, 16)] {
+        alice.resize(w, h);
+        for keys in ["ctrl+s", "ctrl+q", "f1", "esc ctrl+k", "esc ctrl+s"] {
+            alice.press(keys);
+            assert!(told(&alice.line(0)), "{w} {keys}\n{}", alice.screen());
+        }
+    }
+    // Elsewhere, with the place.
+    alice.resize(110, 32);
+    found(&mut alice, "Les copains").await;
+    alice.see("Écrire dans general").await;
+    let title = alice.line(0);
+    assert!(
+        title.contains("general") && title.contains("♪ Bob · "),
+        "{title}"
+    );
+    assert!(told(&title), "{title}");
+    alice.press("f5");
+    alice.see("micro coupé · caméra").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -279,6 +324,18 @@ async fn a_film_survives_a_break_of_the_network() {
     server.stop().await;
     alice.see("Hors ligne").await;
     bob.see("Hors ligne").await;
+    // The call will go on by itself: what she shows then is known meanwhile, everywhere.
+    for (w, h) in [(110, 32), (50, 16)] {
+        alice.resize(w, h);
+        for keys in ["ctrl+q", "f1", "esc ctrl+s", "f4 ctrl+z f", "esc f4"] {
+            alice.press(keys);
+            let first = alice.line(0);
+            let cut_off = first.contains("○ Hors ligne") || first.contains("○ Connexion…");
+            let on = first.contains("micro ouvert · caméra");
+            assert!(cut_off && on, "{w} {keys} : {first}");
+        }
+    }
+    alice.resize(110, 32);
     server.resume();
     until(
         &mut [&mut alice, &mut bob],

@@ -26,7 +26,7 @@ async fn a_cut_and_what_was_said_meanwhile() {
     alice.press("enter");
 
     server.resume();
-    alice.see("● Ova").await;
+    alice.not_see("Hors ligne").await;
     alice.not_see("il partira au retour").await;
     bob.see("écrit pendant la coupure").await;
     bob.see("et la suite").await;

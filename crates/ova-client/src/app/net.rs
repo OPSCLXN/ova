@@ -378,7 +378,7 @@ impl App {
                 self.complain(explain(why));
                 self.look_for_update(Why::Needed);
             }
-            // Shown on the waiting screen or the last line, with the next
+            // Shown on the waiting screen or the first line, with the next
             // attempt.
             _ => {}
         }

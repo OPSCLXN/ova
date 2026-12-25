@@ -4,12 +4,12 @@ use std::time::Instant;
 
 use ova_proto::{ChannelKind, MessageTarget, VideoSource};
 use ova_term::text::width;
-use ova_term::{Attrs, ImageTier, Rect, Rgb, Size, Style, Surface};
+use ova_term::{Attrs, Rect, Size, Style, Surface};
 use ova_ui::{ellipsis, split_bottom, split_left, split_right, split_top, wrap, Line, Pane};
 
 use super::chat::describe;
 use super::compose::{Mode, StagedState};
-use super::net::{Link, Status};
+use super::net::Status;
 use super::{App, Focus};
 use crate::keymap::Action;
 use crate::model::Chat;
@@ -18,13 +18,55 @@ use crate::when;
 /// Below this there is no room for anything useful.
 const SMALLEST: Size = Size::new(24, 6);
 
+/// What a title keeps of its line, as far as possible, whatever is said beside it.
+const TITLE: u16 = 9;
+
+/// What « Hors ligne » keeps of its own, the same way.
+const TROUBLE: u16 = 15;
+
 /// Where the parts of the screen are.
 #[derive(Debug, Clone, Copy, Default)]
 struct Layout {
+    /// A line for what must be known, when there is something and no other place for it.
+    news: Option<Rect>,
+    /// All the rest.
+    body: Rect,
     sidebar: Option<Rect>,
     chat: Option<Rect>,
     members: Option<Rect>,
-    status: Rect,
+}
+
+/// Something said on a line. Where there is no room for all, those of the highest rank go
+/// first; those of rank 0 stay, room or not: something else must give way.
+struct Bit {
+    rank: u8,
+    text: String,
+    style: Style,
+}
+
+impl Bit {
+    fn new(rank: u8, text: impl Into<String>, style: Style) -> Self {
+        let text = text.into();
+        Self { rank, text, style }
+    }
+}
+
+/// As many of these as `room` allows.
+fn fit(mut bits: Vec<Bit>, room: u16, between: Style) -> Line {
+    loop {
+        let mut line = Line::new();
+        for (i, bit) in bits.iter().enumerate() {
+            if i > 0 {
+                line.push(" · ", between);
+            }
+            line.push(bit.text.as_str(), bit.style);
+        }
+        let highest = bits.iter().map(|b| b.rank).max().unwrap_or(0);
+        if highest == 0 || line.width() <= usize::from(room) {
+            return line;
+        }
+        bits.retain(|b| b.rank < highest);
+    }
 }
 
 impl App {
@@ -37,12 +79,23 @@ impl App {
         self.size.w >= 104
     }
 
+    /// Whether the title of a conversation is on the screen.
+    fn has_title(&self) -> bool {
+        let beside = matches!(self.focus, Focus::Sidebar | Focus::Members);
+        self.current.is_some() && !(self.is_narrow() && beside)
+    }
+
     fn layout(&self) -> Layout {
         let screen = Rect::new(0, 0, self.size.w, self.size.h);
-        let (body, status) = split_bottom(screen, 1);
+        let (mut news, mut body) = (None, screen);
+        if self.trouble().is_some() || (self.call.is_some() && !self.has_title()) {
+            let (line, rest) = split_top(screen, 1);
+            (news, body) = (Some(line), rest);
+        }
         if self.is_narrow() {
             let mut l = Layout {
-                status,
+                news,
+                body,
                 ..Layout::default()
             };
             match self.focus {
@@ -68,10 +121,11 @@ impl App {
             (members, chat) = (Some(right), rest);
         }
         Layout {
+            news,
+            body,
             sidebar,
             chat: Some(chat),
             members,
-            status,
         }
     }
 
@@ -135,7 +189,15 @@ impl App {
         } else {
             self.draw_welcome(surface, area);
         }
-        self.draw_dialogs(surface, split_bottom(area, 1).0);
+        // Whatever is open, what must be known stays in sight: that line is the first one, or
+        // the last one under a picture that takes the whole window.
+        let full = self.stage_is_full() && self.trouble().is_none();
+        let room = if full {
+            split_bottom(area, 1).0
+        } else {
+            split_top(area, 1).1
+        };
+        self.draw_dialogs(surface, room);
         self.draw_ringing(surface);
         self.draw_toasts(surface, area);
         self.load_previews();
@@ -144,10 +206,11 @@ impl App {
     fn draw_main(&mut self, surface: &mut Surface) {
         self.settle_focus();
         let layout = self.layout();
+        if let Some(r) = layout.news {
+            self.draw_news(&mut Pane::new(surface, r));
+        }
         if let Some(target) = self.current.filter(|_| self.stage_is_full()) {
-            let (whole, _) = split_bottom(surface.area(), 1);
-            self.draw_stage(surface, whole, target);
-            self.draw_status(&mut Pane::new(surface, layout.status));
+            self.draw_stage(surface, layout.body, target);
             return;
         }
         if let Some(r) = layout.sidebar {
@@ -162,7 +225,6 @@ impl App {
         if let Some(r) = layout.members {
             self.draw_members(&mut Pane::new(surface, r));
         }
-        self.draw_status(&mut Pane::new(surface, layout.status));
     }
 
     /// When there is no conversation at all.
@@ -175,11 +237,13 @@ impl App {
         let bold = style.fg(self.theme.accent).with(Attrs::BOLD);
         pane.text_center(middle.saturating_sub(3), &hello, bold);
         let palette = self.keymap.key_of(Action::Palette);
+        let help = self.keymap.key_of(Action::Help);
         for (i, text) in [
             "Écrivez à quelqu'un, rejoignez un serveur avec une invitation,",
             "ou créez le vôtre : tout est dans la colonne de gauche.",
             "",
-            &format!("↑ ↓ pour choisir, Entrée pour ouvrir. {palette} trouve tout."),
+            "↑ ↓ pour choisir, Entrée pour ouvrir.",
+            &format!("{palette} trouve tout, {help} montre toutes les touches."),
         ]
         .iter()
         .enumerate()
@@ -226,7 +290,7 @@ impl App {
         let layout = self.layout();
         let mut area = layout.chat.or(layout.sidebar).unwrap_or_default();
         if !self.layers.is_empty() || self.stage_is_full() {
-            area = surface.area();
+            area = layout.body;
         }
         // That key closes what is open first.
         if self.layers.is_empty() {
@@ -266,22 +330,16 @@ impl App {
                 None => ("", String::new()),
             },
         };
-        let mut right = String::new();
-        if let Some(people) = self.model.calls.get(&target) {
-            let key = self.keymap.key_of(Action::ToggleCall);
-            let here = self.model.in_call == Some(target);
-            let verb = if here { "raccrocher" } else { "rejoindre" };
-            right = format!("♪ {} en appel · {key} : {verb} ", people.len());
-            if self.call.as_ref().is_some_and(|c| c.target == target) {
-                let view = self.keymap.key_of(Action::ToggleCallView);
-                let what = if self.show_call { "messages" } else { "appel" };
-                let more = format!("{view} : {what} · {right}");
-                if width(&more) + 10 <= usize::from(w) {
-                    right = more;
-                }
-            }
+        let right = if self.online() {
+            self.call_line(Some(target), w.saturating_sub(TITLE)).cut(w)
+        } else {
+            Line::new() // said on the first line
+        };
+        let edge = w - right.width() as u16;
+        pane.line(edge, 0, &right);
+        if edge < 4 {
+            return;
         }
-        let edge = pane.text_right(0, &right, bar.fg(theme.readable(theme.ok, theme.bar_bg)));
         let x = pane.text(1, 0, sign, bar);
         let title = self.model.title(target);
         let room = edge.saturating_sub(x + 2);
@@ -463,121 +521,102 @@ impl App {
         }
     }
 
-    // --- The last line ---------------------------------------------------
+    // --- What must be known at once --------------------------------------
 
-    fn draw_status(&self, pane: &mut Pane<'_>) {
+    /// The first line, when something must be known that has no other place.
+    fn draw_news(&self, pane: &mut Pane<'_>) {
+        let bar = self.theme.bar();
+        pane.clear(bar);
+        let w = pane.width();
+        let Some(trouble) = self.trouble() else {
+            let call = self.call_line(None, w - 1).cut(w - 1);
+            pane.line(1, 0, &call);
+            return;
+        };
+        // A call goes on by itself after a break: what is on meanwhile must be known.
+        let call = self.call_line(None, w.saturating_sub(TROUBLE)).cut(w);
+        let edge = w - call.width() as u16;
+        let room = edge.saturating_sub(2);
+        pane.line(1, 0, &fit(trouble, room, bar).cut(room));
+        pane.line(edge, 0, &call);
+    }
+
+    /// Why nothing goes to the server nor comes from it, if that is so.
+    fn trouble(&self) -> Option<Vec<Bit>> {
+        let theme = &self.theme;
+        let on_bar = |c| theme.bar().fg(theme.readable(c, theme.bar_bg));
+        match &self.link.as_ref()?.status {
+            Status::Online => None,
+            Status::Connecting => Some(vec![Bit::new(0, "○ Connexion…", on_bar(theme.warn))]),
+            Status::Offline(why, retry) => {
+                let why = format!("○ Hors ligne : {why}");
+                let mut bits = vec![Bit::new(0, why, on_bar(theme.error))];
+                if let Some(at) = retry {
+                    let s = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                    let again = format!("nouvel essai dans {s} s");
+                    bits.push(Bit::new(1, again, theme.bar()));
+                }
+                Some(bits)
+            }
+        }
+    }
+
+    /// The call the user is in, wherever they are looking: what the others hear and see of
+    /// them must always be in sight. Beside the title of a conversation, the call of that one.
+    pub(super) fn call_line(&self, beside: Option<MessageTarget>, room: u16) -> Line {
         let theme = &self.theme;
         let bar = theme.bar();
         let on_bar = |c| bar.fg(theme.readable(c, theme.bar_bg));
-        pane.clear(bar);
-        let Some(link) = &self.link else { return };
-
-        let mut left = self.link_state(link, bar, theme.bar_bg);
+        let ok = on_bar(theme.ok);
+        let key = self.keymap.key_of(Action::ToggleCall);
+        let people = beside.and_then(|t| self.model.calls.get(&t));
+        let people = people.map(|p| format!("{} en appel", p.len()));
+        let mut bits = Vec::new();
         if let Some(call) = &self.call {
-            let mic = match (call.deafened, call.muted) {
+            let here = beside == Some(call.target);
+            if !here {
+                let place = self.model.title(call.target);
+                bits.push(Bit::new(1, ellipsis(&place, 24), ok));
+            } else if let Some(people) = &people {
+                bits.push(Bit::new(3, people, ok));
+            }
+            bits.push(Bit::new(2, when::counter(call.since.elapsed()), ok));
+            let (mic, color) = match (call.deafened, call.muted) {
                 (true, _) => ("son coupé", theme.warn),
                 (_, true) => ("micro coupé", theme.warn),
                 _ => ("micro ouvert", theme.ok),
             };
-            let place = self.model.title(call.target);
-            let time = when::counter(call.since.elapsed());
-            left.push(format!("  ♪ {place} {time} · "), bar);
-            left.push(mic.0, on_bar(mic.1).with(Attrs::BOLD));
-            // What others see of the user must always be in sight.
+            bits.push(Bit::new(0, mic, on_bar(color).with(Attrs::BOLD)));
             for (source, what) in [
                 (VideoSource::Camera, "caméra"),
                 (VideoSource::Screen, "écran"),
             ] {
                 if call.film(source).is_some() {
-                    left.push(" · ", bar);
-                    left.push(what, on_bar(theme.warn).with(Attrs::BOLD));
+                    bits.push(Bit::new(0, what, on_bar(theme.warn).with(Attrs::BOLD)));
                 }
             }
-        }
-
-        let right = self.terminal_text();
-        let edge = pane.width().saturating_sub(width(&right) as u16 + 1);
-        let mut x = pane.line(0, 0, &left);
-        let hints = self.hints();
-        let room = edge.saturating_sub(x + 3);
-        if room > 12 {
-            pane.text(x, 0, "  ", bar);
-            x = pane.short(x + 2, 0, room, &hints, on_bar(theme.dim));
-        }
-        if x < edge {
-            pane.text(edge, 0, &right, bar);
-        }
-    }
-
-    /// How things stand with the server.
-    fn link_state(&self, link: &Link, bar: Style, background: Rgb) -> Line {
-        let theme = &self.theme;
-        let on_bar = |c| bar.fg(theme.readable(c, background));
-        let mut left = Line::new().with(" ", bar);
-        match &link.status {
-            Status::Online => {
-                left.push("● ", on_bar(theme.ok));
-                left.push(link.name(), bar);
-                // Only worth saying when it can be felt.
-                if let Some(s) = link.stats.filter(|s| s.rtt.as_millis() > 250) {
-                    left.push(format!(" · {} ms", s.rtt.as_millis()), on_bar(theme.warn));
-                }
+            // Only worth saying when it can be heard.
+            let stats = self.link.as_ref().and_then(|l| l.stats);
+            if let Some(ms) = stats.map(|s| s.rtt.as_millis()).filter(|ms| *ms > 250) {
+                bits.push(Bit::new(4, format!("{ms} ms"), on_bar(theme.warn)));
             }
-            Status::Connecting => left.push("○ Connexion…", on_bar(theme.warn)),
-            Status::Offline(why, retry) => {
-                left.push(format!("○ Hors ligne : {why}"), on_bar(theme.error));
-                if let Some(at) = retry {
-                    let s = at.saturating_duration_since(Instant::now()).as_secs() + 1;
-                    left.push(format!(" · nouvel essai dans {s} s"), bar);
-                }
+            if here {
+                let view = self.keymap.key_of(Action::ToggleCallView);
+                let what = if self.show_call { "messages" } else { "appel" };
+                bits.push(Bit::new(5, format!("{key} : raccrocher"), ok));
+                bits.push(Bit::new(6, format!("{view} : {what}"), ok));
+            } else if let Some(people) = people {
+                bits.push(Bit::new(5, format!("{people} ici"), ok));
             }
+        } else if let Some(people) = people {
+            bits.push(Bit::new(0, people, ok));
+            bits.push(Bit::new(1, format!("{key} : rejoindre"), ok));
+        } else {
+            return Line::new();
         }
-        left
-    }
-
-    /// What this terminal can show, always in sight; and that there is a new version.
-    fn terminal_text(&self) -> String {
-        let newer = self.newer().map(|v| format!("Ova {v} ↑ · "));
-        let newer = newer.unwrap_or_default();
-        let tier = self.terminal.pixels.map_or(ImageTier::None, |p| p.tier);
-        if !tier.can_image() {
-            return format!("{newer}images ✗ · vidéo ✗");
-        }
-        let video = if self.terminal.video { "✓" } else { "✗" };
-        format!("{newer}images {} ✓ · vidéo {video}", tier.label())
-    }
-
-    /// The keys that are useful right now.
-    fn hints(&self) -> String {
-        // Whatever is open says what can be done there.
-        if !self.layers.is_empty() {
-            return String::new();
-        }
-        let help = self.keymap.key_of(Action::Help);
-        let palette = self.keymap.key_of(Action::Palette);
-        match self.focus {
-            Focus::Sidebar => "↑ ↓ · Entrée : ouvrir · Espace : actions · Échap".into(),
-            Focus::Members => "↑ ↓ · Entrée : actions · Échap".into(),
-            Focus::Chat if self.stage_is_shown() => {
-                "Entrée : agrandir · f : tout l'écran · Espace : actions · Échap".into()
-            }
-            Focus::Chat => {
-                let selected = self.current.and_then(|t| self.views.get(&t)?.selected);
-                let items = selected.map(|i| self.item_menu(i)).unwrap_or_default();
-                let keys: Vec<String> = items
-                    .iter()
-                    .map(|i| {
-                        let first = i.label.split(' ').next().unwrap_or_default();
-                        format!("{} : {}", i.key, first.to_lowercase())
-                    })
-                    .collect();
-                if keys.is_empty() {
-                    return "↑ ↓ : choisir · Échap".into();
-                }
-                format!("{} · Espace : tout", keys.join(" · "))
-            }
-            Focus::Composer => format!("{palette} : chercher · Tab : zones · {help} : aide"),
-        }
+        let mut line = Line::new().with("♪ ", ok);
+        line.0.extend(fit(bits, room.saturating_sub(3), bar).0);
+        line.with(" ", bar)
     }
 
     // --- Before login ----------------------------------------------------
@@ -594,12 +633,9 @@ impl App {
         for (i, row) in LOGO.iter().enumerate() {
             pane.text_center(y + i as u16, row, base.fg(theme.accent));
         }
-        let right = self.terminal_text();
-        pane.text_right(area.h - 1, &format!("{right} "), base.fg(theme.dim));
         if !above {
-            if let Some(link) = &self.link {
-                let line = self.link_state(link, base, theme.bg);
-                pane.line(0, area.h - 1, &line);
+            if self.trouble().is_some() {
+                self.draw_news(&mut pane.part(Rect::new(0, 0, area.w, 1)));
             }
             return;
         }
@@ -634,7 +670,8 @@ impl App {
         let theme = &self.theme;
         let max = area.w.saturating_sub(4).min(60);
         // On the right, under the title: the latest messages are at the bottom.
-        let mut y = 1 + u16::from(self.ringing.is_some());
+        let above = [self.ringing.is_some(), self.layout().news.is_some()];
+        let mut y = 1 + above.map(u16::from).iter().sum::<u16>();
         for toast in &self.toasts {
             let edge = if toast.bad { theme.error } else { theme.accent };
             let style = theme.bar();
@@ -662,5 +699,33 @@ impl App {
                 pane.line(2, i as u16, row);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_matters_least_goes_first() {
+        let style = Style::default();
+        let bits = || {
+            vec![
+                Bit::new(1, "salon", style),
+                Bit::new(2, "1:23", style),
+                Bit::new(0, "micro ouvert", style),
+                Bit::new(0, "caméra", style),
+                Bit::new(5, "F8 : raccrocher", style),
+            ]
+        };
+        let said = |room| fit(bits(), room, style).plain();
+        let all = "salon · 1:23 · micro ouvert · caméra · F8 : raccrocher";
+        assert_eq!(said(80), all);
+        assert_eq!(said(width(all) as u16), all);
+        assert_eq!(said(50), "salon · 1:23 · micro ouvert · caméra");
+        assert_eq!(said(30), "salon · micro ouvert · caméra");
+        assert_eq!(said(21), "micro ouvert · caméra");
+        assert_eq!(said(8), "micro ouvert · caméra", "whatever the room");
+        assert_eq!(fit(Vec::new(), 10, style).width(), 0);
     }
 }

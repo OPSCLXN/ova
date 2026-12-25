@@ -1,6 +1,6 @@
 [package]
 name = "ova-ui"
-description = "Layout and widgets over ova-term: compatibility banner, status line, and (later) the full TUI."
+description = "Layout and widgets over ova-term: styled text, editor, forms, pictures, films, themes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

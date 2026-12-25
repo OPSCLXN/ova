@@ -81,9 +81,8 @@ async fn installed_from_the_keyboard() {
     let publisher = Publisher::new();
     publisher.publish(Version(999, 1, 0));
     let mut p = publisher.person(&server).await;
-    // It is found without being asked for, and stays in sight.
+    // It is found without being asked for.
     p.see("Ova 999.1.0 est disponible").await;
-    p.see("Ova 999.1.0 ↑ · images").await;
     p.go("mettre à jour");
     p.see("Mettre Ova à jour vers la version 999.1.0 ?").await;
     p.press("esc");
@@ -97,7 +96,6 @@ async fn installed_from_the_keyboard() {
     p.press("enter");
     p.see("Ova 999.1.0 est installé").await;
     assert!(installed().contains("echo ova 999.1.0"));
-    p.not_see("↑ · images").await;
     p.press("enter");
     p.calm().await;
     assert_eq!(p.effects.last(), Some(&Effect::Restart(program.clone())));
@@ -152,5 +150,8 @@ async fn looking_only_when_wanted() {
     std::fs::remove_file(publisher.at.join(SUMS)).unwrap();
     let mut p = p.restart_with(renewal).await;
     p.app.start(None);
-    p.see("Ova 999.2.0 ↑ · images").await;
+    p.see("Bienvenue").await;
+    p.press("ctrl+k");
+    p.write("mettre à jour");
+    p.see("la version 999.2.0 est disponible").await;
 }

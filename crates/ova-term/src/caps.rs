@@ -34,7 +34,7 @@ pub enum ImageTier {
 }
 
 impl ImageTier {
-    /// A short human label for the status line.
+    /// A short name, for people.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {

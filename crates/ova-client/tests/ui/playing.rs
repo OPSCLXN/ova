@@ -43,7 +43,7 @@ async fn look_at_last(p: &mut Person, name: &str) {
     p.press("ctrl+n");
     p.see(&format!("{name} · ")).await;
     p.press("up");
-    p.see("v : ").await;
+    assert!(p.marked().contains(name), "{}", p.marked());
 }
 
 /// Whether a picture whose right side has this colour is on the screen.
@@ -71,7 +71,8 @@ async fn a_film_is_watched_from_the_keyboard() {
     let (mut alice, mut bob) = two_people(&server).await;
     send(&mut alice, &[file("eclairs.mp4")]).await;
     look_at_last(&mut bob, "eclairs.mp4").await;
-    bob.see("v : regarder").await;
+    bob.press("space");
+    bob.see("Regarder la vidéo").await;
     bob.press("v");
     until(&mut [&mut bob], "le film", |p| sees(p[0], BLUE)).await;
     hears(&mut bob, "le bip").await;

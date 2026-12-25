@@ -62,7 +62,7 @@ Avec `auto`, Ova demande au terminal ce qu'il sait faire et prend le mieux :
 protocole de kitty, puis d'iTerm2, puis sixel, puis demi-blocs colorés (`▀`), qui
 marchent partout où il y a des couleurs. Sans rien de tout cela, Ova reste
 utilisable : les images se présentent comme des fichiers, qu'on peut enregistrer.
-Le résultat est toujours affiché en bas à droite.
+Ce que montre votre terminal est écrit à la fin de l'aide (`F1`).
 
 ## Touches
 
@@ -111,9 +111,9 @@ affichée devant chaque choix) ne se règlent pas ; `F1` les montre toutes.
 
 ## Mises à jour
 
-Une fois par jour au plus, Ova regarde si une nouvelle version est parue. Si c'est le
-cas, « Ova 1.2.0 ↑ » s'affiche en bas à droite : `Ctrl+K`, « Mettre Ova à jour »
-l'installe, puis redémarre Ova quand vous le voulez. Vous restez connecté.
+Une fois par jour au plus, Ova regarde si une nouvelle version est parue, et vous le dit.
+`Ctrl+K`, « Mettre Ova à jour » l'installe, puis redémarre Ova quand vous le voulez. Vous
+restez connecté.
 
 Une version n'est installée que si elle est signée par les auteurs d'Ova, plus récente
 que la vôtre, et si elle démarre sur votre ordinateur. Pour cela, Ova demande deux

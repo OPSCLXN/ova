@@ -436,6 +436,13 @@ impl Person {
         self.surface.cursor().is_some()
     }
 
+    /// One line of the screen, from the top or, if negative, from the bottom.
+    pub fn line(&mut self, y: i32) -> String {
+        self.screen();
+        let h = i32::from(self.surface.size().h);
+        self.surface.row_text(y.rem_euclid(h) as u16)
+    }
+
     pub fn pictures(&self) -> usize {
         self.surface.images().len()
     }
